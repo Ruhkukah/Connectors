@@ -565,8 +565,8 @@ static void test_snapshot_admission_capture() {
         send({.kind = Kind::Open, .raw_tables = schema});
         for (unsigned table = 0; table < 2; ++table)
             send({.kind = Kind::ClearDeleted,
-                  .table_index = table,
                   .signed_value = INT64_MAX,
+                  .table_index = table,
                   .raw_table = &schema[table]});
         if (mode == 2)
             send({.kind = Kind::TransactionBegin});
