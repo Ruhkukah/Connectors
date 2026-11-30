@@ -244,7 +244,7 @@ struct FullOrderLogCapture::Impl {
         worker.join();
     }
     void space() {
-        struct statvfs s{};
+        struct statvfs s {};
         if (::fstatvfs(directory_fd, &s) || static_cast<long double>(s.f_bavail) * s.f_frsize < options.min_free_bytes)
             throw std::runtime_error("FullOrderLog capture free-space limit");
     }
