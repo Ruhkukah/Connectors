@@ -42,7 +42,8 @@ struct FullOrderLogCapture::Impl {
     std::uint64_t sequence{}, source_sequence{}, filtered{}, logical{}, queue_peak{}, last_flush{}, identity{};
     int directory_fd{-1}, fd{-1}, stop_fd{-1};
     std::uint64_t segment{}, segment_size{};
-    bool finished{};
+    bool finished{}, fol_online{}, fol_transaction{};
+    unsigned admission_recorded{};
     void bind_identities(const Plaza2ListenerEvent& event) {
         const auto cache = event.stream_code == kFullOrderLogStreamCode ? std::span<Identity>(fol_identity)
                                                                         : std::span<Identity>(deals_identity);
@@ -243,7 +244,7 @@ struct FullOrderLogCapture::Impl {
         worker.join();
     }
     void space() {
-        struct statvfs s {};
+        struct statvfs s{};
         if (::fstatvfs(directory_fd, &s) || static_cast<long double>(s.f_bavail) * s.f_frsize < options.min_free_bytes)
             throw std::runtime_error("FullOrderLog capture free-space limit");
     }
@@ -387,6 +388,22 @@ Plaza2Error FullOrderLogCapture::record(const Plaza2ListenerEvent& e) {
         ++p.source_sequence;
         if (e.kind == Plaza2ListenerEventKind::Open || e.kind == Plaza2ListenerEventKind::Close)
             p.bind_identities(e);
+        require(e.kind != Plaza2ListenerEventKind::SnapshotAdmission, "native snapshot admission marker refused");
+        if (e.stream_code == kFullOrderLogStreamCode) {
+            if (e.kind == Plaza2ListenerEventKind::Open || e.kind == Plaza2ListenerEventKind::Close) {
+                p.fol_online = p.fol_transaction = false;
+                p.admission_recorded = 0;
+            }
+            if (e.kind == Plaza2ListenerEventKind::LifeNum ||
+                (e.kind == Plaza2ListenerEventKind::ClearDeleted && e.signed_value == INT64_MAX))
+                p.admission_recorded = 0;
+            if (e.kind == Plaza2ListenerEventKind::Online)
+                p.fol_online = true;
+            if (e.kind == Plaza2ListenerEventKind::TransactionBegin)
+                p.fol_transaction = true;
+            if (e.kind == Plaza2ListenerEventKind::TransactionCommit)
+                p.fol_transaction = false;
+        }
         const bool selected = e.kind != Plaza2ListenerEventKind::StreamData || p.selected(e);
         if (selected) {
             std::vector<std::byte> schema;
@@ -410,8 +427,19 @@ Plaza2Error FullOrderLogCapture::record(const Plaza2ListenerEvent& e) {
                        .close_reason = e.close_reason,
                        .native_data_size = static_cast<std::uint32_t>(e.native_data_size)},
                       payload, e.raw_nulls, schema);
-        } else
+        } else {
             ++p.filtered;
+            const unsigned bit = p.fol_transaction ? 1 : 2;
+            if (e.stream_code == kFullOrderLogStreamCode && !p.fol_online && e.raw_table &&
+                e.raw_table->name == "orders" && !(p.admission_recorded & bit)) {
+                p.enqueue({.unsigned_value = !p.fol_transaction,
+                           .kind = static_cast<std::uint32_t>(Plaza2ListenerEventKind::SnapshotAdmission),
+                           .stream = static_cast<std::uint32_t>(kFullOrderLogStreamCode),
+                           .table_index = static_cast<std::uint32_t>(e.table_index)},
+                          {}, {}, {});
+                p.admission_recorded |= bit;
+            }
+        }
     } catch (const std::exception& error) {
         p.fail(error.what());
         p.downstream.on_plaza2_listener_error(

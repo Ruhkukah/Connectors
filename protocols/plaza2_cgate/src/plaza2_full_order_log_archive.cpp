@@ -194,12 +194,12 @@ read_full_order_log_capture(const std::filesystem::path& directory,
                     result.end_record_present = true;
                     continue;
                 }
-                require(
-                    (h.kind <= static_cast<std::uint32_t>(Plaza2ListenerEventKind::Timeout) || h.kind == error_kind) &&
-                        (h.stream == static_cast<std::uint32_t>(kFullOrderLogStreamCode) ||
-                         h.stream == static_cast<std::uint32_t>(generated::StreamCode::kFortsDealsRepl)) &&
-                        h.source_sequence > source,
-                    "capture event identity invalid");
+                require((h.kind <= static_cast<std::uint32_t>(Plaza2ListenerEventKind::SnapshotAdmission) ||
+                         h.kind == error_kind) &&
+                            (h.stream == static_cast<std::uint32_t>(kFullOrderLogStreamCode) ||
+                             h.stream == static_cast<std::uint32_t>(generated::StreamCode::kFortsDealsRepl)) &&
+                            h.source_sequence > source,
+                        "capture event identity invalid");
                 source = h.source_sequence;
                 FullOrderLogCaptureRecord record{h.sequence, h.source_sequence, h.utc_ns, h.monotonic_ns, {}};
                 auto& e = record.event;
@@ -237,7 +237,8 @@ read_full_order_log_capture(const std::filesystem::path& directory,
                                               tables.front().name == "orders_log";
                 } else
                     require(schema.empty(), "capture schema outside OPEN");
-                if (e.kind == Plaza2ListenerEventKind::StreamData || e.kind == Plaza2ListenerEventKind::ClearDeleted) {
+                if (e.kind == Plaza2ListenerEventKind::StreamData || e.kind == Plaza2ListenerEventKind::ClearDeleted ||
+                    e.kind == Plaza2ListenerEventKind::SnapshotAdmission) {
                     const auto t = std::find_if(tables.begin(), tables.end(),
                                                 [&](const auto& v) { return v.index == e.table_index; });
                     require(t != tables.end(), "capture unknown table index");
@@ -250,6 +251,12 @@ read_full_order_log_capture(const std::filesystem::path& directory,
                     if (e.kind == Plaza2ListenerEventKind::Open)
                         require(valid_composite_open(e.text_value), "invalid FOL Open service provenance");
                 }
+                if (e.kind == Plaza2ListenerEventKind::SnapshotAdmission)
+                    require(e.stream_code == kFullOrderLogStreamCode && e.raw_table && e.raw_table->name == "orders" &&
+                                payload.empty() && nulls.empty() && schema.empty() && h.unsigned_value <= 1 &&
+                                h.signed_value == 0 && h.clear_flags == 0 && h.close_reason == 0 &&
+                                h.native_data_size == 0,
+                            "invalid archive snapshot admission marker");
                 ++result.records;
                 if (e.kind == Plaza2ListenerEventKind::StreamData)
                     ++result.rows;

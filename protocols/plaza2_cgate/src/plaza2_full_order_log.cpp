@@ -566,6 +566,14 @@ Plaza2Error Plaza2FullOrderLog::on_plaza2_listener_event(const Plaza2ListenerEve
                 p.snapshot_framed = true;
             p.transaction = true;
             break;
+        case Kind::SnapshotAdmission:
+            require(p.bound && !p.online_seen && e.raw_table && e.raw_table->name == "orders" &&
+                        e.raw_payload.empty() && e.raw_nulls.empty() && e.unsigned_value <= 1 &&
+                        bool(e.unsigned_value) == !p.transaction,
+                    "invalid snapshot admission marker");
+            p.snapshot_seen = true;
+            p.unframed_snapshot |= bool(e.unsigned_value);
+            break;
         case Kind::StreamData:
             p.row(e);
             break;

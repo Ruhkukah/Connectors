@@ -154,6 +154,8 @@ enum class Plaza2ListenerEventKind : std::uint8_t {
     ClearDeleted = 7,
     ReplState = 8,
     Timeout = 9,
+    // Archive-only control fact; never emitted by the native runtime.
+    SnapshotAdmission = 10,
 };
 
 inline constexpr generated::StreamCode kNoStreamCode = static_cast<generated::StreamCode>(0);

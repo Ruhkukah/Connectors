@@ -547,8 +547,74 @@ static void test_metadata_withdrawal(const fs::path& root, FullOrderLogCaptureOp
         require(raw_gap_adds == 23, "lossless archive retains every original gap row");
     }
 }
+static void test_snapshot_admission_capture() {
+    const auto root = fs::temp_directory_path() / ("fol_admission_" + std::to_string(::getpid()));
+    require(fs::create_directory(root), "unique admission fixture");
+    const auto schema = tables();
+    const std::array<std::int32_t, 1> ids{11};
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        Plaza2FullOrderLog live(ids), replay(ids);
+        FullOrderLogCaptureOptions options;
+        options.directory = root / std::to_string(mode);
+        options.min_free_bytes = 0;
+        FullOrderLogCapture capture(options, ids, live);
+        auto send = [&](Plaza2ListenerEvent e) {
+            e.stream_code = kFullOrderLogStreamCode;
+            require(!capture.on_plaza2_listener_event(e), "admission fixture live event");
+        };
+        send({.kind = Kind::Open, .raw_tables = schema});
+        for (unsigned table = 0; table < 2; ++table)
+            send({.kind = Kind::ClearDeleted,
+                  .table_index = table,
+                  .signed_value = INT64_MAX,
+                  .raw_table = &schema[table]});
+        if (mode == 2)
+            send({.kind = Kind::TransactionBegin});
+        if (mode != 3 && mode != 4)
+            send(row(schema[0], 999, mode == 1 ? 11 : 22, 1234567, 10).event());
+        if (mode == 2)
+            send({.kind = Kind::TransactionCommit});
+        if (mode != 4) {
+            send({.kind = Kind::TransactionBegin});
+            send(row(schema[2], 1, 11, 1234567, 3, 1, 2).event());
+            send({.kind = Kind::TransactionCommit});
+        }
+        require(!live.valid(), "pre ONLINE commit remains hidden");
+        if (mode == 5)
+            send({.kind = Kind::Close});
+        else {
+            send({.kind = Kind::Online});
+            send({.kind = Kind::TransactionBegin});
+            send({.kind = Kind::TransactionCommit});
+        }
+        capture.finish();
+        unsigned markers = 0, unrelated_rows = 0;
+        read_full_order_log_capture(options.directory, [&](const auto& r) {
+            markers += r.event.kind == Kind::SnapshotAdmission;
+            unrelated_rows += r.event.kind == Kind::StreamData && r.event.raw_table->name == "orders";
+            require(!replay.on_plaza2_listener_event(r.event), "admission fixture replay event");
+        });
+        require(markers == (mode == 0 || mode == 2 || mode == 5 ? 1u : 0u),
+                "bounded explicit witness only when filtered");
+        require(unrelated_rows == (mode == 1 ? 1u : 0u), "no unrelated instrument payload retained");
+        require(live.valid() == replay.valid() && live.epoch() == replay.epoch() &&
+                    live.revision(11) == replay.revision(11) && live.levels(11, true) == replay.levels(11, true) &&
+                    live.levels(11, false) == replay.levels(11, false),
+                "live/replay exact admission equivalence");
+        require(live.valid() == (mode != 3 && mode != 5), "absent snapshot evidence is not invented");
+        if (mode == 0) {
+            auto error = replay.on_plaza2_listener_event({.kind = Kind::SnapshotAdmission,
+                                                          .stream_code = kFullOrderLogStreamCode,
+                                                          .unsigned_value = 1,
+                                                          .raw_table = &schema[0]});
+            require(bool(error), "post ONLINE admission refused");
+        }
+    }
+    fs::remove_all(root);
+}
 int main() {
     try {
+        test_snapshot_admission_capture();
         test_complete_refdata_terms();
         const auto root = fs::temp_directory_path() / ("fol_capture_" + std::to_string(::getpid()));
         require(fs::create_directory(root), "unique capture test root");
