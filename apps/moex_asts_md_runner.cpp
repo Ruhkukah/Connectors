@@ -36,7 +36,7 @@ struct Options {
     UdpEndpoint replay; // the channel's TCP replay address; empty group disables replay
     std::string channel;
     long replay_budget{20}; // requests this run may make; the gate caps connections per day
-    unsigned seconds{};
+    fast_run::RunLimits limits;
     long depth{5}; // price levels printed per side for the watched instrument
     bool spin{}, verify{};
 };
@@ -79,6 +79,10 @@ template <class Incremental, class Snapshot, bool Orders> struct Sink : StreamSi
 };
 
 template <class Incremental, class Snapshot, bool Orders> int run(const Options& options) {
+    if (options.limits.deadline_reached()) {
+        std::fputs("--stop-epoch has already passed\n", stderr);
+        return 2;
+    }
     fast_run::Receipt receipt(options.endpoints, options.verify);
     if (!receipt.open(options.interface))
         return 1;
@@ -127,9 +131,9 @@ template <class Incremental, class Snapshot, bool Orders> int run(const Options&
         ok = ok && receipt.update(stream, now,
                                   (sink.updates || sink.trades) && !stream.recovery_pending() &&
                                       !stream.arbiter().waiting_for_gap());
-        const bool finished = !ok || stop_requested.load(std::memory_order_relaxed) ||
-                              (options.seconds && now - started >= std::uint64_t{options.seconds} * 1'000'000'000ull);
-        if (!finished && now < next_report)
+        const char* reason =
+            options.limits.stop_reason(ok, stop_requested.load(std::memory_order_relaxed), now - started);
+        if (!reason && now < next_report)
             continue;
         next_report += 1'000'000'000ull;
         const StreamStats& stats = stream.stats();
@@ -178,7 +182,7 @@ template <class Incremental, class Snapshot, bool Orders> int run(const Options&
             }
         }
         std::fflush(stdout);
-        if (finished) {
+        if (reason) {
             fast_run::Health health;
             health.instruments = stream.instruments();
             health.unsynced = stream.unsynced();
@@ -202,7 +206,7 @@ template <class Incremental, class Snapshot, bool Orders> int run(const Options&
             health.ladder_required = Orders && !options.symbol.empty();
             health.ladder_printed = ladder_seen;
             health.watched_synced = slot != UINT32_MAX && stream.synced(slot);
-            return receipt.finish(health, options.verify);
+            return receipt.finish(health, options.verify, reason);
         }
     }
 }
@@ -213,7 +217,7 @@ int usage() {
         "                           --incr-a GROUP:PORT[@SOURCE] [--incr-b ...]\n"
         "                           [--snap-a GROUP:PORT[@SOURCE]] [--snap-b ...]\n"
         "                           [--interface LOCAL_IP] [--symbol SYMBOL --board BOARD [--depth N]] [--seconds N] "
-        "[--spin] [--verify]\n"
+        "[--stop-epoch UNIX_SECONDS] [--spin] [--verify]\n"
         "                           [--replay HOST:PORT [--replay-budget N]]\n"
         "--depth sets how many price levels per side are printed for the watched instrument (1..20, default 5).\n"
         "Addresses come from the ASTS configuration file: OLR/OLS for orders, TLR/TLS for trades.\n"
@@ -271,7 +275,10 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (arg == "--seconds") {
-            if (!fast_run::number(value, options.seconds) || !options.seconds)
+            if (!fast_run::number(value, options.limits.seconds) || !options.limits.seconds)
+                return usage();
+        } else if (arg == "--stop-epoch") {
+            if (!fast_run::number(value, options.limits.stop_epoch) || options.limits.stop_epoch <= 0)
                 return usage();
         } else {
             return usage();

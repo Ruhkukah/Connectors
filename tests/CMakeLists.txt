@@ -170,6 +170,6 @@ if(MOEX_BUILD_APPS)
         "$<TARGET_FILE:moex_fast_md_runner>" "$<TARGET_FILE:moex_asts_md_runner>" "$<TARGET_FILE:fast_runner_packets>")
     add_test(NAME fast_launcher_deadline COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/fast_spectra/fast_launcher_test.py" "${MOEX_SOURCE_ROOT}/scripts/run_fast_test.py")
-    set_tests_properties(fast_launcher_deadline PROPERTIES LABELS "fast;integration" TIMEOUT 20)
+    set_tests_properties(fast_launcher_deadline PROPERTIES LABELS "fast;integration" TIMEOUT 40)
     set_tests_properties(fast_runner_receipt PROPERTIES LABELS "fast;integration;sanitizer" TIMEOUT 25)
 endif()

@@ -91,9 +91,11 @@ def main():
     args = parser.parse_args()
     try:
         deadline = datetime.strptime(args.stop_msk, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=MOSCOW)
-        if deadline <= datetime.now(MOSCOW):
+        stop_epoch = int(deadline.timestamp())
+        if time.time() >= stop_epoch:
             raise ValueError("stop time has already passed")
         argv, config, digest = command(args)
+        argv.extend(["--stop-epoch", str(stop_epoch)])
     except (ValueError, KeyError, OSError, ET.ParseError) as error:
         parser.error(str(error))
     manifest = dict(environment=args.env, stream=args.stream, deadline=deadline.isoformat(),
@@ -106,30 +108,30 @@ def main():
     day = args.log_dir / datetime.now(MOSCOW).date().isoformat()
     day.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=f"{args.env}-{args.stream}-", dir=day))
-    print(directory.resolve(), flush=True)
-    (directory / "command.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    interrupted = False
+    stop_signal = None
 
     def request_stop(signum, frame):
-        nonlocal interrupted
-        interrupted = True
+        nonlocal stop_signal
+        if stop_signal is None:
+            stop_signal = signal.Signals(signum).name
 
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
+    for signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, request_stop)
+    (directory / "command.json").write_text(json.dumps(manifest, indent=2) + "\n")
     result = {"verdict": "FAIL"}
     child = None
     deadline_reached = False
     log_path = directory / "runner.log"
     try:
+        print(directory.resolve(), flush=True)
         with log_path.open("w") as log:
-            if interrupted or time.time() >= deadline.timestamp():
+            if stop_signal or time.time() >= stop_epoch:
                 raise ValueError("stop requested before launch")
             child = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 while child.poll() is None:
-                    remaining = deadline.timestamp() - time.time()
-                    if interrupted or remaining <= 0:
-                        deadline_reached = remaining <= 0 and not interrupted
+                    remaining = stop_epoch - time.time()
+                    if stop_signal or remaining <= 0:
                         break
                     try:
                         child.wait(timeout=min(remaining, 0.25))
@@ -146,11 +148,17 @@ def main():
         if not isinstance(records[0], dict) or records[0].get("verdict") not in ("PASS", "FAIL"):
             raise ValueError("invalid runner receipt")
         result = records[0]
-        if interrupted or not deadline_reached or child.returncode != 0:
+        # Either process can reach the same absolute deadline first. A late read
+        # of an early exit must never certify a scheduled run.
+        deadline_reached = result.get("stop_reason") == "deadline" and time.time() >= stop_epoch
+        if not deadline_reached or child.returncode != 0:
             result["verdict"] = "FAIL"
     except (OSError, ValueError) as error:
         result.update(verdict="FAIL", error=str(error))
-    result.update(interrupted=interrupted, deadline_reached=deadline_reached, finished=datetime.now(MOSCOW).isoformat())
+    if stop_signal:
+        result["verdict"] = "FAIL"
+    result.update(interrupted=stop_signal is not None, stop_signal=stop_signal,
+                  deadline_reached=deadline_reached, finished=datetime.now(MOSCOW).isoformat())
     if child is not None:
         result["runner_exit"] = child.returncode
     (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")

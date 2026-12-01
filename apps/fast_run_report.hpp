@@ -24,6 +24,30 @@ template <class T> bool number(std::string_view text, T& out) {
     return error == std::errc{} && end == text.data() + text.size();
 }
 
+struct RunLimits {
+    unsigned seconds{};
+    std::int64_t stop_epoch{};
+
+    bool deadline_reached() const {
+        if (!stop_epoch)
+            return false;
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        return std::chrono::floor<std::chrono::seconds>(now).count() >= stop_epoch;
+    }
+
+    const char* stop_reason(bool ok, bool signalled, std::uint64_t elapsed_ns) const {
+        if (!ok)
+            return "io_error";
+        if (deadline_reached())
+            return "deadline";
+        if (signalled)
+            return "signal";
+        if (seconds && elapsed_ns >= std::uint64_t{seconds} * 1'000'000'000ull)
+            return "seconds";
+        return nullptr;
+    }
+};
+
 struct Feed {
     std::string_view role; // points into argv
     moex::fast::UdpEndpoint endpoint;
@@ -122,7 +146,7 @@ class Receipt {
         return snapshots_joined_ ? "joined" : "left";
     }
 
-    int finish(const Health& h, bool verify) const {
+    int finish(const Health& h, bool verify, const char* stop_reason) const {
         const bool dual_feed =
             feeds_.size() == 4 && std::all_of(received_.begin(), received_.end(), [](auto n) { return n > 0; });
         const bool healthy = io_ok_ && dual_feed && !invalid_first_incrementals_ && h.applied && h.instruments &&
@@ -130,8 +154,9 @@ class Receipt {
                              !h.unsynced && !h.malformed && !h.unknown_templates && !h.unkeyed && !h.unknown_changes &&
                              !h.unknown_deletes && !h.rejected && !h.precision &&
                              (!h.ladder_required || (h.ladder_printed && h.watched_synced));
-        std::printf("RESULT {\"verdict\":\"%s\",\"io_ok\":%s,\"all_four_legs\":%s,\"first_sync_ms\":",
-                    healthy ? "PASS" : "FAIL", io_ok_ ? "true" : "false", dual_feed ? "true" : "false");
+        std::printf(
+            "RESULT {\"verdict\":\"%s\",\"stop_reason\":\"%s\",\"io_ok\":%s,\"all_four_legs\":%s,\"first_sync_ms\":",
+            healthy ? "PASS" : "FAIL", stop_reason, io_ok_ ? "true" : "false", dual_feed ? "true" : "false");
         if (first_sync_ms_)
             std::printf("%" PRIu64, *first_sync_ms_);
         else

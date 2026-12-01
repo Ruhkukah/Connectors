@@ -63,13 +63,14 @@ struct OrdersSink : OrderBookSink {
 };
 
 int usage() {
-    std::fputs("usage: moex_fast_md_runner --incr-a GROUP:PORT[@SOURCE] [--incr-b ...]\n"
-               "                           [--snap-a GROUP:PORT[@SOURCE]] [--snap-b ...]\n"
-               "                           [--interface LOCAL_IP] [--security-id ID] [--seconds N] [--spin]\n"
-               "                           [--orders-log | --depth N] [--verify]\n"
-               "Depth is the subscribed book depth (1/5/20/50, default 20). --verify requires full A/B coverage.\n"
-               "Addresses come from the feed's configuration.xml (<ip>, <port>, <src-ip>).\n",
-               stderr);
+    std::fputs(
+        "usage: moex_fast_md_runner --incr-a GROUP:PORT[@SOURCE] [--incr-b ...]\n"
+        "                           [--snap-a GROUP:PORT[@SOURCE]] [--snap-b ...]\n"
+        "                           [--interface LOCAL_IP] [--security-id ID] [--spin]\n"
+        "                           [--seconds N] [--stop-epoch UNIX_SECONDS] [--orders-log | --depth N] [--verify]\n"
+        "Depth is the subscribed book depth (1/5/20/50, default 20). --verify requires full A/B coverage.\n"
+        "Addresses come from the feed's configuration.xml (<ip>, <port>, <src-ip>).\n",
+        stderr);
     return 2;
 }
 
@@ -79,7 +80,7 @@ int main(int argc, char** argv) {
     std::vector<fast_run::Feed> endpoints;
     std::string interface;
     std::uint64_t watch_id = 0;
-    unsigned seconds_value = 0;
+    fast_run::RunLimits limits;
     std::uint32_t depth = 20;
     bool verify = false;
     bool spin = false;
@@ -116,7 +117,10 @@ int main(int argc, char** argv) {
             if (!fast_run::number(value, depth) || (depth != 1 && depth != 5 && depth != 20 && depth != 50))
                 return usage();
         } else if (arg == "--seconds") {
-            if (!fast_run::number(value, seconds_value) || !seconds_value)
+            if (!fast_run::number(value, limits.seconds) || !limits.seconds)
+                return usage();
+        } else if (arg == "--stop-epoch") {
+            if (!fast_run::number(value, limits.stop_epoch) || limits.stop_epoch <= 0)
                 return usage();
         } else {
             return usage();
@@ -128,12 +132,16 @@ int main(int argc, char** argv) {
     if (!have_incremental)
         return usage();
 
+    if (limits.deadline_reached()) {
+        std::fputs("--stop-epoch has already passed\n", stderr);
+        return 2;
+    }
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
     fast_run::Receipt receipt(endpoints, verify);
     if (!receipt.open(interface))
         return 1;
 
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
     // One loop for both kinds of stream; `describe` prints what is specific to the sink.
     const auto run = [&](auto& stream, auto&& describe, auto&& get_health) {
         const std::uint64_t started = fast_run::now_ns();
@@ -146,9 +154,8 @@ int main(int argc, char** argv) {
             health.batch_complete = stream.batch_complete();
             health.waiting_for_gap = stream.waiting_for_gap();
             ok = ok && receipt.update(stream, now, health.batch_complete && !health.waiting_for_gap && health.applied);
-            const bool finished = !ok || stop_requested.load(std::memory_order_relaxed) ||
-                                  (seconds_value && now - started >= std::uint64_t{seconds_value} * 1'000'000'000ull);
-            if (!finished && now < next_report)
+            const char* reason = limits.stop_reason(ok, stop_requested.load(std::memory_order_relaxed), now - started);
+            if (!reason && now < next_report)
                 continue;
             next_report += 1'000'000'000ull;
             const StreamStats& stats = stream.stats();
@@ -173,7 +180,7 @@ int main(int argc, char** argv) {
             receipt.print_datagrams();
             describe();
             std::fflush(stdout);
-            if (finished) {
+            if (reason) {
                 health.instruments = stream.instruments();
                 health.unsynced = stream.unsynced();
                 health.needs_snapshot = stream.needs_snapshot();
@@ -184,7 +191,7 @@ int main(int argc, char** argv) {
                 health.gaps = stats.gaps;
                 health.instrument_gaps = stats.instrument_gaps;
                 health.dropped = stats.queue_dropped;
-                return receipt.finish(health, verify);
+                return receipt.finish(health, verify, reason);
             }
         }
     };
