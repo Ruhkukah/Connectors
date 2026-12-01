@@ -12,7 +12,7 @@ int main() {
             config.session_id = "normal_retransmit_limit_test";
             moex::twime_trade::TwimeFakeTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
             session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
@@ -35,7 +35,7 @@ int main() {
             config.session_id = "huge_gap_retransmit_limit_test";
             moex::twime_trade::TwimeFakeTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
             session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
@@ -64,7 +64,7 @@ int main() {
             config.recovery_mode = moex::twime_trade::TwimeRecoveryMode::FullRecoveryService;
             moex::twime_trade::TwimeFakeTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
             session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
@@ -98,7 +98,7 @@ int main() {
             config.session_id = "retransmit_range_overflow_test";
             moex::twime_trade::TwimeFakeTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
             session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});

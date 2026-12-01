@@ -44,7 +44,7 @@ bool is_external_endpoint(const transport::TwimeTcpConfig& config) {
 
 TwimeLiveSessionRunner::TwimeLiveSessionRunner(TwimeLiveSessionConfig config,
                                                TwimeSessionPersistenceStore& persistence_store,
-                                               TwimeFakeClock& session_clock)
+                                               TwimeSessionClock& session_clock)
     : config_(std::move(config)), persistence_store_(persistence_store), recovery_store_(persistence_store_),
       session_clock_(session_clock), transport_(config_.tcp),
       session_(config_.session, transport_, recovery_store_, session_clock_) {
@@ -111,7 +111,7 @@ TwimeLiveSessionRunResult TwimeLiveSessionRunner::poll_once() {
         return fail("live session runner not started");
     }
 
-    sync_fake_clock();
+    sync_session_clock();
     maybe_attempt_reconnect();
     session_.poll_transport();
     session_.on_timer_tick();
@@ -217,7 +217,7 @@ TwimeLiveSessionRunner::TimePoint TwimeLiveSessionRunner::now() const {
     return time_source_ ? time_source_() : std::chrono::steady_clock::now();
 }
 
-void TwimeLiveSessionRunner::sync_fake_clock() {
+void TwimeLiveSessionRunner::sync_session_clock() {
     const auto current = now();
     if (!has_last_time_point_) {
         last_time_point_ = current;

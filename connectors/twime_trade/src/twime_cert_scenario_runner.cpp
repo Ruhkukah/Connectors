@@ -552,7 +552,7 @@ TwimeCertScenario order_business_reject() {
 } // namespace
 
 TwimeCertScenarioResult TwimeCertScenarioRunner::run(const TwimeCertScenario& scenario) const {
-    TwimeFakeClock clock(1'715'000'000);
+    TwimeSessionClock clock(1'715'000'000);
     TwimeFakeTransport transport;
     TwimeInMemoryRecoveryStateStore recovery_store;
     if (scenario.initial_recovery_state.has_value()) {

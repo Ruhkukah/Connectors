@@ -41,7 +41,7 @@ int main() {
             config.session_id = "reconnect_after_fault_test";
             TwimeScriptedTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             TwimeSession session(config, transport, recovery_store, clock);
             establish(session, transport);
 
@@ -75,7 +75,7 @@ int main() {
             config.max_pending_outbound_bytes = 64; // room for one 55-byte NewOrderSingle, not two
             TwimeScriptedTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             TwimeSession session(config, transport, recovery_store, clock);
             establish(session, transport);
 

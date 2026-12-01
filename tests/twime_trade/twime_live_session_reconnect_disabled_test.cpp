@@ -17,7 +17,7 @@ int main() {
         auto config = moex::twime_trade::test::make_live_session_config(server.port(), "phase2f_live_reconnect_off");
         config.policy.reconnect_enabled = false;
         TwimeInMemorySessionPersistenceStore persistence;
-        TwimeFakeClock clock(0);
+        TwimeSessionClock clock(0);
         moex::twime_trade::test::ManualRunnerClock runner_clock;
         std::atomic<bool> active_seen{false};
 

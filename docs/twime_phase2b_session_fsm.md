@@ -118,7 +118,7 @@ There are no wall-clock timers in Phase 2B.
 Time is modeled with:
 
 ```cpp
-TwimeFakeClock clock;
+TwimeSessionClock clock;
 clock.advance(milliseconds);
 session.on_timer_tick();
 ```

@@ -14,7 +14,7 @@ int main() {
         moex::twime_trade::test::ScopedEnvVar env("MOEX_TWIME_TEST_CREDENTIALS", "LOGIN");
         auto config = moex::twime_trade::test::make_live_session_config(server.port(), "phase2f_live_runner");
         TwimeInMemorySessionPersistenceStore persistence;
-        TwimeFakeClock clock(0);
+        TwimeSessionClock clock(0);
         moex::twime_trade::test::ManualRunnerClock runner_clock;
 
         TwimeLiveSessionRunner runner(config, persistence, clock);

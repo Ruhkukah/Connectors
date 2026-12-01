@@ -18,7 +18,7 @@ int main() {
         config.policy.reconnect_enabled = true;
         config.policy.max_reconnect_attempts = 2;
         TwimeInMemorySessionPersistenceStore persistence;
-        TwimeFakeClock clock(0);
+        TwimeSessionClock clock(0);
         moex::twime_trade::test::ManualRunnerClock runner_clock;
         std::atomic<bool> active_seen{false};
 

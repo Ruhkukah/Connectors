@@ -152,5 +152,16 @@ batch.
 - `TwimeCertScenarioAction` lost its `sequence_number` and `consumes_sequence`
   fields for the same reason.
 
-Still open from the same review: `TwimeFakeClock` is still the only clock
-type; the read path makes more system calls per message than it needs.
+## Clock and read path
+
+- `TwimeSessionClock` (own header) replaces `TwimeFakeClock`. It is the
+  session's only time base on every path: the live runner sets it to wall-clock
+  time at start and advances it from a monotonic source; tests advance it by
+  hand. The session never reads the system clock itself.
+- The TCP transport reads with one `recv` per call instead of `poll`, `recv`
+  and `ioctl(FIONREAD)`. After a read that did not fill the request it answers
+  the caller's next call with would-block without a system call, so an inbound
+  message costs one system call instead of four. Data or a close that arrives
+  in that instant is seen on the following poll.
+
+Nothing from the review remains open.

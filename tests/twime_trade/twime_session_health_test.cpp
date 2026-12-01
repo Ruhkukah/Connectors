@@ -10,7 +10,7 @@ int main() {
 
         TwimeFakeTransport transport;
         TwimeInMemoryRecoveryStateStore recovery_store;
-        TwimeFakeClock clock(1000);
+        TwimeSessionClock clock(1000);
         TwimeSessionConfig config;
         config.credentials = "LOGIN";
 

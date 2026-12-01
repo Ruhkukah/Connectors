@@ -90,7 +90,7 @@ int main() {
             config.session_id = "recovery_backlog_test";
             TwimeScriptedTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             TwimeSession session(config, transport, recovery_store, clock);
             Recorder recorder;
             session.set_application_listener(&recorder);
@@ -182,7 +182,7 @@ int main() {
             TwimeScriptedTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
             recovery_store.save(config.session_id, {.next_outbound_seq = 1, .next_expected_inbound_seq = 11});
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             TwimeSession session(config, transport, recovery_store, clock);
 
             establish(session, transport, 111);
@@ -203,7 +203,7 @@ int main() {
             config.session_id = "recovery_backlog_fake_test";
             moex::twime_trade::TwimeFakeTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             TwimeSession session(config, transport, recovery_store, clock);
             session.apply_command({TwimeSessionCommandType::Connect});
             moex::twime_trade::test::script_message(

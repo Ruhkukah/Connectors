@@ -218,7 +218,7 @@ struct TwimeOrderFlowCounters {
 class TwimeOrderFlow final : public TwimeApplicationListener {
   public:
     // Registers itself as the session's application listener; unregisters on destruction.
-    TwimeOrderFlow(TwimeOrderFlowConfig config, TwimeSession& session, TwimeFakeClock& clock);
+    TwimeOrderFlow(TwimeOrderFlowConfig config, TwimeSession& session, TwimeSessionClock& clock);
     ~TwimeOrderFlow() override;
 
     TwimeOrderFlow(const TwimeOrderFlow&) = delete;
@@ -257,7 +257,7 @@ class TwimeOrderFlow final : public TwimeApplicationListener {
 
     TwimeOrderFlowConfig config_;
     TwimeSession& session_;
-    TwimeFakeClock& clock_;
+    TwimeSessionClock& clock_;
     std::uint64_t next_cl_ord_id_{1};
     std::uint64_t flood_penalty_until_ms_{0};
     std::size_t pending_requests_{0};

@@ -435,7 +435,7 @@ int run_profile_mode(const RunnerArgs& args) {
     live_config.policy.establish_deadline_ms = args.establish_deadline_ms;
     live_config.policy.graceful_terminate_timeout_ms = args.graceful_terminate_timeout_ms;
 
-    moex::twime_trade::TwimeFakeClock clock(0);
+    moex::twime_trade::TwimeSessionClock clock(0);
     moex::twime_trade::TwimeFileSessionPersistenceStore persistence_store(args.output_dir / "state");
     moex::twime_trade::TwimeLiveSessionRunner runner(live_config, persistence_store, clock);
 

@@ -3,6 +3,7 @@
 #include "moex/twime_trade/twime_rate_limit_model.hpp"
 #include "moex/twime_trade/twime_recovery_state.hpp"
 #include "moex/twime_trade/twime_sequence_state.hpp"
+#include "moex/twime_trade/twime_session_clock.hpp"
 #include "moex/twime_trade/transport/itwime_byte_transport.hpp"
 #include "moex/twime_sbe/twime_cert_log_formatter.hpp"
 #include "moex/twime_sbe/twime_codec.hpp"
@@ -116,26 +117,6 @@ struct TwimeSessionConfig {
     TwimeRecoveryMode recovery_mode{TwimeRecoveryMode::NormalSessionRecovery};
 };
 
-class TwimeFakeClock {
-  public:
-    explicit TwimeFakeClock(std::uint64_t now_ms = 0) noexcept : now_ms_(now_ms) {}
-
-    [[nodiscard]] std::uint64_t now_ms() const noexcept {
-        return now_ms_;
-    }
-
-    [[nodiscard]] std::uint64_t now_ns() const noexcept {
-        return now_ms_ * 1'000'000ULL;
-    }
-
-    void advance(std::uint64_t milliseconds) noexcept {
-        now_ms_ += milliseconds;
-    }
-
-  private:
-    std::uint64_t now_ms_{0};
-};
-
 enum class TwimeApplicationSendStatus {
     Sent,
     SessionNotActive,
@@ -165,7 +146,7 @@ class TwimeApplicationListener {
 class TwimeSession {
   public:
     TwimeSession(TwimeSessionConfig config, transport::ITwimeByteTransport& transport,
-                 TwimeRecoveryStateStore& recovery_store, TwimeFakeClock& clock);
+                 TwimeRecoveryStateStore& recovery_store, TwimeSessionClock& clock);
 
     [[nodiscard]] TwimeSessionState state() const noexcept;
     [[nodiscard]] std::optional<std::int64_t> last_reject_code() const noexcept;
@@ -234,7 +215,7 @@ class TwimeSession {
     TwimeSessionConfig config_;
     transport::ITwimeByteTransport& transport_;
     TwimeRecoveryStateStore& recovery_store_;
-    TwimeFakeClock& clock_;
+    TwimeSessionClock& clock_;
     moex::twime_sbe::TwimeCodec codec_;
     moex::twime_sbe::TwimeCertLogFormatter formatter_;
     moex::twime_sbe::TwimeFrameAssembler frame_assembler_;

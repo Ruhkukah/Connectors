@@ -87,7 +87,7 @@ bool try_add_u64(std::uint64_t left, std::uint64_t right, std::uint64_t& out) {
 } // namespace
 
 TwimeSession::TwimeSession(TwimeSessionConfig config, transport::ITwimeByteTransport& transport,
-                           TwimeRecoveryStateStore& recovery_store, TwimeFakeClock& clock)
+                           TwimeRecoveryStateStore& recovery_store, TwimeSessionClock& clock)
     : config_(std::move(config)), transport_(transport), recovery_store_(recovery_store), clock_(clock),
       frame_assembler_(config_.max_frame_size), outbound_journal_(config_.journal_capacity),
       inbound_journal_(config_.journal_capacity),

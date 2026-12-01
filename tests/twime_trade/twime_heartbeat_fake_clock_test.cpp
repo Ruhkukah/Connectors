@@ -11,7 +11,7 @@ int main() {
         config.keepalive_interval_ms = 1000;
         moex::twime_trade::TwimeFakeTransport transport;
         moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-        moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+        moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
         moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
         session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});

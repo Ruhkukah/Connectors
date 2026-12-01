@@ -55,7 +55,7 @@ int main() {
             config.session_id = "retransmission_metadata_only_test";
             moex::twime_trade::TwimeFakeTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
             establish_active_session(session, transport);
@@ -83,7 +83,7 @@ int main() {
             config.session_id = "retransmission_completes_after_messages_test";
             moex::twime_trade::TwimeFakeTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
             establish_active_session(session, transport);
@@ -109,7 +109,7 @@ int main() {
             config.session_id = "retransmission_count_mismatch_test";
             moex::twime_trade::TwimeFakeTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
             establish_active_session(session, transport);
@@ -138,7 +138,7 @@ int main() {
             config.session_id = "unexpected_retransmission_test";
             moex::twime_trade::TwimeFakeTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
             establish_active_session(session, transport);

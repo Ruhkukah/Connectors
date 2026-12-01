@@ -126,7 +126,7 @@ bool raises_exposure(TwimeOrderRequestKind kind) {
 
 } // namespace
 
-TwimeOrderFlow::TwimeOrderFlow(TwimeOrderFlowConfig config, TwimeSession& session, TwimeFakeClock& clock)
+TwimeOrderFlow::TwimeOrderFlow(TwimeOrderFlowConfig config, TwimeSession& session, TwimeSessionClock& clock)
     : config_(std::move(config)), session_(session), clock_(clock),
       next_cl_ord_id_(config_.first_cl_ord_id == 0 ? 1 : config_.first_cl_ord_id) {
     session_.set_application_listener(this);

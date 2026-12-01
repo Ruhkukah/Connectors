@@ -12,7 +12,7 @@
 namespace moex::twime_trade::test {
 
 inline moex::twime_sbe::TwimeEncodeRequest make_expected_establish_request(const TwimeSessionConfig& config,
-                                                                           const TwimeFakeClock& clock) {
+                                                                           const TwimeSessionClock& clock) {
     moex::twime_sbe::TwimeEncodeRequest request;
     request.message_name = "Establish";
     request.template_id = 5000;
@@ -25,7 +25,7 @@ inline moex::twime_sbe::TwimeEncodeRequest make_expected_establish_request(const
 }
 
 inline std::vector<std::byte> wait_for_establish(moex::test::LocalTcpServer& server, TwimeSession& session,
-                                                 const TwimeSessionConfig& config, const TwimeFakeClock& clock) {
+                                                 const TwimeSessionConfig& config, const TwimeSessionClock& clock) {
     const auto expected = encode_bytes(make_expected_establish_request(config, clock));
     std::vector<std::byte> bytes;
     bytes.reserve(expected.size());

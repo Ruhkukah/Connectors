@@ -15,7 +15,7 @@ int main() {
         transport_config.buffer_policy.read_chunk_bytes = 2;
         moex::twime_trade::transport::TwimeTcpTransport transport(transport_config);
         moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-        moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+        moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
         moex::twime_trade::TwimeSession session(session_config, transport, recovery_store, clock);
 
         session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});

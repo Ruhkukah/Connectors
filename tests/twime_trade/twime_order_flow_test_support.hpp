@@ -96,7 +96,7 @@ struct OrderFlowFixture {
 
     TwimeFakeTransport transport;
     TwimeInMemoryRecoveryStateStore recovery_store;
-    TwimeFakeClock clock{1'715'000'000};
+    TwimeSessionClock clock{1'715'000'000};
     TwimeSession session;
     TwimeOrderFlow flow;
     std::uint64_t next_inbound_seq{kFirstInboundSeq};

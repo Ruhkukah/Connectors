@@ -24,11 +24,11 @@ using moex::twime_sbe::DecodedTwimeMessage;
 using moex::twime_sbe::TwimeCodec;
 using moex::twime_sbe::TwimeDecodeError;
 using moex::twime_sbe::TwimeEncodeRequest;
-using moex::twime_trade::TwimeFakeClock;
 using moex::twime_trade::TwimeInMemorySessionPersistenceStore;
 using moex::twime_trade::TwimeJournalEntry;
 using moex::twime_trade::TwimeLiveSessionRunner;
 using moex::twime_trade::TwimeLiveSessionRunResult;
+using moex::twime_trade::TwimeSessionClock;
 using moex::twime_trade::TwimeSessionState;
 
 constexpr std::string_view kIntegratedConnectorName = "plaza2_twime_integrated_test";
@@ -460,7 +460,7 @@ struct Plaza2TwimeIntegratedTestRunner::Impl {
     Plaza2TwimeIntegratedTestConfig config;
     Plaza2TwimeIntegratedHealthSnapshot health;
     TwimeInMemorySessionPersistenceStore twime_persistence;
-    TwimeFakeClock twime_clock{0};
+    TwimeSessionClock twime_clock{0};
     TwimeLiveSessionRunner twime_runner;
     Plaza2LiveSessionRunner plaza_runner;
     Plaza2TwimeReconciler reconciler;

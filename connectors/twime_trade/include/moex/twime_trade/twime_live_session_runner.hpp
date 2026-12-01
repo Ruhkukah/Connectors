@@ -44,7 +44,7 @@ class TwimeLiveSessionRunner {
     using TimeSource = std::function<TimePoint()>;
 
     TwimeLiveSessionRunner(TwimeLiveSessionConfig config, TwimeSessionPersistenceStore& persistence_store,
-                           TwimeFakeClock& session_clock);
+                           TwimeSessionClock& session_clock);
 
     void set_time_source(TimeSource time_source);
     // Milliseconds since the Unix epoch; defaults to the system clock.
@@ -68,7 +68,7 @@ class TwimeLiveSessionRunner {
 
   private:
     [[nodiscard]] TimePoint now() const;
-    void sync_fake_clock();
+    void sync_session_clock();
     void refresh_health();
     void append_operator_log(std::string line);
     void persist_snapshot();
@@ -83,7 +83,7 @@ class TwimeLiveSessionRunner {
     TwimeLiveSessionConfig config_;
     TwimeSessionPersistenceStore& persistence_store_;
     TwimePersistentRecoveryStateStore recovery_store_;
-    TwimeFakeClock& session_clock_;
+    TwimeSessionClock& session_clock_;
     transport::TwimeTcpTransport transport_;
     TwimeSession session_;
     TimeSource time_source_{};
