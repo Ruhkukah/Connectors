@@ -10,6 +10,7 @@
 //       --replay-dropped hands each lost range back, as a TCP replay would, that many
 //       incremental packets after the loss was noticed.
 
+#include "asts_level_check.hpp"
 #include "moex/fast/asts/asts_order_book.hpp"
 #include "moex/fast/asts/asts_stream.hpp"
 #include "moex/fast/fast_udp.hpp"
@@ -201,6 +202,7 @@ template <class Incremental, class Snapshot, bool Orders> int replay(const pcap:
     // Independent audit. A snapshot states an instrument as of its RptSeq; when our
     // instrument is in sync at exactly that RptSeq the two must hold the same thing.
     std::uint64_t audited = 0, audited_independent = 0, audit_mismatch = 0, audited_items = 0;
+    std::uint64_t level_mismatch = 0; // instruments whose maintained levels differ from a from-scratch aggregation
     std::vector<Expected> expected;
     std::string expected_key;
     bool expected_open = false, printed = false;
@@ -250,6 +252,9 @@ template <class Incremental, class Snapshot, bool Orders> int replay(const pcap:
         } else {
             same = sink.items[slot] == expected.size();
         }
+        // The price levels are checked at the same moments, against the orders they are derived from.
+        if constexpr (Orders)
+            level_mismatch += !asts_test::levels_match(sink.book, slot);
         ++audited;
         audited_independent += sink.since_sync[slot] > 0;
         audited_items += expected.size();
@@ -345,7 +350,25 @@ template <class Incremental, class Snapshot, bool Orders> int replay(const pcap:
     for (const auto& [kind, count] : sink.kinds)
         std::printf(" '%s'=%" PRIu64, kind.c_str(), count);
     std::printf("\n");
-    return audit_mismatch == 0 ? 0 : 1;
+    if constexpr (Orders) {
+        // Every instrument at the end of the replay, to full depth.
+        const std::uint64_t during = level_mismatch;
+        asts_test::LevelTotals totals;
+        std::size_t with_levels = 0, deeper_than_default = 0;
+        for (std::uint32_t slot = 0; slot < stream.instruments(); ++slot) {
+            const std::size_t before = totals.levels;
+            level_mismatch += !asts_test::levels_match(sink.book, slot, OrderBook::kDefaultDepth, &totals);
+            with_levels += totals.levels > before;
+            deeper_than_default += sink.book.levels(slot, '0') > OrderBook::kDefaultDepth ||
+                                   sink.book.levels(slot, '1') > OrderBook::kDefaultDepth;
+        }
+        std::printf("price levels against brute-force aggregation: instruments at end=%zu (with orders in levels: %zu, "
+                    "deeper than %zu on a side: %zu), levels=%zu, deepest side=%zu, checks during replay=%" PRIu64
+                    ", mismatches=%" PRIu64 " (during replay: %" PRIu64 "), orders in no level for precision=%zu\n",
+                    stream.instruments(), with_levels, OrderBook::kDefaultDepth, deeper_than_default, totals.levels,
+                    totals.deepest, audited, level_mismatch, during, sink.book.unlevelled());
+    }
+    return audit_mismatch == 0 && level_mismatch == 0 ? 0 : 1;
 }
 
 } // namespace

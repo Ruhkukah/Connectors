@@ -1,3 +1,4 @@
+#include "asts_level_check.hpp"
 #include "asts_test_encoder.hpp"
 #include "moex/fast/asts/asts_order_book.hpp"
 #include "moex/fast/asts/asts_stream.hpp"
@@ -199,6 +200,7 @@ struct BookSink : StreamSink<X_OLR_CURR, W_OLS_CURR> {
             out[std::string(order.entry_id())] = {order.side, {order.price.mantissa, order.size.mantissa}};
         });
         REQUIRE(out.size() == book.orders(slot));
+        REQUIRE(asts_test::levels_match(book, slot)); // the levels follow the orders on every path that gets here
         return out;
     }
 };
@@ -263,6 +265,201 @@ void order_book_operations() {
         }
     }
     REQUIRE(book.orders() == reference.size() && book.find(0, "no-such-order") == nullptr);
+}
+
+// Applies one hand-built OLR entry to a book.
+bool put(OrderBook& book, std::uint32_t slot, const std::string& id, std::uint32_t action, char side, Decimal price,
+         Decimal size, char status = 'O') {
+    X_OLR_CURR::GroupMDEntries entry{};
+    const std::uint8_t type[1] = {static_cast<std::uint8_t>(side | 0x80)};
+    const std::uint8_t state[1] = {static_cast<std::uint8_t>(status | 0x80)};
+    std::vector<std::uint8_t> wire(id.begin(), id.end());
+    if (!wire.empty())
+        wire.back() |= 0x80;
+    entry.MDUpdateAction = {action, true};
+    entry.MDEntryType = {{type, 1}, true};
+    entry.MDEntryID = {{wire.data(), static_cast<std::uint32_t>(wire.size())}, !wire.empty()};
+    entry.MDEntryPx = {price, action != 2};
+    entry.MDEntrySize = {size, action != 2};
+    entry.OrderStatus = {{state, 1}, status != 0};
+    return book.apply(slot, entry);
+}
+
+// The levels a book keeps, against known answers.
+void price_levels() {
+    OrderBook book(8);
+    REQUIRE(book.levels(0, '0') == 0 && book.level(7, '1') == nullptr); // instruments it has never seen
+    // 25 bid levels at 100.00 .. 124.00 with 1, 2 or 3 orders each, and 3 offer levels.
+    int ids = 0;
+    for (int level = 0; level < 25; ++level)
+        for (int n = 0; n <= level % 3; ++n)
+            REQUIRE(put(book, 0, "b" + std::to_string(ids++), 0, '0', {10000 + level * 100, -2}, {10 + n, 0}));
+    REQUIRE(put(book, 0, "o1", 0, '1', {12500, -2}, {7, 0}));
+    REQUIRE(put(book, 0, "o2", 0, '1', {1251, -1}, {8, 0}));
+    REQUIRE(put(book, 0, "o3", 0, '1', {125, 0}, {9, 0})); // 125 and 125.00 are one price
+    REQUIRE(book.levels(0, '0') == 25 && book.levels(0, '1') == 2);
+    const Level* best_bid = book.level(0, '0');
+    const Level* best_offer = book.level(0, '1');
+    REQUIRE(best_bid && best_bid->price == 124'000'000'000 && best_bid->size == 10'000'000 && best_bid->orders == 1);
+    REQUIRE(best_offer && best_offer->price_value() == 125.0 && best_offer->size_value() == 16.0 &&
+            best_offer->orders == 2);
+    Level top[OrderBook::kDefaultDepth];
+    REQUIRE(book.top(0, '0', top) == 20 && top[0].price_value() == 124.0 && top[19].price_value() == 105.0);
+    REQUIRE(top[1].orders == 3 && top[1].size_value() == 33.0); // 123.00: 10 + 11 + 12
+    REQUIRE(book.top(0, '0', top, 3) == 3 && book.top(0, '1', top) == 2 && top[1].price_value() == 125.1);
+    REQUIRE(asts_test::levels_match(book, 0));
+
+    // The best five bid levels go; the five that were out of reach take their place.
+    for (int id = 0; id < ids; ++id)
+        if (const Order* order = book.find(0, "b" + std::to_string(id)); order && order->price.mantissa >= 12000)
+            REQUIRE(put(book, 0, "b" + std::to_string(id), 2, '0', {}, {}));
+    REQUIRE(book.levels(0, '0') == 20 && book.top(0, '0', top) == 20);
+    REQUIRE(top[0].price_value() == 119.0 && top[19].price_value() == 100.0 && asts_test::levels_match(book, 0));
+
+    // A change of size stays in its level; a change of price or side moves; a change of status leaves or joins.
+    REQUIRE(put(book, 0, "o1", 1, '1', {12500, -2}, {70, 0}) && book.level(0, '1')->size_value() == 79.0);
+    REQUIRE(put(book, 0, "o1", 1, '1', {12490, -2}, {70, 0}) && book.level(0, '1')->price_value() == 124.9);
+    REQUIRE(book.levels(0, '1') == 3 && book.level(0, '1', 1)->orders == 1);
+    REQUIRE(put(book, 0, "o1", 1, '0', {12490, -2}, {70, 0}) && book.level(0, '0')->price_value() == 124.9);
+    REQUIRE(book.levels(0, '1') == 2 && book.levels(0, '0') == 21);
+    REQUIRE(put(book, 0, "o1", 1, '0', {12490, -2}, {70, 0}, 'T') && book.levels(0, '0') == 20); // not yet active
+    REQUIRE(put(book, 0, "o1", 1, '0', {12490, -2}, {70, 0}, 'O') && book.levels(0, '0') == 21);
+    // A closing-auction market order has no price to sit at.
+    REQUIRE(put(book, 0, "m1", 0, 'f', {0, 0}, {500, 0}) && book.levels(0, '0') == 21 && book.levels(0, '1') == 2);
+    // A price too fine for the level units is kept as an order and reported, not rounded into a level.
+    REQUIRE(put(book, 0, "x1", 0, '1', {1, -12}, {1, 0}) && book.unlevelled() == 1 && book.levels(0, '1') == 2);
+    REQUIRE(put(book, 0, "x1", 1, '1', {1, -9}, {1, 0}) && book.unlevelled() == 0 && book.levels(0, '1') == 3);
+    REQUIRE(put(book, 0, "x1", 1, '1', {INT64_MAX / 2, 0}, {1, 0}) && book.unlevelled() == 1 &&
+            book.levels(0, '1') == 2);
+    REQUIRE(put(book, 0, "x1", 2, '1', {}, {}) && book.unlevelled() == 0 && asts_test::levels_match(book, 0));
+
+    // Another instrument is untouched by all of it, and clearing one leaves the other.
+    REQUIRE(put(book, 3, "z", 0, '1', {5, 0}, {1, 0}) && book.levels(3, '1') == 1 && book.levels(3, '0') == 0);
+    book.clear(0);
+    REQUIRE(book.levels(0, '0') == 0 && book.levels(0, '1') == 0 && book.level(0, '0') == nullptr);
+    REQUIRE(book.levels(3, '1') == 1 && asts_test::levels_match(book, 0) && asts_test::levels_match(book, 3));
+    REQUIRE(put(book, 0, "", 0, 'J', {}, {}) && put(book, 3, "", 0, 'J', {}, {}) && book.levels(3, '1') == 0);
+    REQUIRE(put(book, 3, "z", 0, '0', {5, 0}, {1, 0}));
+    book.clear_all();
+    REQUIRE(book.levels(3, '0') == 0 && book.orders() == 0 && asts_test::levels_match(book, 3));
+}
+
+// Random add/change/delete/clear traffic; after every step the levels of the touched
+// instrument must equal a from-scratch aggregation of its live orders.
+void price_levels_random(std::uint64_t seed) {
+    OrderBook book(8);
+    std::uint64_t state = seed * 0x9E3779B97F4A7C15ull + 1;
+    const auto next = [&](std::uint64_t bound) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state % bound;
+    };
+    constexpr std::uint32_t kSlots = 3;
+    std::size_t deepest = 0, most_at_one_price = 0, emptied = 0;
+    for (int step = 0; step < 30000; ++step) {
+        const auto slot = static_cast<std::uint32_t>(next(kSlots));
+        // Phases: the book fills up, then drains to nothing, so levels empty out and come back.
+        const bool draining = (step / 1500) % 3 == 2;
+        const std::string id = std::to_string(next(draining ? 150 : 400));
+        const bool known = book.find(slot, id) != nullptr;
+        const std::uint64_t dice = next(1000);
+        if (dice < 2) {
+            book.clear(slot);
+        } else if (dice < 3) {
+            book.clear_all();
+        } else if (dice < 5) {
+            REQUIRE(put(book, slot, "", 0, 'J', {}, {}));
+        } else if (known && dice < (draining ? 800u : 250u)) {
+            REQUIRE(put(book, slot, id, 2, '0', {}, {}));
+        } else {
+            // Prices come from a narrow grid, so most land on a price that already has orders:
+            // 60 prices a side, written with varying exponents.
+            const char side = next(50) == 0 ? 'f' : static_cast<char>('0' + next(2));
+            const std::int64_t ticks =
+                side == '0' ? 1000 - static_cast<std::int64_t>(next(60)) : 1001 + static_cast<std::int64_t>(next(60));
+            const Decimal price = ticks % 10 == 0 && next(2) ? Decimal{ticks / 10, -1}
+                                  : next(2)                  ? Decimal{ticks, -2}
+                                                             : Decimal{ticks * 100, -4};
+            const Decimal size = next(30) == 0  ? Decimal{0, 0}
+                                 : next(4) == 0 ? Decimal{static_cast<std::int64_t>(1 + next(999)), -1}
+                                                : Decimal{static_cast<std::int64_t>(1 + next(5000)), 0};
+            const char status = next(25) == 0 ? 'T' : 'O';
+            // A new order arrives as an add; an existing one is changed, or restated by another add.
+            REQUIRE(
+                put(book, slot, id, known ? static_cast<std::uint32_t>(next(4) != 0) : 0, side, price, size, status));
+        }
+        REQUIRE(asts_test::levels_match(book, slot, step % 7 == 0 ? 5 : OrderBook::kDefaultDepth));
+        if (step % 64 == 0)
+            for (std::uint32_t other = 0; other < kSlots; ++other)
+                REQUIRE(asts_test::levels_match(book, other, 1 + next(80)));
+        for (const char side : {'0', '1'}) {
+            deepest = std::max(deepest, book.levels(slot, side));
+            if (const Level* best = book.level(slot, side))
+                most_at_one_price = std::max<std::size_t>(most_at_one_price, best->orders);
+        }
+        emptied += book.orders(slot) == 0;
+    }
+    // The run did reach the cases it is for.
+    REQUIRE(deepest > 2 * OrderBook::kDefaultDepth && most_at_one_price >= 4 && emptied > 0 && book.unlevelled() == 0);
+}
+
+// The levels through the stream: a late join from a snapshot plus the entries held for
+// it, Empty Book in both feeds, and a restart of the incremental numbering.
+void levels_follow_the_stream() {
+    BookSink sink;
+    StreamConfig config;
+    config.reorder_timeout_ns = 1000;
+    TestStream stream(sink, config);
+    const auto level = [&](std::uint32_t slot, char side, std::size_t index = 0) {
+        const Level* l = sink.book.level(slot, side, index);
+        return l ? std::pair<double, double>{l->price_value(), l->size_value()} : std::pair<double, double>{-1, -1};
+    };
+    // Joined mid-day: these arrive before any snapshot and are held.
+    feed(stream, asts_test::orders(70700, {add("USD", "20", 31, '0', 9100, 5), add("USD", "21", 32, '1', 9200, 7)}));
+    feed(stream, asts_test::orders(70701, {add("USD", "22", 33, '0', 9100, 2), remove("USD", "10", 34, '0')}));
+    REQUIRE(sink.book.levels(0, '0') == 0);
+    // The snapshot is as of RptSeq 30; the four held entries are replayed onto it.
+    snap(stream, asts_test::order_snapshot(300, "USD", "CETS", 30,
+                                           {{'0', "10", {9150, -2}, {4, 0}},
+                                            {'0', "11", {9100, -2}, {1, 0}},
+                                            {'0', "12", {9000, -2}, {3, 0}},
+                                            {'1', "13", {9200, -2}, {6, 0}},
+                                            {'1', "14", {9300, -2}, {9, 0}}}));
+    stream.on_timer(1'000'000'000);
+    const std::uint32_t usd = stream.find("USD", "CETS");
+    REQUIRE(stream.synced(usd) && stream.rpt_seq(usd) == 34 && sink.rejected == 0);
+    REQUIRE(sink.book.levels(usd, '0') == 2 && sink.book.levels(usd, '1') == 2);
+    REQUIRE((level(usd, '0') == std::pair{91.0, 8.0}) && sink.book.level(usd, '0')->orders == 3); // 1 + 5 + 2
+    REQUIRE((level(usd, '0', 1) == std::pair{90.0, 3.0}) && (level(usd, '1') == std::pair{92.0, 13.0}));
+    REQUIRE((level(usd, '1', 1) == std::pair{93.0, 9.0}) && asts_test::levels_match(sink.book, usd));
+
+    // Empty Book in the incremental feed.
+    asts_test::Order empty = add("USD", "", 35, 'J', 0, 0);
+    empty.price.reset();
+    empty.size.reset();
+    feed(stream, asts_test::orders(70702, {empty}), 2'000'000'000);
+    REQUIRE(stream.synced(usd) && sink.book.orders(usd) == 0 && sink.rejected == 0);
+    REQUIRE(sink.book.levels(usd, '0') == 0 && sink.book.levels(usd, '1') == 0 && sink.book.level(usd, '1') == nullptr);
+    feed(stream, asts_test::orders(70703, {add("USD", "30", 36, '1', 9250, 4)}), 2'000'000'001);
+    REQUIRE((level(usd, '1') == std::pair{92.5, 4.0}) && sink.book.levels(usd, '1') == 1);
+
+    // A loss, then Empty Book in the snapshot feed: the old levels must not survive the rebuild.
+    feed(stream, asts_test::orders(70705, {add("USD", "32", 38, '0', 9000, 1)}), 2'000'000'002);
+    stream.on_timer(3'000'000'000);
+    REQUIRE(!stream.synced(usd));
+    snap(stream, asts_test::order_snapshot(1, "USD", "CETS", 37, {}));
+    stream.on_timer(4'000'000'000);
+    REQUIRE(stream.synced(usd) && stream.rpt_seq(usd) == 38 && sink.book.orders(usd) == 1);
+    REQUIRE(sink.book.levels(usd, '1') == 0 && (level(usd, '0') == std::pair{90.0, 1.0}));
+
+    // The gate restarts its numbering: the old levels go, and RptSeq 1 opens the instrument again.
+    for (std::uint32_t seq = 1; seq <= 200; ++seq)
+        feed(stream, asts_test::heartbeat(seq), 5'000'000'000);
+    REQUIRE(stream.stats().restarts == 1 && !stream.synced(usd));
+    feed(stream, asts_test::orders(stream.next_sequence(), {add("USD", "40", 1, '1', 9400, 2)}), 5'000'000'001);
+    REQUIRE(stream.synced(usd) && (level(usd, '1') == std::pair{94.0, 2.0}) && sink.book.levels(usd, '1') == 1);
+    REQUIRE(sink.book.levels(usd, '0') == 0 && asts_test::levels_match(sink.book, usd) && sink.rejected == 0);
 }
 
 // Joining mid-day: an active instrument syncs from a mid-cycle snapshot because the
@@ -613,6 +810,10 @@ int main(int argc, char** argv) {
         copy_operator_decoding();
         random_input();
         order_book_operations();
+        price_levels();
+        for (std::uint64_t seed = 1; seed <= 8; ++seed)
+            price_levels_random(seed);
+        levels_follow_the_stream();
         late_join();
         loss_confirms_or_rebuilds();
         fragmented_snapshots();

@@ -43,6 +43,7 @@ struct Options {
     std::string channel;
     long replay_budget{20}; // requests this run may make; the gate caps connections per day
     long seconds{};
+    long depth{5}; // price levels printed per side for the watched instrument
     bool spin{};
 };
 
@@ -163,18 +164,26 @@ template <class Incremental, class Snapshot, bool Orders> int run(const Options&
         std::printf("\n");
         const std::uint32_t slot = options.symbol.empty() ? UINT32_MAX : stream.find(options.symbol, options.board);
         if (Orders && slot != UINT32_MAX) {
-            const Order* bid = nullptr;
-            const Order* offer = nullptr;
-            sink.book.for_each(slot, [&](const Order& order) {
-                if (order.side == '0' && (!bid || order.price.to_double() > bid->price.to_double()))
-                    bid = &order;
-                if (order.side == '1' && (!offer || order.price.to_double() < offer->price.to_double()))
-                    offer = &order;
-            });
-            std::printf("  %s/%s %s orders=%zu best bid %.6f x %.0f | best offer %.6f x %.0f\n", options.symbol.c_str(),
-                        options.board.c_str(), stream.synced(slot) ? "synced" : "STALE", sink.book.orders(slot),
-                        bid ? bid->price.to_double() : 0.0, bid ? bid->size.to_double() : 0.0,
-                        offer ? offer->price.to_double() : 0.0, offer ? offer->size.to_double() : 0.0);
+            // The top of the price-level book the connector derives from the order log.
+            Level bids[OrderBook::kDefaultDepth], offers[OrderBook::kDefaultDepth];
+            const std::size_t depth = static_cast<std::size_t>(options.depth);
+            const std::size_t bid_count = sink.book.top(slot, '0', bids, depth);
+            const std::size_t offer_count = sink.book.top(slot, '1', offers, depth);
+            std::printf("  %s/%s %s orders=%zu levels=%zu/%zu best bid %.6f x %.0f | best offer %.6f x %.0f\n",
+                        options.symbol.c_str(), options.board.c_str(), stream.synced(slot) ? "synced" : "STALE",
+                        sink.book.orders(slot), sink.book.levels(slot, '0'), sink.book.levels(slot, '1'),
+                        bid_count ? bids[0].price_value() : 0.0, bid_count ? bids[0].size_value() : 0.0,
+                        offer_count ? offers[0].price_value() : 0.0, offer_count ? offers[0].size_value() : 0.0);
+            for (std::size_t row = 1; row < bid_count || row < offer_count; ++row) {
+                if (row < bid_count)
+                    std::printf("    %2zu %14.6f x %-10.0f", row + 1, bids[row].price_value(), bids[row].size_value());
+                else
+                    std::printf("    %2zu %14s   %-10s", row + 1, "-", "");
+                if (row < offer_count)
+                    std::printf(" | %14.6f x %.0f\n", offers[row].price_value(), offers[row].size_value());
+                else
+                    std::printf(" | %14s\n", "-");
+            }
         }
         std::fflush(stdout);
         if (options.seconds > 0 && now - started >= static_cast<std::uint64_t>(options.seconds) * 1'000'000'000ull)
@@ -184,15 +193,18 @@ template <class Incremental, class Snapshot, bool Orders> int run(const Options&
 }
 
 int usage() {
-    std::fputs("usage: moex_asts_md_runner --market curr|fond --kind orders|trades\n"
-               "                           --incr-a GROUP:PORT[@SOURCE] [--incr-b ...]\n"
-               "                           [--snap-a GROUP:PORT[@SOURCE]] [--snap-b ...]\n"
-               "                           [--interface LOCAL_IP] [--symbol SYMBOL --board BOARD] [--seconds N] [--spin]\n"
-               "                           [--replay HOST:PORT [--replay-budget N]]\n"
-               "Addresses come from the ASTS configuration file: OLR/OLS for orders, TLR/TLS for trades.\n"
-               "--replay enables TCP replay of lost packets from the channel's H connection (off by default);\n"
-               "the gate limits requests per day, so each run makes at most --replay-budget of them (default 20).\n",
-               stderr);
+    std::fputs(
+        "usage: moex_asts_md_runner --market curr|fond --kind orders|trades\n"
+        "                           --incr-a GROUP:PORT[@SOURCE] [--incr-b ...]\n"
+        "                           [--snap-a GROUP:PORT[@SOURCE]] [--snap-b ...]\n"
+        "                           [--interface LOCAL_IP] [--symbol SYMBOL --board BOARD [--depth N]] [--seconds N] "
+        "[--spin]\n"
+        "                           [--replay HOST:PORT [--replay-budget N]]\n"
+        "--depth sets how many price levels per side are printed for the watched instrument (1..20, default 5).\n"
+        "Addresses come from the ASTS configuration file: OLR/OLS for orders, TLR/TLS for trades.\n"
+        "--replay enables TCP replay of lost packets from the channel's H connection (off by default);\n"
+        "the gate limits requests per day, so each run makes at most --replay-budget of them (default 20).\n",
+        stderr);
     return 2;
 }
 
@@ -234,6 +246,12 @@ int main(int argc, char** argv) {
             options.symbol = value;
         } else if (arg == "--board") {
             options.board = value;
+        } else if (arg == "--depth") {
+            options.depth = std::strtol(value, nullptr, 10);
+            if (options.depth < 1 || options.depth > static_cast<long>(OrderBook::kDefaultDepth)) {
+                std::fprintf(stderr, "--depth must be 1..%zu\n", OrderBook::kDefaultDepth);
+                return 2;
+            }
         } else if (arg == "--seconds") {
             options.seconds = std::strtol(value, nullptr, 10);
         } else {
