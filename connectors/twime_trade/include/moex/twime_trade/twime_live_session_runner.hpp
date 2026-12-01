@@ -21,6 +21,9 @@ struct TwimeLiveSessionPolicy {
     std::uint32_t max_reconnect_attempts{3};
     std::uint32_t establish_deadline_ms{10000};
     std::uint32_t graceful_terminate_timeout_ms{3000};
+    // Moves the session clock forward to wall-clock time at start, so protocol timestamps (Establish,
+    // RetransmitRequest) are nanoseconds since the Unix epoch. The clock then advances monotonically.
+    bool align_session_clock_to_wall_time{true};
 };
 
 struct TwimeLiveSessionConfig {
@@ -44,6 +47,9 @@ class TwimeLiveSessionRunner {
                            TwimeFakeClock& session_clock);
 
     void set_time_source(TimeSource time_source);
+    // Milliseconds since the Unix epoch; defaults to the system clock.
+    using WallClockSource = std::function<std::uint64_t()>;
+    void set_wall_clock_source(WallClockSource wall_clock_source);
 
     [[nodiscard]] TwimeLiveSessionRunResult start();
     [[nodiscard]] TwimeLiveSessionRunResult poll_once();
@@ -81,6 +87,7 @@ class TwimeLiveSessionRunner {
     transport::TwimeTcpTransport transport_;
     TwimeSession session_;
     TimeSource time_source_{};
+    WallClockSource wall_clock_source_{};
     TimePoint last_time_point_{};
     bool has_last_time_point_{false};
     TwimeSessionHealthSnapshot health_{};

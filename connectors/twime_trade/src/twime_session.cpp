@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace moex::twime_trade {
 
@@ -149,6 +150,43 @@ std::uint32_t TwimeSession::active_keepalive_interval_ms() const noexcept {
     return active_keepalive_interval_ms_;
 }
 
+void TwimeSession::set_application_listener(TwimeApplicationListener* listener) noexcept {
+    application_listener_ = listener;
+}
+
+TwimeApplicationSendResult TwimeSession::send_application_message(const TwimeEncodeRequest& request) {
+    TwimeApplicationSendResult result;
+    if (state_ != TwimeSessionState::Active) {
+        result.status = TwimeApplicationSendStatus::SessionNotActive;
+        return result;
+    }
+
+    const auto* metadata = moex::twime_sbe::TwimeSchemaView::find_message_by_name(request.message_name);
+    if (metadata == nullptr || metadata->template_id != request.template_id ||
+        metadata->layer != TwimeLayer::Application || metadata->direction != TwimeDirection::ClientToServer) {
+        result.status = TwimeApplicationSendStatus::NotClientApplicationMessage;
+        return result;
+    }
+
+    std::vector<std::byte> bytes;
+    if (codec_.encode_message(request, bytes) != TwimeDecodeError::Ok) {
+        result.status = TwimeApplicationSendStatus::EncodeFailed;
+        return result;
+    }
+
+    TwimeRateLimitDecision rate_limit{};
+    if (send_encoded(std::move(bytes), *metadata, TwimeSessionEventType::OutboundMessage,
+                     std::string(metadata->name) + " sent", &rate_limit, &result.sequence_number)) {
+        result.status = TwimeApplicationSendStatus::Sent;
+    } else if (!rate_limit.allowed) {
+        result.status = TwimeApplicationSendStatus::RateLimited;
+        result.retry_after_ms = rate_limit.retry_after_ms;
+    } else {
+        result.status = TwimeApplicationSendStatus::TransportFailed;
+    }
+    return result;
+}
+
 void TwimeSession::apply_command(const TwimeSessionCommand& command) {
     switch (command.type) {
     case TwimeSessionCommandType::ConnectFake:
@@ -179,7 +217,22 @@ void TwimeSession::force_fault(std::string summary) {
 }
 
 void TwimeSession::on_timer_tick() {
-    if (state_ != TwimeSessionState::Active) {
+    // Recovery can take many request rounds; the session must keep its heartbeat up meanwhile.
+    if (state_ != TwimeSessionState::Active && !(state_ == TwimeSessionState::Recovering && heartbeat_due_ms_ != 0)) {
+        return;
+    }
+
+    const auto silence_limit_ms =
+        static_cast<std::uint64_t>(config_.inbound_silence_timeout_intervals) * active_keepalive_interval_ms_;
+    if (silence_limit_ms != 0 && last_inbound_ms_ != 0 && clock_.now_ms() > last_inbound_ms_ + silence_limit_ms) {
+        // The peer is gone or the path is dead. Requests in flight have an unknown outcome from here on.
+        append_event(TwimeSessionEvent{
+            .type = TwimeSessionEventType::InboundSilenceTimeout,
+            .state = state_,
+            .reason_code = static_cast<std::int64_t>(clock_.now_ms() - last_inbound_ms_),
+            .summary = "no inbound message within the silence timeout",
+        });
+        transition_to(TwimeSessionState::Faulted, "no inbound message within the silence timeout");
         return;
     }
     if (clock_.now_ms() < heartbeat_due_ms_) {
@@ -298,9 +351,7 @@ void TwimeSession::on_byte_transport_opened(std::string summary) {
 }
 
 std::vector<TwimeSessionEvent> TwimeSession::drain_events() {
-    std::vector<TwimeSessionEvent> events = pending_events_;
-    pending_events_.clear();
-    return events;
+    return std::exchange(pending_events_, {});
 }
 
 void TwimeSession::connect_fake() {
@@ -313,15 +364,32 @@ void TwimeSession::connect_fake() {
         return;
     }
 
+    // Faulted is a valid starting point: the caller decides when a reconnect is appropriate, and the recovery
+    // snapshot left by the fault is dirty, so the new session reconciles sequence numbers on EstablishmentAck.
     if (state_ != TwimeSessionState::Created && state_ != TwimeSessionState::Terminated &&
-        state_ != TwimeSessionState::Rejected) {
+        state_ != TwimeSessionState::Rejected && state_ != TwimeSessionState::Faulted) {
         return;
     }
 
     mark_connect_attempt();
     clear_pending_retransmission();
+    recovery_target_next_seq_ = 0;
+    deferred_live_frames_.clear();
+    last_inbound_ms_ = 0;
+    // Nothing from the previous connection may leak into the new one: a stale partial frame ahead of Establish
+    // would corrupt the stream in either direction.
+    pending_outbound_bytes_.clear();
+    pending_outbound_offset_ = 0;
+    frame_assembler_.reset();
+    if (byte_transport_ != nullptr && (byte_transport_->state() == transport::TwimeTransportState::Open ||
+                                       byte_transport_->state() == transport::TwimeTransportState::Opening ||
+                                       byte_transport_->state() == transport::TwimeTransportState::Faulted)) {
+        (void)byte_transport_->close();
+    }
 
+    had_recovery_snapshot_ = false;
     if (const auto snapshot = recovery_store_.load(config_.session_id)) {
+        had_recovery_snapshot_ = true;
         recovery_state_ = *snapshot;
         sequence_state_.reset(recovery_state_.next_outbound_seq, recovery_state_.next_expected_inbound_seq);
         recovering_from_dirty_snapshot_ = !recovery_state_.last_clean_shutdown;
@@ -406,7 +474,7 @@ void TwimeSession::send_terminate() {
 }
 
 void TwimeSession::send_heartbeat() {
-    if (state_ != TwimeSessionState::Active) {
+    if (state_ != TwimeSessionState::Active && state_ != TwimeSessionState::Recovering) {
         return;
     }
     if (!send_message(build_request("Sequence", kTemplateSequence), TwimeSessionEventType::HeartbeatSent,
@@ -516,11 +584,40 @@ void TwimeSession::process_inbound_frame(const TwimeFakeTransportFrame& frame) {
         return;
     }
 
+    last_inbound_ms_ = clock_.now_ms();
+
     const bool inbound_consumes_sequence = consumes_inbound_sequence(decoded);
+    bool retransmitted = pending_retransmission_.active;
+    bool in_order = true;
     const auto expected_inbound_before = sequence_state_.next_expected_inbound_seq();
     std::uint64_t inbound_sequence_number = frame.sequence_number;
-    if (inbound_consumes_sequence && inbound_sequence_number == 0 && byte_transport_ != nullptr) {
-        inbound_sequence_number = expected_inbound_before;
+    // A byte stream carries no sequence numbers, so each application message is numbered here. Exactly the
+    // Count messages after a Retransmission belong to the requested range; anything else is live.
+    const bool byte_stream_numbering =
+        inbound_consumes_sequence && inbound_sequence_number == 0 && byte_transport_ != nullptr;
+    if (byte_stream_numbering) {
+        retransmitted = pending_retransmission_.active && pending_retransmission_.metadata_received;
+        if (retransmitted) {
+            inbound_sequence_number = pending_retransmission_.expected_next_seq;
+        } else if (recovery_target_next_seq_ != 0) {
+            // Live traffic while older messages are still being recovered: hold it back so that everything
+            // is processed, and the recovery cursor persisted, strictly in exchange order.
+            if (deferred_live_frames_.size() >= config_.max_deferred_live_messages) {
+                append_event(TwimeSessionEvent{
+                    .type = TwimeSessionEventType::Faulted,
+                    .state = state_,
+                    .template_id = decoded.header.template_id,
+                    .message_name = std::string(decoded.metadata->name),
+                    .summary = "too many live messages arrived during recovery",
+                });
+                transition_to(TwimeSessionState::Faulted, "too many live messages arrived during recovery");
+                return;
+            }
+            deferred_live_frames_.push_back(frame.bytes);
+            return;
+        } else {
+            inbound_sequence_number = expected_inbound_before;
+        }
     }
     if (inbound_consumes_sequence && inbound_sequence_number == 0) {
         transition_to(TwimeSessionState::Faulted, "fake application message missing sequence number");
@@ -536,6 +633,7 @@ void TwimeSession::process_inbound_frame(const TwimeFakeTransportFrame& frame) {
 
     if (inbound_consumes_sequence) {
         const auto observation = sequence_state_.observe_inbound(inbound_sequence_number, true);
+        in_order = observation.accepted;
         recovery_state_.next_expected_inbound_seq = sequence_state_.next_expected_inbound_seq();
         persist_recovery_state();
 
@@ -552,12 +650,24 @@ void TwimeSession::process_inbound_frame(const TwimeFakeTransportFrame& frame) {
                 .summary = "inbound sequence gap detected",
             });
             if (config_.auto_request_retransmit_on_gap) {
-                request_missing_messages(observation.gap->from_seq_no, observation.gap->to_seq_no,
-                                         "inbound sequence gap detected");
+                begin_recovery(observation.gap->to_seq_no + 1);
             }
         }
 
-        if (pending_retransmission_.active && observation.accepted) {
+        if (byte_stream_numbering) {
+            // The message was numbered from the window itself, so only the count needs tracking. A message
+            // from an operator re-request of an old range is a duplicate here and is not dispatched again.
+            if (retransmitted) {
+                ++pending_retransmission_.received_retransmit_count;
+                ++pending_retransmission_.expected_next_seq;
+                if (pending_retransmission_.received_retransmit_count == pending_retransmission_.requested_count) {
+                    complete_retransmission_window();
+                    if (state_ == TwimeSessionState::Faulted) {
+                        return;
+                    }
+                }
+            }
+        } else if (pending_retransmission_.active && observation.accepted) {
             if (!pending_retransmission_.metadata_received) {
                 append_event(TwimeSessionEvent{
                     .type = TwimeSessionEventType::RetransmissionProtocolViolation,
@@ -585,19 +695,18 @@ void TwimeSession::process_inbound_frame(const TwimeFakeTransportFrame& frame) {
             } else {
                 ++pending_retransmission_.received_retransmit_count;
                 ++pending_retransmission_.expected_next_seq;
-                if (pending_retransmission_.metadata_received &&
-                    pending_retransmission_.received_retransmit_count == pending_retransmission_.requested_count) {
-                    clear_pending_retransmission();
-                    if (state_ == TwimeSessionState::Recovering) {
-                        transition_to(TwimeSessionState::Active,
-                                      "expected retransmitted application messages processed");
+                if (pending_retransmission_.received_retransmit_count == pending_retransmission_.requested_count) {
+                    complete_retransmission_window();
+                    if (state_ == TwimeSessionState::Faulted) {
+                        return;
                     }
                 }
             }
         }
     }
 
-    const auto formatted = formatter_.format(decoded);
+    auto formatted = cert_line(decoded);
+    append_cert_log("IN", formatted);
     inbound_journal_.append(TwimeJournalEntry{
         .sequence_number = inbound_sequence_number,
         .consumes_sequence = inbound_consumes_sequence,
@@ -605,9 +714,8 @@ void TwimeSession::process_inbound_frame(const TwimeFakeTransportFrame& frame) {
         .template_id = decoded.header.template_id,
         .message_name = std::string(decoded.metadata->name),
         .bytes = frame.bytes,
-        .cert_log_line = "IN " + formatted,
+        .cert_log_line = formatted.empty() ? std::string() : "IN " + formatted,
     });
-    append_cert_log("IN", formatted);
     append_event(TwimeSessionEvent{
         .type = TwimeSessionEventType::InboundMessage,
         .state = state_,
@@ -615,10 +723,72 @@ void TwimeSession::process_inbound_frame(const TwimeFakeTransportFrame& frame) {
         .sequence_number = inbound_sequence_number,
         .message_name = std::string(decoded.metadata->name),
         .summary = "inbound message received",
-        .cert_log_line = formatted,
+        .cert_log_line = std::move(formatted),
     });
 
     process_inbound_message(decoded, frame);
+
+    if (application_listener_ != nullptr && in_order && state_ != TwimeSessionState::Faulted) {
+        application_listener_->on_twime_inbound_message(decoded, inbound_sequence_number,
+                                                        retransmitted && inbound_consumes_sequence);
+    }
+
+    // Recovery finished during this message: release the live messages held back meanwhile, in arrival order.
+    if (recovery_target_next_seq_ == 0 && !replaying_deferred_frames_ && !deferred_live_frames_.empty()) {
+        replaying_deferred_frames_ = true;
+        while (!deferred_live_frames_.empty() && state_ != TwimeSessionState::Faulted &&
+               recovery_target_next_seq_ == 0) {
+            TwimeFakeTransportFrame deferred{.bytes = std::move(deferred_live_frames_.front())};
+            deferred_live_frames_.pop_front();
+            process_inbound_frame(deferred);
+        }
+        replaying_deferred_frames_ = false;
+    }
+}
+
+bool TwimeSession::begin_recovery(std::uint64_t target_next_seq) {
+    const auto cursor = sequence_state_.next_expected_inbound_seq();
+    if (target_next_seq <= cursor) {
+        return true;
+    }
+    if (target_next_seq - cursor > config_.max_recovery_backlog_messages) {
+        append_event(TwimeSessionEvent{
+            .type = TwimeSessionEventType::RetransmitLimitViolation,
+            .state = state_,
+            .gap_from = cursor,
+            .gap_to = target_next_seq - 1,
+            .summary = "missed message range exceeds max_recovery_backlog_messages",
+        });
+        transition_to(TwimeSessionState::Faulted, "missed message range exceeds max_recovery_backlog_messages");
+        return false;
+    }
+    recovery_target_next_seq_ = std::max(recovery_target_next_seq_, target_next_seq);
+    if (!pending_retransmission_.active) {
+        request_next_recovery_chunk();
+    }
+    return state_ != TwimeSessionState::Faulted;
+}
+
+void TwimeSession::request_next_recovery_chunk() {
+    const auto cursor = sequence_state_.next_expected_inbound_seq();
+    const auto remaining = recovery_target_next_seq_ - cursor;
+    const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(remaining, max_retransmit_request_count()));
+    send_retransmit_request(cursor, count);
+}
+
+void TwimeSession::complete_retransmission_window() {
+    clear_pending_retransmission();
+    if (recovery_target_next_seq_ != 0) {
+        if (sequence_state_.next_expected_inbound_seq() < recovery_target_next_seq_) {
+            // The exchange limits one request; keep asking until the whole missed range is in.
+            request_next_recovery_chunk();
+            return;
+        }
+        recovery_target_next_seq_ = 0;
+    }
+    if (state_ == TwimeSessionState::Recovering) {
+        transition_to(TwimeSessionState::Active, "expected retransmitted application messages processed");
+    }
 }
 
 void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, const TwimeFakeTransportFrame& frame) {
@@ -634,7 +804,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, c
                 .reason_code = static_cast<std::int64_t>(keepalive),
                 .message_name = std::string(message.metadata->name),
                 .summary = "EstablishmentAck KeepaliveInterval out of range",
-                .cert_log_line = formatter_.format(message),
+                .cert_log_line = cert_line(message),
             });
             transition_to(TwimeSessionState::Faulted, "EstablishmentAck KeepaliveInterval out of range");
             return;
@@ -660,9 +830,11 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, c
                 .gap_to = ack_next_seq,
                 .message_name = std::string(message.metadata->name),
                 .summary = "EstablishmentAck NextSeqNo indicates message counter reset",
-                .cert_log_line = formatter_.format(message),
+                .cert_log_line = cert_line(message),
             });
-        } else if (recovering_from_dirty_snapshot_ && ack_next_seq > expected_before) {
+        } else if (had_recovery_snapshot_ && ack_next_seq > expected_before) {
+            // Messages were sent to this login while it was away. This holds after a clean shutdown as well:
+            // resting orders keep trading while the session is down.
             transition_to(TwimeSessionState::Recovering, "EstablishmentAck indicates missing inbound messages");
             append_event(TwimeSessionEvent{
                 .type = TwimeSessionEventType::SequenceGapDetected,
@@ -672,10 +844,9 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, c
                 .gap_to = ack_next_seq - 1,
                 .message_name = std::string(message.metadata->name),
                 .summary = "EstablishmentAck NextSeqNo indicates missing inbound messages",
-                .cert_log_line = formatter_.format(message),
+                .cert_log_line = cert_line(message),
             });
-            waiting_for_retransmission =
-                request_missing_messages(expected_before, ack_next_seq - 1, "EstablishmentAck gap reconciliation");
+            waiting_for_retransmission = begin_recovery(ack_next_seq);
         } else {
             sequence_state_.restore_expected_inbound_next(ack_next_seq);
             recovery_state_.next_expected_inbound_seq = sequence_state_.next_expected_inbound_seq();
@@ -698,7 +869,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, c
             .reason_code = *last_reject_code_,
             .message_name = std::string(message.metadata->name),
             .summary = "EstablishmentReject received",
-            .cert_log_line = formatter_.format(message),
+            .cert_log_line = cert_line(message),
         });
         transition_to(TwimeSessionState::Rejected, "EstablishmentReject received");
         break;
@@ -713,7 +884,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, c
             .reason_code = static_cast<std::int64_t>(termination_code),
             .message_name = std::string(message.metadata->name),
             .summary = "Terminate received",
-            .cert_log_line = formatter_.format(message),
+            .cert_log_line = cert_line(message),
         });
         if (termination_code == 0) {
             terminate_response_received_ = true;
@@ -733,10 +904,15 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, c
             .sequence_number = frame.sequence_number,
             .message_name = std::string(message.metadata->name),
             .summary = "Sequence heartbeat received",
-            .cert_log_line = formatter_.format(message),
+            .cert_log_line = cert_line(message),
         });
 
-        if (const auto next_seq = field_unsigned(message, "NextSeqNo")) {
+        // While a byte-stream recovery is running the peer's NextSeqNo is ahead of the cursor by design; the
+        // check resumes once the backlog and the held-back live messages are in.
+        const bool recovery_in_progress = recovery_target_next_seq_ != 0 || !deferred_live_frames_.empty();
+        if (const auto next_seq = field_unsigned(message, "NextSeqNo");
+            next_seq.has_value() && !(byte_transport_ != nullptr && recovery_in_progress) &&
+            *next_seq > recovery_target_next_seq_) {
             if (const auto gap = sequence_state_.observe_peer_next_seq(*next_seq)) {
                 transition_to(TwimeSessionState::Recovering, "peer NextSeqNo indicates a gap");
                 append_event(TwimeSessionEvent{
@@ -747,10 +923,10 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, c
                     .gap_to = gap->to_seq_no,
                     .message_name = std::string(message.metadata->name),
                     .summary = "peer NextSeqNo indicates a gap",
-                    .cert_log_line = formatter_.format(message),
+                    .cert_log_line = cert_line(message),
                 });
                 if (config_.auto_request_retransmit_on_gap) {
-                    request_missing_messages(gap->from_seq_no, gap->to_seq_no, "peer NextSeqNo indicates a gap");
+                    begin_recovery(gap->to_seq_no + 1);
                 }
             }
         }
@@ -764,7 +940,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, c
             .sequence_number = frame.sequence_number,
             .message_name = std::string(message.metadata->name),
             .summary = "Retransmission metadata received",
-            .cert_log_line = formatter_.format(message),
+            .cert_log_line = cert_line(message),
         });
         const auto next_seq = field_unsigned(message, "NextSeqNo");
         const auto count = field_unsigned(message, "Count");
@@ -784,7 +960,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, c
             .sequence_number = frame.sequence_number,
             .message_name = std::string(message.metadata->name),
             .summary = "FloodReject received",
-            .cert_log_line = formatter_.format(message),
+            .cert_log_line = cert_line(message),
         });
         break;
     }
@@ -798,7 +974,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, c
             .reason_code = *last_reject_code_,
             .message_name = std::string(message.metadata->name),
             .summary = "SessionReject received",
-            .cert_log_line = formatter_.format(message),
+            .cert_log_line = cert_line(message),
         });
         break;
     }
@@ -812,45 +988,13 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message, c
             .reason_code = *last_reject_code_,
             .message_name = std::string(message.metadata->name),
             .summary = "BusinessMessageReject received",
-            .cert_log_line = formatter_.format(message),
+            .cert_log_line = cert_line(message),
         });
         break;
     }
     default:
         break;
     }
-}
-
-bool TwimeSession::request_missing_messages(std::uint64_t from_seq_no, std::uint64_t to_seq_no,
-                                            std::string /*summary*/) {
-    if (to_seq_no < from_seq_no) {
-        append_event(TwimeSessionEvent{
-            .type = TwimeSessionEventType::RetransmitLimitViolation,
-            .state = state_,
-            .gap_from = from_seq_no,
-            .gap_to = to_seq_no,
-            .summary = "invalid retransmission range",
-        });
-        transition_to(TwimeSessionState::Faulted, "invalid retransmission range");
-        return false;
-    }
-
-    const auto count64 = (to_seq_no - from_seq_no) + 1ULL;
-    if (count64 > static_cast<std::uint64_t>(max_retransmit_request_count()) ||
-        count64 > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
-        append_event(TwimeSessionEvent{
-            .type = TwimeSessionEventType::RetransmitLimitViolation,
-            .state = state_,
-            .gap_from = from_seq_no,
-            .gap_to = to_seq_no,
-            .summary = "retransmission range exceeds supported fake-session limits",
-        });
-        transition_to(TwimeSessionState::Faulted, "retransmission range exceeds supported fake-session limits");
-        return false;
-    }
-
-    send_retransmit_request(from_seq_no, static_cast<std::uint32_t>(count64));
-    return state_ != TwimeSessionState::Faulted;
 }
 
 bool TwimeSession::validate_keepalive_interval(std::uint64_t value) {
@@ -924,7 +1068,7 @@ bool TwimeSession::validate_retransmission_window(std::uint64_t next_seq_no, std
             .sequence_number = frame.sequence_number,
             .message_name = std::string(message.metadata->name),
             .summary = "Retransmission metadata received without a pending request",
-            .cert_log_line = formatter_.format(message),
+            .cert_log_line = cert_line(message),
         });
         transition_to(TwimeSessionState::Faulted, "Retransmission metadata received without a pending request");
         return false;
@@ -941,7 +1085,7 @@ bool TwimeSession::validate_retransmission_window(std::uint64_t next_seq_no, std
             .gap_to = pending_retransmission_.expected_final_next_seq,
             .message_name = std::string(message.metadata->name),
             .summary = "Retransmission metadata does not match pending request",
-            .cert_log_line = formatter_.format(message),
+            .cert_log_line = cert_line(message),
         });
         transition_to(TwimeSessionState::Faulted, "Retransmission metadata does not match pending request");
         return false;
@@ -951,12 +1095,16 @@ bool TwimeSession::validate_retransmission_window(std::uint64_t next_seq_no, std
 }
 
 void TwimeSession::transition_to(TwimeSessionState new_state, std::string summary) {
+    const bool changed = state_ != new_state;
     state_ = new_state;
     append_event(TwimeSessionEvent{
         .type = TwimeSessionEventType::StateChanged,
         .state = new_state,
         .summary = std::move(summary),
     });
+    if (changed && application_listener_ != nullptr) {
+        application_listener_->on_twime_session_state_changed(new_state);
+    }
 }
 
 void TwimeSession::append_event(TwimeSessionEvent event) {
@@ -967,6 +1115,13 @@ void TwimeSession::append_event(TwimeSessionEvent event) {
 }
 
 void TwimeSession::append_cert_log(const std::string& direction, const std::string& formatted_message) {
+    if (!config_.cert_log_enabled) {
+        return;
+    }
+    if (config_.max_cert_log_lines != 0 && cert_log_lines_.size() >= config_.max_cert_log_lines * 2) {
+        cert_log_lines_.erase(cert_log_lines_.begin(),
+                              cert_log_lines_.begin() + static_cast<std::ptrdiff_t>(config_.max_cert_log_lines));
+    }
     cert_log_lines_.push_back(direction + " " + formatted_message);
 }
 
@@ -979,6 +1134,22 @@ void TwimeSession::persist_recovery_state() {
 bool TwimeSession::write_outbound_bytes(std::span<const std::byte> bytes) {
     if (byte_transport_ == nullptr) {
         return true;
+    }
+
+    // Give the transport a chance to take what is already queued before judging the backlog.
+    if (!pending_outbound_bytes_.empty() && !flush_pending_outbound_bytes()) {
+        return false;
+    }
+    const auto backlog = pending_outbound_bytes_.size() - pending_outbound_offset_;
+    if (backlog + bytes.size() > config_.max_pending_outbound_bytes) {
+        // The peer is not reading. Queueing more would report success for messages that may never leave.
+        append_event(TwimeSessionEvent{
+            .type = TwimeSessionEventType::Faulted,
+            .state = state_,
+            .summary = "outbound backlog exceeds max_pending_outbound_bytes",
+        });
+        transition_to(TwimeSessionState::Faulted, "outbound backlog exceeds max_pending_outbound_bytes");
+        return false;
     }
 
     if (!bytes.empty()) {
@@ -1037,52 +1208,69 @@ bool TwimeSession::flush_pending_outbound_bytes() {
 
 bool TwimeSession::send_message(const TwimeEncodeRequest& request, TwimeSessionEventType event_type,
                                 std::string summary) {
+    const auto* metadata = moex::twime_sbe::TwimeSchemaView::find_message_by_template_id(request.template_id);
     std::vector<std::byte> bytes;
-    const auto encode_error = codec_.encode_message(request, bytes);
-    if (encode_error != TwimeDecodeError::Ok) {
+    if (metadata == nullptr || codec_.encode_message(request, bytes) != TwimeDecodeError::Ok) {
         transition_to(TwimeSessionState::Faulted, "failed to encode outbound message");
         return false;
     }
+    return send_encoded(std::move(bytes), *metadata, event_type, std::move(summary), nullptr, nullptr);
+}
 
-    DecodedTwimeMessage decoded;
-    if (codec_.decode_message(bytes, decoded) != TwimeDecodeError::Ok) {
-        transition_to(TwimeSessionState::Faulted, "failed to decode outbound message");
-        return false;
+bool TwimeSession::send_encoded(std::vector<std::byte> bytes, const moex::twime_sbe::TwimeMessageMetadata& metadata,
+                                TwimeSessionEventType event_type, std::string summary,
+                                TwimeRateLimitDecision* soft_trading_rate_limit, std::uint64_t* out_sequence_number) {
+    // The text form exists only for the certification log; decoding our own bytes back is skipped without it.
+    std::string formatted;
+    if (config_.cert_log_enabled) {
+        DecodedTwimeMessage decoded;
+        if (codec_.decode_message(bytes, decoded) != TwimeDecodeError::Ok) {
+            transition_to(TwimeSessionState::Faulted, "failed to decode outbound message");
+            return false;
+        }
+        formatted = formatter_.format(decoded);
     }
 
-    const auto classification = classify_outbound_message(*decoded.metadata);
+    const auto classification = classify_outbound_message(metadata);
     const auto rate_limit_decision = rate_limit_model_.observe_send(clock_.now_ms(), classification);
     if (!rate_limit_decision.allowed) {
-        if (rate_limit_decision.heartbeat_rate_violation) {
+        if (soft_trading_rate_limit != nullptr && !rate_limit_decision.heartbeat_rate_violation) {
+            *soft_trading_rate_limit = rate_limit_decision;
             append_event(TwimeSessionEvent{
-                .type = TwimeSessionEventType::HeartbeatRateViolation,
+                .type = TwimeSessionEventType::ApplicationSendRateLimited,
                 .state = state_,
-                .template_id = decoded.header.template_id,
-                .message_name = std::string(decoded.metadata->name),
-                .summary = "more than three heartbeat messages per second in fake model",
-                .cert_log_line = formatter_.format(decoded),
+                .template_id = metadata.template_id,
+                .message_name = std::string(metadata.name),
+                .summary = "local rate-limit model refused application message; nothing was sent",
             });
-            transition_to(TwimeSessionState::Faulted, "heartbeat rate violation");
-        } else {
-            append_event(TwimeSessionEvent{
-                .type = TwimeSessionEventType::Faulted,
-                .state = state_,
-                .template_id = decoded.header.template_id,
-                .message_name = std::string(decoded.metadata->name),
-                .summary = "rate-limit model rejected outbound message",
-                .cert_log_line = formatter_.format(decoded),
-            });
-            transition_to(TwimeSessionState::Faulted, "rate-limit model rejected outbound message");
+            return false;
         }
+        const bool heartbeat = rate_limit_decision.heartbeat_rate_violation;
+        append_event(TwimeSessionEvent{
+            .type = heartbeat ? TwimeSessionEventType::HeartbeatRateViolation : TwimeSessionEventType::Faulted,
+            .state = state_,
+            .template_id = metadata.template_id,
+            .message_name = std::string(metadata.name),
+            .summary = heartbeat ? "more than three heartbeat messages per second in fake model"
+                                 : "rate-limit model rejected outbound message",
+            .cert_log_line = formatted,
+        });
+        transition_to(TwimeSessionState::Faulted,
+                      heartbeat ? "heartbeat rate violation" : "rate-limit model rejected outbound message");
         return false;
     }
 
-    const bool consumes_sequence = decoded.metadata->layer == TwimeLayer::Application &&
-                                   decoded.metadata->direction == TwimeDirection::ClientToServer;
+    const bool consumes_sequence =
+        metadata.layer == TwimeLayer::Application && metadata.direction == TwimeDirection::ClientToServer;
     const auto transport_sequence = consumes_sequence ? sequence_state_.reserve_outbound_sequence(true) : 0;
-    persist_recovery_state();
+    if (consumes_sequence) {
+        // Only sequenced messages move the recovery state; session-level sends have nothing new to persist.
+        persist_recovery_state();
+    }
+    if (out_sequence_number != nullptr) {
+        *out_sequence_number = transport_sequence;
+    }
 
-    const auto formatted = formatter_.format(decoded);
     if (fake_transport_ != nullptr) {
         fake_transport_->send_outbound_frame(TwimeFakeTransportFrame{
             .bytes = bytes,
@@ -1092,26 +1280,30 @@ bool TwimeSession::send_message(const TwimeEncodeRequest& request, TwimeSessionE
     } else if (!write_outbound_bytes(bytes)) {
         return false;
     }
+    append_cert_log("OUT", formatted);
     outbound_journal_.append(TwimeJournalEntry{
         .sequence_number = transport_sequence,
         .consumes_sequence = consumes_sequence,
         .recoverable = false,
-        .template_id = decoded.header.template_id,
-        .message_name = std::string(decoded.metadata->name),
-        .bytes = bytes,
-        .cert_log_line = "OUT " + formatted,
+        .template_id = metadata.template_id,
+        .message_name = std::string(metadata.name),
+        .bytes = std::move(bytes),
+        .cert_log_line = formatted.empty() ? std::string() : "OUT " + formatted,
     });
-    append_cert_log("OUT", formatted);
     append_event(TwimeSessionEvent{
         .type = event_type,
         .state = state_,
-        .template_id = decoded.header.template_id,
+        .template_id = metadata.template_id,
         .sequence_number = consumes_sequence ? transport_sequence : 0,
-        .message_name = std::string(decoded.metadata->name),
+        .message_name = std::string(metadata.name),
         .summary = std::move(summary),
-        .cert_log_line = formatted,
+        .cert_log_line = std::move(formatted),
     });
     return true;
+}
+
+std::string TwimeSession::cert_line(const DecodedTwimeMessage& message) const {
+    return config_.cert_log_enabled ? formatter_.format(message) : std::string();
 }
 
 std::uint64_t TwimeSession::next_heartbeat_due_ms() const noexcept {

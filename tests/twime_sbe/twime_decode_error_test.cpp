@@ -80,6 +80,34 @@ int main() {
         moex::twime_sbe::test::require(codec.decode_message(string_bytes, decoded) ==
                                            moex::twime_sbe::TwimeDecodeError::InvalidStringEncoding,
                                        "InvalidStringEncoding not returned");
+        // Encoding refuses values that do not fit the wire type instead of wrapping or truncating them.
+        const auto encode_with = [&codec](std::string_view field_name, const moex::twime_sbe::TwimeFieldValue& value) {
+            auto order = moex::twime_sbe::test::make_sample_request("NewOrderSingle");
+            for (auto& field : order.fields) {
+                if (field.name == field_name) {
+                    field.value = value;
+                }
+            }
+            std::vector<std::byte> encoded;
+            return codec.encode_message(order, encoded);
+        };
+        using moex::twime_sbe::TwimeDecodeError;
+        using moex::twime_sbe::TwimeFieldValue;
+        moex::twime_sbe::test::require(encode_with("OrderQty", TwimeFieldValue::unsigned_integer(5)) ==
+                                           TwimeDecodeError::Ok,
+                                       "in-range order must encode");
+        moex::twime_sbe::test::require(encode_with("OrderQty", TwimeFieldValue::unsigned_integer(4'294'967'301ULL)) ==
+                                           TwimeDecodeError::InvalidFieldValue,
+                                       "OrderQty beyond uint32 must be refused, not wrapped to 5");
+        moex::twime_sbe::test::require(encode_with("SecurityID", TwimeFieldValue::signed_integer(4'295'315'286LL)) ==
+                                           TwimeDecodeError::InvalidFieldValue,
+                                       "SecurityID beyond int32 must be refused, not wrapped");
+        moex::twime_sbe::test::require(encode_with("Account", TwimeFieldValue::string("ABCDEFGH")) !=
+                                           TwimeDecodeError::Ok,
+                                       "Account longer than 7 characters must be refused");
+        moex::twime_sbe::test::require(
+            encode_with("Account", TwimeFieldValue::string("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123")) != TwimeDecodeError::Ok,
+            "a string longer than any TWIME field must be refused, not truncated");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

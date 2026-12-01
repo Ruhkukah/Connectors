@@ -18,6 +18,8 @@ struct TwimeRecoveryState {
     std::uint64_t last_establishment_id{0};
     std::uint64_t recovery_epoch{1};
     bool last_clean_shutdown{true};
+
+    friend bool operator==(const TwimeRecoveryState&, const TwimeRecoveryState&) = default;
 };
 
 class TwimeRecoveryStateStore {
@@ -51,7 +53,7 @@ class TwimeBoundedJournal {
   public:
     explicit TwimeBoundedJournal(std::size_t capacity = 64);
 
-    void append(const TwimeJournalEntry& entry);
+    void append(TwimeJournalEntry entry);
     [[nodiscard]] std::vector<TwimeJournalEntry> last_n(std::size_t count) const;
     [[nodiscard]] std::span<const TwimeJournalEntry> entries() const noexcept;
     [[nodiscard]] std::size_t size() const noexcept;

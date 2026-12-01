@@ -3,6 +3,7 @@
 #include "twime_test_support.hpp"
 
 #include <iostream>
+#include <utility>
 
 int main() {
     try {
@@ -44,6 +45,29 @@ int main() {
         moex::twime_sbe::test::require(message_counter_reset_result.final_state ==
                                            moex::twime_trade::TwimeSessionState::Active,
                                        "message_counter_reset should finish Active");
+        // Phase 2G order-flow scenarios: each must run clean and end with the expected order-flow event.
+        using moex::twime_trade::TwimeOrderFlowEventType;
+        const std::pair<const char*, TwimeOrderFlowEventType> order_scenarios[] = {
+            {"twime_order_new_accept_fill", TwimeOrderFlowEventType::OrderExecution},
+            {"twime_order_cancel", TwimeOrderFlowEventType::OrderCancelled},
+            {"twime_order_replace", TwimeOrderFlowEventType::OrderReplaced},
+            {"twime_order_mass_cancel", TwimeOrderFlowEventType::MassCancelAccepted},
+            {"twime_order_business_reject", TwimeOrderFlowEventType::RequestRejected},
+        };
+        for (const auto& [scenario_id, expected_last_event] : order_scenarios) {
+            const auto scenario = moex::twime_trade::TwimeCertScenarioRunner::builtin(scenario_id);
+            moex::twime_sbe::test::require(scenario.has_value(), "builtin TWIME order scenario missing");
+            const auto result = moex::twime_trade::TwimeCertScenarioRunner{}.run(*scenario);
+            moex::twime_sbe::test::require(result.error_message.empty(), "order scenario returned unexpected error");
+            moex::twime_sbe::test::require(!result.order_events.empty() &&
+                                               result.order_events.back().type == expected_last_event,
+                                           "order scenario did not end with the expected order-flow event");
+            bool unmatched = false;
+            for (const auto& event : result.order_events) {
+                unmatched = unmatched || event.type == TwimeOrderFlowEventType::UnmatchedResponse;
+            }
+            moex::twime_sbe::test::require(!unmatched, "order scenario produced an unmatched response");
+        }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -489,6 +489,194 @@ TwimeCertScenario business_reject_non_recoverable() {
     };
 }
 
+TwimeEncodeRequest response(std::string_view name, std::uint16_t template_id,
+                            std::initializer_list<TwimeFieldInput> overrides) {
+    auto out = request_with_defaults(name, template_id);
+    for (const auto& override_field : overrides) {
+        for (auto& field : out.fields) {
+            if (field.name == override_field.name) {
+                field.value = override_field.value;
+            }
+        }
+    }
+    return out;
+}
+
+constexpr std::int64_t kScenarioOrderId = 9001001;
+
+TwimeCertScenarioAction submit_day_order_action() {
+    return {
+        .kind = TwimeCertScenarioActionKind::SubmitNewOrder,
+        .new_order =
+            {
+                .security_id = 347990,
+                .side = TwimeOrderSide::Buy,
+                .price_mantissa = 100000,
+                .quantity = 5,
+                .cl_ord_link_id = 7895424,
+                .account = "AAAA",
+            },
+    };
+}
+
+TwimeCertScenarioAction new_order_response_action(std::uint64_t cl_ord_id, std::uint64_t sequence_number) {
+    return {
+        .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
+        .message = response("NewOrderSingleResponse", 7015,
+                            {
+                                {"ClOrdID", TwimeFieldValue::unsigned_integer(cl_ord_id)},
+                                {"OrderID", TwimeFieldValue::signed_integer(kScenarioOrderId)},
+                            }),
+        .sequence_number = sequence_number,
+    };
+}
+
+TwimeCertScenario order_new_accept_fill() {
+    return {
+        .scenario_id = "twime_order_new_accept_fill",
+        .title = "Synthetic TWIME new day order accepted and filled",
+        .config = default_config(),
+        .actions =
+            {
+                {.kind = TwimeCertScenarioActionKind::Connect},
+                establish_ack_action(11, 1000),
+                submit_day_order_action(),
+                new_order_response_action(1, 11),
+                {
+                    .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
+                    .message = response("ExecutionSingleReport", 7019,
+                                        {
+                                            {"ClOrdID", TwimeFieldValue::unsigned_integer(1)},
+                                            {"OrderID", TwimeFieldValue::signed_integer(kScenarioOrderId)},
+                                            {"LastQty", TwimeFieldValue::unsigned_integer(5)},
+                                            {"OrderQty", TwimeFieldValue::unsigned_integer(0)},
+                                        }),
+                    .sequence_number = 12,
+                },
+            },
+        .expected_final_state = TwimeSessionState::Active,
+    };
+}
+
+TwimeCertScenario order_cancel() {
+    return {
+        .scenario_id = "twime_order_cancel",
+        .title = "Synthetic TWIME order cancel",
+        .config = default_config(),
+        .actions =
+            {
+                {.kind = TwimeCertScenarioActionKind::Connect},
+                establish_ack_action(11, 1000),
+                submit_day_order_action(),
+                new_order_response_action(1, 11),
+                {
+                    .kind = TwimeCertScenarioActionKind::SubmitCancel,
+                    .cancel_order = {.order_id = kScenarioOrderId, .security_id = 347990, .account = "AAAA"},
+                },
+                {
+                    .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
+                    .message = response("OrderCancelResponse", 7017,
+                                        {
+                                            {"ClOrdID", TwimeFieldValue::unsigned_integer(2)},
+                                            {"OrderID", TwimeFieldValue::signed_integer(kScenarioOrderId)},
+                                        }),
+                    .sequence_number = 12,
+                },
+            },
+        .expected_final_state = TwimeSessionState::Active,
+    };
+}
+
+TwimeCertScenario order_replace() {
+    return {
+        .scenario_id = "twime_order_replace",
+        .title = "Synthetic TWIME order replace",
+        .config = default_config(),
+        .actions =
+            {
+                {.kind = TwimeCertScenarioActionKind::Connect},
+                establish_ack_action(11, 1000),
+                submit_day_order_action(),
+                new_order_response_action(1, 11),
+                {
+                    .kind = TwimeCertScenarioActionKind::SubmitReplace,
+                    .replace_order =
+                        {
+                            .order_id = kScenarioOrderId,
+                            .security_id = 347990,
+                            .price_mantissa = 100500,
+                            .quantity = 5,
+                            .cl_ord_link_id = 7895424,
+                            .account = "AAAA",
+                        },
+                },
+                {
+                    .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
+                    .message = response("OrderReplaceResponse", 7018,
+                                        {
+                                            {"ClOrdID", TwimeFieldValue::unsigned_integer(2)},
+                                            {"OrderID", TwimeFieldValue::signed_integer(kScenarioOrderId + 1)},
+                                            {"PrevOrderID", TwimeFieldValue::signed_integer(kScenarioOrderId)},
+                                            {"Price", TwimeFieldValue::decimal(100500)},
+                                        }),
+                    .sequence_number = 12,
+                },
+            },
+        .expected_final_state = TwimeSessionState::Active,
+    };
+}
+
+TwimeCertScenario order_mass_cancel() {
+    return {
+        .scenario_id = "twime_order_mass_cancel",
+        .title = "Synthetic TWIME mass cancel",
+        .config = default_config(),
+        .actions =
+            {
+                {.kind = TwimeCertScenarioActionKind::Connect},
+                establish_ack_action(11, 1000),
+                {
+                    .kind = TwimeCertScenarioActionKind::SubmitMassCancel,
+                    .mass_cancel = {.security_id = 347990, .security_type_mask = 0x01, .account = "AAAA"},
+                },
+                {
+                    .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
+                    .message = response("OrderMassCancelResponse", 7007,
+                                        {
+                                            {"ClOrdID", TwimeFieldValue::unsigned_integer(1)},
+                                            {"TotalAffectedOrders", TwimeFieldValue::signed_integer(0)},
+                                        }),
+                    .sequence_number = 11,
+                },
+            },
+        .expected_final_state = TwimeSessionState::Active,
+    };
+}
+
+TwimeCertScenario order_business_reject() {
+    return {
+        .scenario_id = "twime_order_business_reject",
+        .title = "Synthetic TWIME new order rejected by BusinessMessageReject",
+        .config = default_config(),
+        .actions =
+            {
+                {.kind = TwimeCertScenarioActionKind::Connect},
+                establish_ack_action(11, 1000),
+                submit_day_order_action(),
+                {
+                    .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
+                    .message = request("BusinessMessageReject", 5009,
+                                       {
+                                           {"ClOrdID", TwimeFieldValue::unsigned_integer(1)},
+                                           {"Timestamp", TwimeFieldValue::timestamp(1'715'000'000'000'000'300ULL)},
+                                           {"OrdRejReason", TwimeFieldValue::signed_integer(-12)},
+                                       }),
+                },
+            },
+        .expected_final_state = TwimeSessionState::Active,
+    };
+}
+
 } // namespace
 
 TwimeCertScenarioResult TwimeCertScenarioRunner::run(const TwimeCertScenario& scenario) const {
@@ -499,7 +687,9 @@ TwimeCertScenarioResult TwimeCertScenarioRunner::run(const TwimeCertScenario& sc
         recovery_store.save(scenario.config.session_id, *scenario.initial_recovery_state);
     }
     TwimeSession session(scenario.config, transport, recovery_store, clock);
+    TwimeOrderFlow order_flow(TwimeOrderFlowConfig{}, session, clock);
     moex::twime_sbe::TwimeCodec codec;
+    std::optional<TwimeOrderSubmitResult> submitted;
 
     TwimeCertScenarioResult result{
         .scenario_id = scenario.scenario_id,
@@ -551,14 +741,36 @@ TwimeCertScenarioResult TwimeCertScenarioRunner::run(const TwimeCertScenario& sc
                 .count = action.retransmit_count,
             });
             break;
+        case TwimeCertScenarioActionKind::SubmitNewOrder:
+            submitted = order_flow.submit_new_order(action.new_order);
+            break;
+        case TwimeCertScenarioActionKind::SubmitCancel:
+            submitted = order_flow.submit_cancel(action.cancel_order);
+            break;
+        case TwimeCertScenarioActionKind::SubmitReplace:
+            submitted = order_flow.submit_replace(action.replace_order);
+            break;
+        case TwimeCertScenarioActionKind::SubmitMassCancel:
+            submitted = order_flow.submit_mass_cancel(action.mass_cancel);
+            break;
         }
 
         auto events = session.drain_events();
         result.events.insert(result.events.end(), events.begin(), events.end());
+        auto order_events = order_flow.drain_events();
+        result.order_events.insert(result.order_events.end(), order_events.begin(), order_events.end());
+        if (submitted.has_value() && !submitted->sent()) {
+            result.error_message = "scripted TWIME order request was refused locally";
+            break;
+        }
+        submitted.reset();
     }
 
     result.final_state = session.state();
     result.cert_log_lines = session.cert_log_lines();
+    if (!result.error_message.empty()) {
+        return result;
+    }
     if (scenario.expected_final_state.has_value() && result.final_state != *scenario.expected_final_state) {
         result.error_message = "unexpected final TWIME fake-session state";
     }
@@ -610,6 +822,21 @@ std::optional<TwimeCertScenario> TwimeCertScenarioRunner::builtin(std::string_vi
     }
     if (scenario_id == "twime_business_reject_non_recoverable") {
         return business_reject_non_recoverable();
+    }
+    if (scenario_id == "twime_order_new_accept_fill") {
+        return order_new_accept_fill();
+    }
+    if (scenario_id == "twime_order_cancel") {
+        return order_cancel();
+    }
+    if (scenario_id == "twime_order_replace") {
+        return order_replace();
+    }
+    if (scenario_id == "twime_order_mass_cancel") {
+        return order_mass_cancel();
+    }
+    if (scenario_id == "twime_order_business_reject") {
+        return order_business_reject();
     }
     return std::nullopt;
 }

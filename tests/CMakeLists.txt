@@ -96,6 +96,10 @@ moex_add_twime_case_runner(twime_session_tests tests/twime_trade
     twime_retransmit_request_test twime_retransmit_limit_test twime_retransmission_test
     twime_flood_reject_test twime_business_reject_test twime_cert_scenario_runner_test)
 
+moex_add_twime_case_runner(twime_order_flow_tests tests/twime_trade
+    twime_order_flow_new_order_test twime_order_flow_cancel_replace_test
+    twime_order_flow_reject_test twime_order_flow_uncertain_test twime_inbound_silence_timeout_test)
+
 moex_add_twime_case_runner(twime_byte_transport_tests tests/twime_trade
     twime_loopback_transport_test=tests/twime_trade/transport/twime_loopback_transport_test.cpp
     twime_transport_partial_read_test=tests/twime_trade/transport/twime_transport_partial_read_test.cpp
@@ -103,7 +107,8 @@ moex_add_twime_case_runner(twime_byte_transport_tests tests/twime_trade
     twime_transport_remote_close_test=tests/twime_trade/transport/twime_transport_remote_close_test.cpp
     twime_transport_fault_injection_test=tests/twime_trade/transport/twime_transport_fault_injection_test.cpp
     twime_session_byte_stream_establish_test twime_session_byte_stream_fragmentation_test
-    twime_session_byte_stream_batched_frames_test)
+    twime_session_byte_stream_batched_frames_test twime_session_reconnect_backlog_test
+    twime_recovery_backlog_test)
 
 moex_add_twime_case_runner(twime_tcp_transport_tests tests/twime_trade/transport
     twime_tcp_transport_connect_test twime_tcp_transport_partial_read_test
@@ -270,6 +275,8 @@ add_cert_scenario_test(twime_cert_runner_session_establish cert/scenarios/twime/
 add_cert_scenario_test(twime_cert_runner_client_sequence_heartbeat cert/scenarios/twime/client_sequence_heartbeat_null_nextseqno.yaml twime-cert-runner)
 add_cert_scenario_test(twime_cert_runner_terminate_requires_inbound cert/scenarios/twime/terminate_requires_inbound_terminate.yaml twime-cert-runner)
 add_cert_scenario_test(twime_cert_runner_message_counter_reset cert/scenarios/twime/message_counter_reset.yaml twime-cert-runner)
+add_cert_scenario_test(twime_cert_runner_order_new_accept_fill cert/scenarios/twime/order_new_accept_fill.yaml twime-cert-runner)
+add_cert_scenario_test(twime_cert_runner_order_cancel cert/scenarios/twime/order_cancel.yaml twime-cert-runner)
 
 add_test(
     NAME twime_cert_runner_requires_test_network_arm_for_external_endpoint

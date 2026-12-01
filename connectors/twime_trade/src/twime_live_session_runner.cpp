@@ -54,6 +54,10 @@ void TwimeLiveSessionRunner::set_time_source(TimeSource time_source) {
     transport_.set_time_source(time_source_);
 }
 
+void TwimeLiveSessionRunner::set_wall_clock_source(WallClockSource wall_clock_source) {
+    wall_clock_source_ = std::move(wall_clock_source);
+}
+
 TwimeLiveSessionRunResult TwimeLiveSessionRunner::start() {
     if (started_) {
         return fail("live session runner already started");
@@ -81,6 +85,17 @@ TwimeLiveSessionRunResult TwimeLiveSessionRunner::start() {
                         std::string(config_.credentials.source == transport::TwimeCredentialSource::Env    ? "env"
                                     : config_.credentials.source == transport::TwimeCredentialSource::File ? "file"
                                                                                                            : "none"));
+
+    if (config_.policy.align_session_clock_to_wall_time) {
+        const auto wall_ms = wall_clock_source_
+                                 ? wall_clock_source_()
+                                 : static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                                  std::chrono::system_clock::now().time_since_epoch())
+                                                                  .count());
+        if (wall_ms > session_clock_.now_ms()) {
+            session_clock_.advance(wall_ms - session_clock_.now_ms());
+        }
+    }
 
     ++metrics_.reconnect_attempts;
     started_ = true;
@@ -221,6 +236,12 @@ void TwimeLiveSessionRunner::refresh_health() {
 }
 
 void TwimeLiveSessionRunner::append_operator_log(std::string line) {
+    // A long-running session logs a line per heartbeat; keep the most recent lines only.
+    constexpr std::size_t kMaxOperatorLogLines = 16384;
+    if (operator_log_lines_.size() >= kMaxOperatorLogLines * 2) {
+        operator_log_lines_.erase(operator_log_lines_.begin(),
+                                  operator_log_lines_.begin() + static_cast<std::ptrdiff_t>(kMaxOperatorLogLines));
+    }
     operator_log_lines_.push_back(std::move(line));
 }
 
@@ -268,6 +289,9 @@ void TwimeLiveSessionRunner::handle_session_events(std::span<const TwimeSessionE
             break;
         case TwimeSessionEventType::Faulted:
             append_operator_log("session faulted: " + event.summary);
+            break;
+        case TwimeSessionEventType::InboundSilenceTimeout:
+            append_operator_log("inbound silence timeout after " + std::to_string(event.reason_code) + "ms");
             break;
         case TwimeSessionEventType::PeerClosed:
         case TwimeSessionEventType::PeerClosedCleanAfterTerminateResponse:

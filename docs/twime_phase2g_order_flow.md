@@ -1,0 +1,132 @@
+# Phase 2G: TWIME Offline Order Flow
+
+Phase 2G adds the application-layer order flow on top of the Phase 2B session
+FSM. It runs against the fake and loopback transports only.
+
+## Scope
+
+- `TwimeSession::send_application_message`: sends one client-to-server
+  application message while the session is `Active`
+- `TwimeApplicationListener`: in-order inbound messages and session state
+  changes, delivered from inside the session's poll or command call
+- `TwimeOrderFlow` (`twime_order_flow.hpp`): builds `NewOrderSingle`,
+  `OrderCancelRequest`, `OrderReplaceRequest` and `OrderMassCancelRequest`,
+  allocates `ClOrdID`, and tracks request and order state from
+  `NewOrderSingleResponse`, `OrderCancelResponse`, `OrderReplaceResponse`,
+  `OrderMassCancelResponse`, `ExecutionSingleReport`,
+  `ExecutionMultilegReport`, `BusinessMessageReject`, `SessionReject` and
+  `FloodReject`
+- five synthetic cert scenarios under `cert/scenarios/twime/order_*.yaml`
+
+## Non-goals
+
+- any external send: nothing in this phase is wired to the live session
+  runner, `ConnectorHost`, the C ABI, or AlorEngine
+- iceberg orders, `OrderMassCancelByBFLimitRequest`
+- durable order or `ClOrdID` persistence
+- reconciliation against PLAZA II (the Phase 4A reconciler is unchanged)
+
+## Fail-closed rules
+
+- A locally refused request (wrong session state, invalid parameters, busy
+  order, flood penalty, local rate limit, encode failure) sends nothing,
+  consumes no `ClOrdID` and no outbound sequence number, and never faults the
+  session.
+- A request is `Uncertain` when the session reaches `Faulted`, `Terminated` or
+  `Rejected` before its response arrived, or when the transport failed during
+  the write. It is never reported as rejected.
+- While any request is `Uncertain`, new orders and replaces are refused
+  (`block_new_orders_while_uncertain`, default on). Cancels and mass cancels
+  are always allowed, and a cancel may supersede an `Uncertain` replace.
+- An `Uncertain` request is resolved only by its own late response (for
+  example after retransmission) or by the operator call
+  `resolve_uncertain_as_not_applied`.
+- One in-flight cancel or replace per order; a second is refused as
+  `OrderBusy`.
+- `FloodReject` blocks every submit until `PenaltyRemain` has elapsed.
+- `OrderMassCancelResponse` records the affected count only. Per-order state
+  changes only on that order's own `OrderCancelResponse`.
+- `max_pending_requests` limits new orders and replaces, not cancels.
+
+## Assumptions to confirm against the TWIME specification
+
+These were not verifiable offline and must be checked before any TEST-network
+order exercise:
+
+- `ExecutionSingleReport.OrderQty` is the remaining quantity after the trade.
+  The order becomes `Filled` when it is zero.
+- `OrderCancelResponse.OrderQty` is the cancelled quantity.
+- An absent `OrderMassCancelRequest` filter is sent as the schema null value.
+- `EmptyBook` and `SystemEvent` are counted and otherwise ignored. If
+  `EmptyBook` means the exchange dropped every order, tracked orders stay
+  `Active` here until reconciled; cancels for them would be rejected.
+
+## Known limits
+
+- `ClOrdID` allocation is monotonic from `first_cl_ord_id` and is not
+  persisted. The caller must supply a start value above every `ClOrdID` the
+  login has already used.
+- Request and order records are kept for the life of the object.
+- The local rate-limit model refuses an application message instead of
+  faulting; session-level messages keep the previous behaviour.
+
+## Tests
+
+```bash
+ctest --test-dir build -R 'twime_order_flow|twime_cert_scenario_runner_test' --output-on-failure
+build/apps/moex_twime_cert_runner --scenario-id twime_order_replace --output-dir build/twime-order
+```
+
+## Hardening done alongside this phase
+
+- `TCP_NODELAY` is set on the TWIME socket.
+- `ConnectFake` is accepted from `Faulted`, closes a transport left open, and
+  drops queued outbound bytes and partial inbound frames, so the live runner's
+  scheduled reconnect now actually reconnects.
+- `max_pending_outbound_bytes` (default 64 KiB) faults the session when the
+  peer stops reading, instead of queueing without bound.
+- The file persistence store writes through a temporary file and rename, skips
+  unchanged snapshots, serves `load` from memory, and loads an unreadable
+  snapshot as a dirty shutdown. It does not `fsync`: it is safe against a
+  process crash, not a power loss.
+- Recovery state is persisted only for sequenced sends.
+- `cert_log_enabled` (default on) turns off per-message text formatting and the
+  decode-back of outbound bytes; `max_cert_log_lines` bounds the log.
+- The encoder refuses integers that do not fit the wire type and strings longer
+  than the field.
+
+## Recovery
+
+- A reconnect requests every message the exchange sent while the login was
+  away, after a clean shutdown as well as a dirty one. A first-ever start (no
+  snapshot) still begins at the acknowledged `NextSeqNo`.
+- A missed range is requested in rounds of at most the per-request limit (10,
+  or 1000 in full-recovery mode) until it is complete. A range above
+  `max_recovery_backlog_messages` (default 10000) faults instead.
+- On a byte stream, exactly the `Count` messages after a `Retransmission` are
+  numbered from the requested range. Live messages that arrive during recovery
+  are held back (up to `max_deferred_live_messages`) and processed after the
+  backlog, so delivery and the persisted cursor stay in exchange order.
+- Heartbeats continue while `Recovering`.
+
+Assumption to confirm against the specification: retransmitted messages follow
+their `Retransmission` message contiguously, with no live message inside the
+batch.
+
+## Liveness and clock
+
+- An established session (`Active` or `Recovering`) faults when no inbound
+  message of any kind has arrived for `inbound_silence_timeout_intervals`
+  keepalive intervals (default 3; zero disables). Requests in flight become
+  `Uncertain`. This assumes the exchange sends a `Sequence` heartbeat every
+  interval when it has nothing else to send; confirm against the specification.
+- The live runner moves the session clock forward to wall-clock time at start
+  (`align_session_clock_to_wall_time`, default on), so `Establish` and
+  `RetransmitRequest` timestamps are nanoseconds since the Unix epoch. The
+  clock then advances monotonically from the steady clock.
+
+Still open from the same review: on the fake transport an application message
+that arrives ahead of its sequence is still dispatched early; the read path
+makes more system calls per message than it needs; the simplification items
+(duplicate constructors, shared fault helper, shared template ids, the
+fake/byte dual path) are untouched.

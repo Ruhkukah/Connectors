@@ -7,6 +7,8 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -121,6 +123,13 @@ TwimeTransportResult TwimeTcpTransport::open() {
         (void)::setsockopt(native_handle, SOL_SOCKET, SO_NOSIGPIPE, &enable, sizeof(enable));
     }
 #endif
+
+    {
+        // Order messages are small and latency-sensitive: never let Nagle hold one back waiting for an ACK.
+        // Best effort, like SO_NOSIGPIPE: a failure here costs latency, not correctness.
+        const int enable = 1;
+        (void)::setsockopt(native_handle, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
+    }
 
     const int flags = ::fcntl(native_handle, F_GETFL, 0);
     if (flags < 0 || ::fcntl(native_handle, F_SETFL, flags | O_NONBLOCK) != 0) {

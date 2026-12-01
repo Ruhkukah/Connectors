@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace moex::twime_trade {
 
@@ -17,6 +18,8 @@ struct TwimeSessionPersistenceSnapshot {
     std::uint32_t active_keepalive_interval_ms{0};
     std::uint64_t reconnect_attempt_count{0};
     std::uint64_t last_transition_time_ms{0};
+
+    friend bool operator==(const TwimeSessionPersistenceSnapshot&, const TwimeSessionPersistenceSnapshot&) = default;
 };
 
 class TwimeSessionPersistenceStore {
@@ -35,6 +38,10 @@ class TwimeInMemorySessionPersistenceStore final : public TwimeSessionPersistenc
     std::unordered_map<std::string, TwimeSessionPersistenceSnapshot> snapshots_;
 };
 
+// One snapshot file per session id. The store assumes it is the only writer of its directory: it keeps the last
+// snapshot it read or wrote in memory, serves load() from that copy, and skips a save() that changes nothing.
+// Writes go to a temporary file that is renamed over the snapshot, so a crash of this process cannot leave a
+// truncated file. A snapshot that cannot be parsed loads as a dirty shutdown, never as a clean first start.
 class TwimeFileSessionPersistenceStore final : public TwimeSessionPersistenceStore {
   public:
     explicit TwimeFileSessionPersistenceStore(std::filesystem::path root_dir);
@@ -45,7 +52,11 @@ class TwimeFileSessionPersistenceStore final : public TwimeSessionPersistenceSto
   private:
     [[nodiscard]] std::filesystem::path snapshot_path(std::string_view session_id) const;
 
+    [[nodiscard]] std::optional<TwimeSessionPersistenceSnapshot> read_file(std::string_view session_id) const;
+
     std::filesystem::path root_dir_;
+    bool root_dir_created_{false};
+    mutable std::unordered_map<std::string, TwimeSessionPersistenceSnapshot> cache_;
 };
 
 class TwimePersistentRecoveryStateStore final : public TwimeRecoveryStateStore {

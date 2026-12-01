@@ -1,5 +1,7 @@
 #include "moex/twime_trade/twime_recovery_state.hpp"
 
+#include <utility>
+
 #include <algorithm>
 
 namespace moex::twime_trade {
@@ -18,11 +20,11 @@ void TwimeInMemoryRecoveryStateStore::save(std::string_view session_id, const Tw
 
 TwimeBoundedJournal::TwimeBoundedJournal(std::size_t capacity) : capacity_(capacity == 0 ? 1 : capacity) {}
 
-void TwimeBoundedJournal::append(const TwimeJournalEntry& entry) {
+void TwimeBoundedJournal::append(TwimeJournalEntry entry) {
     if (entries_.size() == capacity_) {
         entries_.pop_front();
     }
-    entries_.push_back(entry);
+    entries_.push_back(std::move(entry));
 }
 
 std::vector<TwimeJournalEntry> TwimeBoundedJournal::last_n(std::size_t count) const {

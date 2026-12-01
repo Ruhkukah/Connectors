@@ -160,6 +160,56 @@ coverage:
     scenario_id: scenario_twime_fake_business_reject_non_recoverable
     inventory_id: osengine_moex_fixfasttwime_dir
     status: cert_scenario_fake_tested
+  - coverage_id: coverage_twime_order_flow_new_order
+    protocol_item_id: twime_message_6000_newordersingle
+    scenario_id: scenario_twime_fake_order_new_accept_fill
+    inventory_id: osengine_moex_fixfasttwime_dir
+    status: order_flow_fake_tested
+  - coverage_id: coverage_twime_order_flow_new_order_response
+    protocol_item_id: twime_message_7015_newordersingleresponse
+    scenario_id: scenario_twime_fake_order_new_accept_fill
+    inventory_id: osengine_moex_fixfasttwime_dir
+    status: order_flow_fake_tested
+  - coverage_id: coverage_twime_order_flow_execution_report
+    protocol_item_id: twime_message_7019_executionsinglereport
+    scenario_id: scenario_twime_fake_order_new_accept_fill
+    inventory_id: osengine_moex_fixfasttwime_dir
+    status: order_flow_fake_tested
+  - coverage_id: coverage_twime_order_flow_cancel
+    protocol_item_id: twime_message_6006_ordercancelrequest
+    scenario_id: scenario_twime_fake_order_cancel
+    inventory_id: osengine_moex_fixfasttwime_dir
+    status: order_flow_fake_tested
+  - coverage_id: coverage_twime_order_flow_cancel_response
+    protocol_item_id: twime_message_7017_ordercancelresponse
+    scenario_id: scenario_twime_fake_order_cancel
+    inventory_id: osengine_moex_fixfasttwime_dir
+    status: order_flow_fake_tested
+  - coverage_id: coverage_twime_order_flow_replace
+    protocol_item_id: twime_message_6007_orderreplacerequest
+    scenario_id: scenario_twime_fake_order_replace
+    inventory_id: osengine_moex_fixfasttwime_dir
+    status: order_flow_fake_tested
+  - coverage_id: coverage_twime_order_flow_replace_response
+    protocol_item_id: twime_message_7018_orderreplaceresponse
+    scenario_id: scenario_twime_fake_order_replace
+    inventory_id: osengine_moex_fixfasttwime_dir
+    status: order_flow_fake_tested
+  - coverage_id: coverage_twime_order_flow_mass_cancel
+    protocol_item_id: twime_message_6004_ordermasscancelrequest
+    scenario_id: scenario_twime_fake_order_mass_cancel
+    inventory_id: osengine_moex_fixfasttwime_dir
+    status: order_flow_fake_tested
+  - coverage_id: coverage_twime_order_flow_mass_cancel_response
+    protocol_item_id: twime_message_7007_ordermasscancelresponse
+    scenario_id: scenario_twime_fake_order_mass_cancel
+    inventory_id: osengine_moex_fixfasttwime_dir
+    status: order_flow_fake_tested
+  - coverage_id: coverage_twime_order_flow_business_reject
+    protocol_item_id: twime_message_5009_businessmessagereject
+    scenario_id: scenario_twime_fake_order_business_reject
+    inventory_id: osengine_moex_fixfasttwime_dir
+    status: order_flow_fake_tested
   - coverage_id: coverage_twime_fake_new_order_single_response_sequence
     protocol_item_id: twime_message_7015_newordersingleresponse
     scenario_id: scenario_twime_fake_ack_sets_inbound_counter
