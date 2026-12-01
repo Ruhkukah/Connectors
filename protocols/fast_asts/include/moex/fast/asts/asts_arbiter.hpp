@@ -85,6 +85,16 @@ class SequenceArbiter {
         drain(now_ns, deliver);
     }
 
+    // A trading-system restart invalidates both buffered feed copies and the old sequence origin.
+    void reset() noexcept {
+        clear();
+        started_ = false;
+        expected_ = behind_run_ = 0;
+    }
+
+    [[nodiscard]] bool waiting_for_gap() const noexcept {
+        return buffered_ != 0;
+    }
     [[nodiscard]] bool started() const noexcept {
         return started_;
     }

@@ -2,6 +2,7 @@
 // one order (OLR/OLS) or trade (TLR/TLS) stream pair, keeps an order-by-order
 // book and reports feed health once a second.
 
+#include "fast_run_report.hpp"
 #include "moex/fast/asts/asts_order_book.hpp"
 #include "moex/fast/asts/asts_replay_client.hpp"
 #include "moex/fast/asts/asts_stream.hpp"
@@ -10,7 +11,6 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
-#include <deque>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,30 +30,28 @@ void on_signal(int) {
     stop_requested.store(true, std::memory_order_relaxed);
 }
 
-std::uint64_t now_ns() {
-    return static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-}
-
 struct Options {
-    std::vector<std::pair<bool, UdpEndpoint>> endpoints; // snapshot?, endpoint
+    std::vector<fast_run::Feed> endpoints;
     std::string interface, symbol, board;
     UdpEndpoint replay; // the channel's TCP replay address; empty group disables replay
     std::string channel;
     long replay_budget{20}; // requests this run may make; the gate caps connections per day
-    long seconds{};
+    unsigned seconds{};
     long depth{5}; // price levels printed per side for the watched instrument
-    bool spin{};
+    bool spin{}, verify{};
 };
 
 template <class Incremental, class Snapshot, bool Orders> struct Sink : StreamSink<Incremental, Snapshot> {
     OrderBook book;
-    std::uint64_t updates{}, trades{}, rejected{};
-    std::deque<std::pair<std::uint32_t, std::uint32_t>> losses; // ranges waiting for a replay request
+    std::uint64_t updates{}, trades{}, rejected{}, unknown_changes{}, unknown_deletes{};
+    struct Loss {
+        std::uint32_t first, last;
+        std::uint64_t generation;
+    };
+    std::optional<Loss> loss;
 
-    void on_loss(std::uint32_t first, std::uint32_t last) {
-        losses.emplace_back(first, last);
+    void on_loss(std::uint32_t first, std::uint32_t last, std::uint64_t generation) {
+        loss = Loss{first, last, generation}; // Each new loss supersedes the pending request.
     }
 
     void on_clear(std::uint32_t slot) {
@@ -67,7 +65,13 @@ template <class Incremental, class Snapshot, bool Orders> struct Sink : StreamSi
     void on_incremental(std::uint32_t slot, const Incremental&, const typename Incremental::GroupMDEntries& e) {
         if constexpr (Orders) {
             ++updates;
-            rejected += !book.apply(slot, e);
+            if (!book.apply(slot, e)) {
+                ++rejected;
+                if (e.MDEntryID.present && e.MDEntryID.value.size() <= Order::kMaxId) {
+                    unknown_changes += e.MDUpdateAction.value_or(0) == 1;
+                    unknown_deletes += e.MDUpdateAction.value_or(0) == 2;
+                }
+            }
         } else {
             trades += e.MDEntryType.front() == 'z';
         }
@@ -75,18 +79,9 @@ template <class Incremental, class Snapshot, bool Orders> struct Sink : StreamSi
 };
 
 template <class Incremental, class Snapshot, bool Orders> int run(const Options& options) {
-    UdpReceiver receiver;
-    std::vector<bool> is_snapshot;
-    std::vector<std::uint64_t> datagrams; // raw receipt per socket, before any sequencing or decoding
-    for (auto [snapshot, endpoint] : options.endpoints) {
-        endpoint.interface = options.interface;
-        if (receiver.add(endpoint) < 0) {
-            std::fprintf(stderr, "%s\n", receiver.error().c_str());
-            return 1;
-        }
-        is_snapshot.push_back(snapshot);
-        datagrams.push_back(0);
-    }
+    fast_run::Receipt receipt(options.endpoints, options.verify);
+    if (!receipt.open(options.interface))
+        return 1;
     Sink<Incremental, Snapshot, Orders> sink;
     StreamConfig stream_config;
     stream_config.tcp_replay = !options.replay.group.empty();
@@ -97,51 +92,44 @@ template <class Incremental, class Snapshot, bool Orders> int run(const Options&
     ReplayClient replay(replay_config);
     long replay_budget = options.replay_budget;
     std::uint64_t replays_done = 0, replays_failed = 0;
-    const std::uint64_t started = now_ns();
-    std::uint64_t next_report = started + 1'000'000'000ull;
-    bool snapshots_joined = true;
-    while (!stop_requested.load(std::memory_order_relaxed)) {
-        receiver.poll(options.spin ? 0 : 1, [&](int index, const std::uint8_t* data, std::size_t size) {
-            ++datagrams[static_cast<std::size_t>(index)];
-            if (is_snapshot[static_cast<std::size_t>(index)])
-                stream.on_snapshot(data, size);
-            else
-                stream.on_incremental(data, size, now_ns());
-        });
-        const std::uint64_t now = now_ns();
+    const std::uint64_t started = fast_run::now_ns();
+    std::uint64_t next_report = started + 1'000'000'000ull, active_generation = 0;
+    bool ladder_seen = false;
+    for (;;) {
+        bool ok = receipt.poll(stream, options.spin);
+        const std::uint64_t now = fast_run::now_ns();
         stream.on_timer(now);
         // One replay request at a time; a range that cannot be fetched is left to the snapshots.
         if (replay.busy()) {
             const auto state = replay.poll(now, [&](std::uint32_t, const std::uint8_t* data, std::size_t size) {
-                stream.on_recovered(data, size);
+                stream.on_recovered(active_generation, data, size);
             });
             if (state == ReplayClient::State::Done || state == ReplayClient::State::Failed) {
                 const bool ok = state == ReplayClient::State::Done;
                 ++(ok ? replays_done : replays_failed);
                 std::printf("replay %u..%u: %s%s\n", replay.first_seq(), replay.last_seq(),
                             ok ? "recovered" : "failed: ", ok ? "" : replay.error().c_str());
-                stream.replay_finished(replay.first_seq(), replay.last_seq(), ok);
+                stream.replay_finished(active_generation, replay.first_seq(), replay.last_seq(), ok);
             }
-        } else if (!sink.losses.empty()) {
-            const auto [first, last] = sink.losses.front();
-            sink.losses.pop_front();
+        } else if (sink.loss && sink.loss->generation == stream.replay_generation() && stream.recovery_pending()) {
+            const auto [first, last, generation] = *sink.loss;
+            sink.loss.reset();
+            active_generation = generation;
             if (replay_budget > 0 && replay.start(options.channel, first, last, now)) {
                 --replay_budget;
             } else {
                 ++replays_failed;
                 std::printf("replay %u..%u: not requested: %s\n", first, last,
                             replay_budget > 0 ? replay.error().c_str() : "request budget for this run is spent");
-                stream.replay_finished(first, last, false);
+                stream.replay_finished(generation, first, last, false);
             }
         }
-        // The snapshot feed is only worth its bandwidth while something is out of sync.
-        if (stream.needs_snapshot() != snapshots_joined && (stream.needs_snapshot() || stream.instruments() > 0)) {
-            snapshots_joined = stream.needs_snapshot();
-            for (std::size_t index = 0; index < is_snapshot.size(); ++index)
-                if (is_snapshot[index] && !receiver.set_joined(static_cast<int>(index), snapshots_joined))
-                    std::fprintf(stderr, "%s\n", receiver.error().c_str());
-        }
-        if (now < next_report)
+        ok = ok && receipt.update(stream, now,
+                                  (sink.updates || sink.trades) && !stream.recovery_pending() &&
+                                      !stream.arbiter().waiting_for_gap());
+        const bool finished = !ok || stop_requested.load(std::memory_order_relaxed) ||
+                              (options.seconds && now - started >= std::uint64_t{options.seconds} * 1'000'000'000ull);
+        if (!finished && now < next_report)
             continue;
         next_report += 1'000'000'000ull;
         const StreamStats& stats = stream.stats();
@@ -153,15 +141,15 @@ template <class Incremental, class Snapshot, bool Orders> int run(const Options&
                     static_cast<unsigned long long>(stats.losses), static_cast<unsigned long long>(stats.malformed),
                     stream.instruments(), stream.unsynced(), static_cast<unsigned long long>(stats.snapshots_applied),
                     static_cast<unsigned long long>(stats.confirmed_by_snapshot + stats.confirmed_by_replay),
-                    sink.book.orders(),
-                    static_cast<unsigned long long>(sink.updates), static_cast<unsigned long long>(sink.trades),
-                    static_cast<unsigned long long>(sink.rejected), static_cast<unsigned long long>(replays_done),
-                    static_cast<unsigned long long>(replays_done + replays_failed), snapshots_joined ? "joined" : "left");
-        std::printf("  datagrams");
-        for (std::size_t index = 0; index < datagrams.size(); ++index)
-            std::printf(" %s:%u=%llu", options.endpoints[index].second.group.c_str(),
-                        options.endpoints[index].second.port, static_cast<unsigned long long>(datagrams[index]));
-        std::printf("\n");
+                    sink.book.orders(), static_cast<unsigned long long>(sink.updates),
+                    static_cast<unsigned long long>(sink.trades), static_cast<unsigned long long>(sink.rejected),
+                    static_cast<unsigned long long>(replays_done),
+                    static_cast<unsigned long long>(replays_done + replays_failed), receipt.snapshot_status());
+        std::printf("  unknown=%" PRIu64 " instrument_gaps=%" PRIu64 " dropped=%" PRIu64 " unknown_change=%" PRIu64
+                    " unknown_delete=%" PRIu64 "\n",
+                    stats.unknown_templates, stats.instrument_gaps, stats.queue_dropped, sink.unknown_changes,
+                    sink.unknown_deletes);
+        receipt.print_datagrams();
         const std::uint32_t slot = options.symbol.empty() ? UINT32_MAX : stream.find(options.symbol, options.board);
         if (Orders && slot != UINT32_MAX) {
             // The top of the price-level book the connector derives from the order log.
@@ -169,27 +157,54 @@ template <class Incremental, class Snapshot, bool Orders> int run(const Options&
             const std::size_t depth = static_cast<std::size_t>(options.depth);
             const std::size_t bid_count = sink.book.top(slot, '0', bids, depth);
             const std::size_t offer_count = sink.book.top(slot, '1', offers, depth);
-            std::printf("  %s/%s %s orders=%zu levels=%zu/%zu best bid %.6f x %.0f | best offer %.6f x %.0f\n",
+            std::printf("  %s/%s %s orders=%zu levels=%zu/%zu best bid %.9f x %.6f | best offer %.9f x %.6f\n",
                         options.symbol.c_str(), options.board.c_str(), stream.synced(slot) ? "synced" : "STALE",
                         sink.book.orders(slot), sink.book.levels(slot, '0'), sink.book.levels(slot, '1'),
                         bid_count ? bids[0].price_value() : 0.0, bid_count ? bids[0].size_value() : 0.0,
                         offer_count ? offers[0].price_value() : 0.0, offer_count ? offers[0].size_value() : 0.0);
+            auto excluded = sink.book.excluded(slot);
+            std::printf("    outside_levels dormant=%zu market=%zu precision=%zu\n", std::size_t(excluded.dormant),
+                        std::size_t(excluded.market), std::size_t(excluded.precision));
+            ladder_seen |= stream.synced(slot) && (bid_count || offer_count);
             for (std::size_t row = 1; row < bid_count || row < offer_count; ++row) {
                 if (row < bid_count)
-                    std::printf("    %2zu %14.6f x %-10.0f", row + 1, bids[row].price_value(), bids[row].size_value());
+                    std::printf("    %2zu %14.9f x %-12.6f", row + 1, bids[row].price_value(), bids[row].size_value());
                 else
                     std::printf("    %2zu %14s   %-10s", row + 1, "-", "");
                 if (row < offer_count)
-                    std::printf(" | %14.6f x %.0f\n", offers[row].price_value(), offers[row].size_value());
+                    std::printf(" | %14.9f x %.6f\n", offers[row].price_value(), offers[row].size_value());
                 else
                     std::printf(" | %14s\n", "-");
             }
         }
         std::fflush(stdout);
-        if (options.seconds > 0 && now - started >= static_cast<std::uint64_t>(options.seconds) * 1'000'000'000ull)
-            break;
+        if (finished) {
+            fast_run::Health health;
+            health.instruments = stream.instruments();
+            health.unsynced = stream.unsynced();
+            health.applied = sink.updates + sink.trades;
+            health.malformed = stats.malformed;
+            health.unknown_templates = stats.unknown_templates;
+            health.unkeyed = stats.unkeyed_entries;
+            health.gaps = stats.losses;
+            health.instrument_gaps = stats.instrument_gaps;
+            health.dropped = stats.queue_dropped;
+            health.rejected = sink.rejected;
+            health.unknown_changes = sink.unknown_changes;
+            health.unknown_deletes = sink.unknown_deletes;
+            const auto excluded = sink.book.excluded();
+            health.dormant = excluded.dormant;
+            health.market = excluded.market;
+            health.precision = excluded.precision;
+            health.snapshot_packets = stats.snapshot_packets;
+            health.waiting_for_gap = stream.arbiter().waiting_for_gap();
+            health.needs_snapshot = stream.needs_snapshot() || stream.recovery_pending();
+            health.ladder_required = Orders && !options.symbol.empty();
+            health.ladder_printed = ladder_seen;
+            health.watched_synced = slot != UINT32_MAX && stream.synced(slot);
+            return receipt.finish(health, options.verify);
+        }
     }
-    return 0;
 }
 
 int usage() {
@@ -198,7 +213,7 @@ int usage() {
         "                           --incr-a GROUP:PORT[@SOURCE] [--incr-b ...]\n"
         "                           [--snap-a GROUP:PORT[@SOURCE]] [--snap-b ...]\n"
         "                           [--interface LOCAL_IP] [--symbol SYMBOL --board BOARD [--depth N]] [--seconds N] "
-        "[--spin]\n"
+        "[--spin] [--verify]\n"
         "                           [--replay HOST:PORT [--replay-budget N]]\n"
         "--depth sets how many price levels per side are printed for the watched instrument (1..20, default 5).\n"
         "Addresses come from the ASTS configuration file: OLR/OLS for orders, TLR/TLS for trades.\n"
@@ -215,6 +230,10 @@ int main(int argc, char** argv) {
     std::string market, kind;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
+        if (arg == "--verify") {
+            options.verify = true;
+            continue;
+        }
         if (arg == "--spin") {
             options.spin = true;
             continue;
@@ -223,19 +242,18 @@ int main(int argc, char** argv) {
             return usage();
         const char* value = argv[++i];
         if (arg == "--incr-a" || arg == "--incr-b" || arg == "--snap-a" || arg == "--snap-b") {
-            UdpEndpoint endpoint;
-            if (!parse_endpoint(value, endpoint)) {
+            if (!fast_run::add_feed(options.endpoints, arg, value)) {
                 std::fprintf(stderr, "bad endpoint: %s\n", value);
                 return 2;
             }
-            options.endpoints.emplace_back(arg.substr(2, 4) == "snap", endpoint);
         } else if (arg == "--replay") {
             if (!parse_endpoint(value, options.replay)) {
                 std::fprintf(stderr, "bad replay address: %s\n", value);
                 return 2;
             }
         } else if (arg == "--replay-budget") {
-            options.replay_budget = std::strtol(value, nullptr, 10);
+            if (!fast_run::number(value, options.replay_budget) || options.replay_budget < 0)
+                return usage();
         } else if (arg == "--market") {
             market = value;
         } else if (arg == "--kind") {
@@ -247,21 +265,23 @@ int main(int argc, char** argv) {
         } else if (arg == "--board") {
             options.board = value;
         } else if (arg == "--depth") {
-            options.depth = std::strtol(value, nullptr, 10);
-            if (options.depth < 1 || options.depth > static_cast<long>(OrderBook::kDefaultDepth)) {
+            if (!fast_run::number(value, options.depth) || options.depth < 1 ||
+                options.depth > static_cast<long>(OrderBook::kDefaultDepth)) {
                 std::fprintf(stderr, "--depth must be 1..%zu\n", OrderBook::kDefaultDepth);
                 return 2;
             }
         } else if (arg == "--seconds") {
-            options.seconds = std::strtol(value, nullptr, 10);
+            if (!fast_run::number(value, options.seconds) || !options.seconds)
+                return usage();
         } else {
             return usage();
         }
     }
     bool have_incremental = false;
     for (const auto& endpoint : options.endpoints)
-        have_incremental |= !endpoint.first;
-    if (!have_incremental)
+        have_incremental |= !endpoint.snapshot();
+    if (!have_incremental || options.symbol.empty() != options.board.empty() ||
+        (kind == "trades" && !options.symbol.empty()))
         return usage();
     options.channel = kind == "trades" ? "TLR" : "OLR";
     std::signal(SIGINT, on_signal);

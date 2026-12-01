@@ -63,30 +63,64 @@ struct DefaultIncrementalRefreshMessage {
 MOEX_FAST_INLINE bool decode(Reader& r, DefaultIncrementalRefreshMessage::MDEntries& e) noexcept {
     e.MDUpdateAction = read_u32(r);
     e.MDEntryType = read_ascii(r);
-    e.SecurityID = read_opt_u64(r);
-    e.Symbol = read_opt_ascii(r);
-    e.SecurityGroup = read_opt_ascii(r);
-    e.ExchangeTradingSessionID = read_opt_u32(r);
+    if (consume_nulls<4>(r)) {
+        e.SecurityID = {};
+        e.Symbol = {};
+        e.SecurityGroup = {};
+        e.ExchangeTradingSessionID = {};
+    } else {
+        e.SecurityID = read_opt_u64(r);
+        e.Symbol = read_opt_ascii(r);
+        e.SecurityGroup = read_opt_ascii(r);
+        e.ExchangeTradingSessionID = read_opt_u32(r);
+    }
     e.RptSeq = read_u32(r);
-    e.MarketDepth = read_opt_u32(r);
-    e.MDPriceLevel = read_opt_u32(r);
-    e.MDEntryID = read_opt_i64(r);
-    e.MDEntryPx = read_opt_decimal(r);
-    e.MDEntrySize = read_opt_i64(r);
-    e.MDEntryDate = read_opt_u32(r);
+    if (consume_nulls<6>(r)) {
+        e.MarketDepth = {};
+        e.MDPriceLevel = {};
+        e.MDEntryID = {};
+        e.MDEntryPx = {};
+        e.MDEntrySize = {};
+        e.MDEntryDate = {};
+    } else {
+        e.MarketDepth = read_opt_u32(r);
+        e.MDPriceLevel = read_opt_u32(r);
+        e.MDEntryID = read_opt_i64(r);
+        e.MDEntryPx = read_opt_decimal(r);
+        e.MDEntrySize = read_opt_i64(r);
+        e.MDEntryDate = read_opt_u32(r);
+    }
     e.MDEntryTime = read_u64(r);
-    e.NumberOfOrders = read_opt_i32(r);
-    e.MDEntryTradeType = read_opt_ascii(r);
-    e.TrdType = read_opt_i32(r);
-    e.LastPx = read_opt_decimal(r);
-    e.MDFlags = read_opt_i32(r);
-    e.Currency = read_opt_ascii(r);
-    e.Revision = read_opt_u64(r);
-    e.OrderSide = read_opt_ascii(r);
-    e.MDEntrySyntheticSize = read_opt_i64(r);
-    e.OpenInterest = read_opt_i64(r);
-    e.IndexCrossRate = read_opt_decimal(r);
-    e.TradingSessionSubID = read_opt_ascii(r);
+    if (consume_nulls<8>(r)) {
+        e.NumberOfOrders = {};
+        e.MDEntryTradeType = {};
+        e.TrdType = {};
+        e.LastPx = {};
+        e.MDFlags = {};
+        e.Currency = {};
+        e.Revision = {};
+        e.OrderSide = {};
+    } else {
+        e.NumberOfOrders = read_opt_i32(r);
+        e.MDEntryTradeType = read_opt_ascii(r);
+        e.TrdType = read_opt_i32(r);
+        e.LastPx = read_opt_decimal(r);
+        e.MDFlags = read_opt_i32(r);
+        e.Currency = read_opt_ascii(r);
+        e.Revision = read_opt_u64(r);
+        e.OrderSide = read_opt_ascii(r);
+    }
+    if (consume_nulls<4>(r)) {
+        e.MDEntrySyntheticSize = {};
+        e.OpenInterest = {};
+        e.IndexCrossRate = {};
+        e.TradingSessionSubID = {};
+    } else {
+        e.MDEntrySyntheticSize = read_opt_i64(r);
+        e.OpenInterest = read_opt_i64(r);
+        e.IndexCrossRate = read_opt_decimal(r);
+        e.TradingSessionSubID = read_opt_ascii(r);
+    }
     return r.ok;
 }
 
@@ -146,23 +180,48 @@ struct DefaultSnapshotMessage {
 
 MOEX_FAST_INLINE bool decode(Reader& r, DefaultSnapshotMessage::MDEntries& e) noexcept {
     e.MDEntryType = read_ascii(r);
-    e.ExchangeTradingSessionID = read_opt_u32(r);
-    e.MDEntryID = read_opt_i64(r);
-    e.MarketDepth = read_opt_u32(r);
-    e.MDEntryPx = read_opt_decimal(r);
-    e.MDEntryDate = read_opt_u32(r);
+    if (consume_nulls<5>(r)) {
+        e.ExchangeTradingSessionID = {};
+        e.MDEntryID = {};
+        e.MarketDepth = {};
+        e.MDEntryPx = {};
+        e.MDEntryDate = {};
+    } else {
+        e.ExchangeTradingSessionID = read_opt_u32(r);
+        e.MDEntryID = read_opt_i64(r);
+        e.MarketDepth = read_opt_u32(r);
+        e.MDEntryPx = read_opt_decimal(r);
+        e.MDEntryDate = read_opt_u32(r);
+    }
     e.MDEntryTime = read_u64(r);
-    e.MDEntrySize = read_opt_i64(r);
-    e.MDPriceLevel = read_opt_u32(r);
-    e.NumberOfOrders = read_opt_i32(r);
-    e.MDEntryTradeType = read_opt_ascii(r);
-    e.TrdType = read_opt_i32(r);
-    e.MDFlags = read_opt_i32(r);
-    e.Currency = read_opt_ascii(r);
-    e.OrderSide = read_opt_ascii(r);
-    e.MDEntrySyntheticSize = read_opt_i64(r);
-    e.IndexCrossRate = read_opt_decimal(r);
-    e.TradingSessionSubID = read_opt_ascii(r);
+    if (consume_nulls<8>(r)) {
+        e.MDEntrySize = {};
+        e.MDPriceLevel = {};
+        e.NumberOfOrders = {};
+        e.MDEntryTradeType = {};
+        e.TrdType = {};
+        e.MDFlags = {};
+        e.Currency = {};
+        e.OrderSide = {};
+    } else {
+        e.MDEntrySize = read_opt_i64(r);
+        e.MDPriceLevel = read_opt_u32(r);
+        e.NumberOfOrders = read_opt_i32(r);
+        e.MDEntryTradeType = read_opt_ascii(r);
+        e.TrdType = read_opt_i32(r);
+        e.MDFlags = read_opt_i32(r);
+        e.Currency = read_opt_ascii(r);
+        e.OrderSide = read_opt_ascii(r);
+    }
+    if (consume_nulls<3>(r)) {
+        e.MDEntrySyntheticSize = {};
+        e.IndexCrossRate = {};
+        e.TradingSessionSubID = {};
+    } else {
+        e.MDEntrySyntheticSize = read_opt_i64(r);
+        e.IndexCrossRate = read_opt_decimal(r);
+        e.TradingSessionSubID = read_opt_ascii(r);
+    }
     return r.ok;
 }
 
@@ -290,9 +349,15 @@ MOEX_FAST_INLINE bool decode(Reader& r, SecurityDefinition::MDFeedTypes& e) noex
 
 MOEX_FAST_INLINE bool decode(Reader& r, SecurityDefinition::Underlyings& e) noexcept {
     e.UnderlyingSymbol = read_ascii(r);
-    e.UnderlyingBoard = read_opt_ascii(r);
-    e.UnderlyingSecurityID = read_opt_u64(r);
-    e.UnderlyingFutureID = read_opt_u64(r);
+    if (consume_nulls<3>(r)) {
+        e.UnderlyingBoard = {};
+        e.UnderlyingSecurityID = {};
+        e.UnderlyingFutureID = {};
+    } else {
+        e.UnderlyingBoard = read_opt_ascii(r);
+        e.UnderlyingSecurityID = read_opt_u64(r);
+        e.UnderlyingFutureID = read_opt_u64(r);
+    }
     return r.ok;
 }
 
@@ -742,19 +807,37 @@ struct OrdersLogMessage {
 MOEX_FAST_INLINE bool decode(Reader& r, OrdersLogMessage::MDEntries& e) noexcept {
     e.MDUpdateAction = read_u32(r);
     e.MDEntryType = read_ascii(r);
-    e.MDEntryID = read_opt_i64(r);
-    e.SecurityID = read_opt_u64(r);
-    e.RptSeq = read_opt_u32(r);
-    e.MDEntryDate = read_opt_u32(r);
+    if (consume_nulls<4>(r)) {
+        e.MDEntryID = {};
+        e.SecurityID = {};
+        e.RptSeq = {};
+        e.MDEntryDate = {};
+    } else {
+        e.MDEntryID = read_opt_i64(r);
+        e.SecurityID = read_opt_u64(r);
+        e.RptSeq = read_opt_u32(r);
+        e.MDEntryDate = read_opt_u32(r);
+    }
     e.MDEntryTime = read_u64(r);
-    e.MDEntryPx = read_opt_decimal(r);
-    e.MDEntrySize = read_opt_i64(r);
-    e.LastPx = read_opt_decimal(r);
-    e.LastQty = read_opt_i64(r);
-    e.TradeID = read_opt_i64(r);
-    e.ExchangeTradingSessionID = read_opt_u32(r);
-    e.MDFlags = read_opt_i64(r);
-    e.MDFlags2 = read_opt_i64(r);
+    if (consume_nulls<8>(r)) {
+        e.MDEntryPx = {};
+        e.MDEntrySize = {};
+        e.LastPx = {};
+        e.LastQty = {};
+        e.TradeID = {};
+        e.ExchangeTradingSessionID = {};
+        e.MDFlags = {};
+        e.MDFlags2 = {};
+    } else {
+        e.MDEntryPx = read_opt_decimal(r);
+        e.MDEntrySize = read_opt_i64(r);
+        e.LastPx = read_opt_decimal(r);
+        e.LastQty = read_opt_i64(r);
+        e.TradeID = read_opt_i64(r);
+        e.ExchangeTradingSessionID = read_opt_u32(r);
+        e.MDFlags = read_opt_i64(r);
+        e.MDFlags2 = read_opt_i64(r);
+    }
     e.Revision = read_opt_u64(r);
     return r.ok;
 }
@@ -808,11 +891,19 @@ MOEX_FAST_INLINE bool decode(Reader& r, BookMessage::MDEntries& e) noexcept {
     e.MDEntryID = read_opt_i64(r);
     e.MDEntryDate = read_opt_u32(r);
     e.MDEntryTime = read_u64(r);
-    e.MDEntryPx = read_opt_decimal(r);
-    e.MDEntrySize = read_opt_i64(r);
-    e.TradeID = read_opt_i64(r);
-    e.MDFlags = read_opt_i64(r);
-    e.MDFlags2 = read_opt_i64(r);
+    if (consume_nulls<5>(r)) {
+        e.MDEntryPx = {};
+        e.MDEntrySize = {};
+        e.TradeID = {};
+        e.MDFlags = {};
+        e.MDFlags2 = {};
+    } else {
+        e.MDEntryPx = read_opt_decimal(r);
+        e.MDEntrySize = read_opt_i64(r);
+        e.TradeID = read_opt_i64(r);
+        e.MDFlags = read_opt_i64(r);
+        e.MDFlags2 = read_opt_i64(r);
+    }
     return r.ok;
 }
 

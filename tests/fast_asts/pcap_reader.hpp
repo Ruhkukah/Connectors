@@ -38,7 +38,7 @@ struct File {
 
     bool open(const char* path) {
         const int fd = ::open(path, O_RDONLY);
-        struct stat info {};
+        struct stat info{};
         if (fd < 0 || ::fstat(fd, &info) != 0) {
             std::perror(path);
             return false;
@@ -74,8 +74,10 @@ struct File {
             const std::uint32_t captured = le32(data + offset + 8);
             const std::uint8_t* frame = data + offset + 16;
             offset += 16 + std::size_t{captured};
-            if (offset > size)
-                break;
+            if (offset > size) {
+                std::fprintf(stderr, "truncated capture record\n");
+                return false;
+            }
             std::size_t at = 12;
             while (at + 2 <= captured && be16(frame + at) == 0x8100)
                 at += 4;
@@ -93,7 +95,9 @@ struct File {
                 continue;
             handler(Datagram{time_ns, destination, be16(frame + at + 2), frame + at + 8, length - 8});
         }
-        return true;
+        if (offset != size)
+            std::fprintf(stderr, "truncated capture record header\n");
+        return offset == size;
     }
 };
 

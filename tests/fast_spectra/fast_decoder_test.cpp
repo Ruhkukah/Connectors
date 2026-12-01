@@ -18,7 +18,7 @@ namespace {
 #define REQUIRE(condition)                                                                                             \
     do {                                                                                                               \
         if (!(condition))                                                                                              \
-            throw std::runtime_error(std::string(__func__) + ":" + std::to_string(__LINE__) + ": " #condition);       \
+            throw std::runtime_error(std::string(__func__) + ":" + std::to_string(__LINE__) + ": " #condition);        \
     } while (false)
 
 Reader reader(const Bytes& bytes, std::size_t skip = 0) {
@@ -77,9 +77,9 @@ void specification_examples() {
 }
 
 void integer_boundaries() {
-    for (const std::uint64_t value : {std::uint64_t{0}, std::uint64_t{127}, std::uint64_t{128}, std::uint64_t{16383},
-                                      std::uint64_t{16384}, std::uint64_t{0xFFFFFFFF}, std::uint64_t{1} << 32,
-                                      std::numeric_limits<std::uint64_t>::max()}) {
+    for (const std::uint64_t value :
+         {std::uint64_t{0}, std::uint64_t{127}, std::uint64_t{128}, std::uint64_t{16383}, std::uint64_t{16384},
+          std::uint64_t{0xFFFFFFFF}, std::uint64_t{1} << 32, std::numeric_limits<std::uint64_t>::max()}) {
         const Bytes b = Encoder{}.u(value).out;
         Reader r = reader(b);
         REQUIRE(read_u64(r) == value && r.ok && r.p == r.end);
@@ -104,6 +104,56 @@ void integer_boundaries() {
             REQUIRE(decoded.present && decoded.value == value && rn.p == rn.end);
         }
     }
+    // Nullable integers transmit their positive maximum plus one (FAST 1.1 §10.6.1).
+    const Bytes max_u64{2, 0, 0, 0, 0, 0, 0, 0, 0, 0x80};
+    Reader ru = reader(max_u64);
+    const auto umax = read_opt_u64(ru);
+    REQUIRE(ru.ok && umax.present && umax.value == UINT64_MAX);
+    ru = reader(max_u64);
+    (void)read_u64(ru);
+    REQUIRE(!ru.ok);
+    const Bytes max_i64{1, 0, 0, 0, 0, 0, 0, 0, 0, 0x80};
+    Reader ri = reader(max_i64);
+    const auto imax = read_opt_i64(ri);
+    REQUIRE(ri.ok && imax.present && imax.value == INT64_MAX);
+    ri = reader(max_i64);
+    (void)read_i64(ri);
+    REQUIRE(!ri.ok);
+    const Bytes max_u32 = Encoder{}.u(std::uint64_t{UINT32_MAX} + 1).out;
+    Reader r32 = reader(max_u32);
+    REQUIRE(read_opt_u32(r32).value == UINT32_MAX && r32.ok);
+    r32 = reader(max_u32);
+    (void)read_u32(r32);
+    REQUIRE(!r32.ok);
+    const Bytes max_i32 = Encoder{}.i(std::int64_t{INT32_MAX} + 1).out;
+    r32 = reader(max_i32);
+    REQUIRE(read_opt_i32(r32).value == INT32_MAX && r32.ok);
+    r32 = reader(max_i32);
+    (void)read_i32(r32);
+    REQUIRE(!r32.ok);
+    const Bytes below_i32 = Encoder{}.i(std::int64_t{INT32_MIN} - 1).out;
+    r32 = reader(below_i32);
+    (void)read_opt_i32(r32);
+    REQUIRE(!r32.ok);
+    const Bytes above_optional{2, 0, 0, 0, 0, 0, 0, 0, 0, 0x81};
+    ru = reader(above_optional);
+    (void)read_opt_u64(ru);
+    REQUIRE(!ru.ok);
+
+    REQUIRE((Decimal{1, 19}.to_double() == 1e19));
+    REQUIRE((Decimal{1, -19}.to_double() == 1e-19));
+    REQUIRE((Decimal{1, 63}.to_double() == 1e63));
+    REQUIRE((Decimal{-1, -63}.to_double() == -1e-63));
+    REQUIRE((Decimal{INT64_MAX, 63}.scaled(9) == INT64_MAX));
+    REQUIRE((Decimal{INT64_MIN, 63}.scaled(9) == INT64_MIN));
+    const Bytes bad_exponent = Encoder{}.i(64).i(1).out;
+    ru = reader(bad_exponent);
+    (void)read_decimal(ru);
+    REQUIRE(!ru.ok);
+    const Bytes bad_optional_exponent = Encoder{}.ni(-64).i(1).out;
+    ru = reader(bad_optional_exponent);
+    (void)read_opt_decimal(ru);
+    REQUIRE(!ru.ok);
 }
 
 void strings_and_nulls() {
@@ -122,9 +172,44 @@ void strings_and_nulls() {
     // Reading past the end reports failure instead of running off the buffer.
     REQUIRE(read_u64(r) == 0 && !r.ok);
 
+    const Bytes escaped_nul{0, 0x80, 0, 0, 0x80};
+    Reader escaped = reader(escaped_nul);
+    const std::string_view one_nul("\0", 1);
+    REQUIRE(read_ascii(escaped) == one_nul);
+    const auto escaped_optional = read_opt_ascii(escaped);
+    REQUIRE(escaped_optional.present && escaped_optional.value == one_nul && escaped.ok);
+
     const Bytes oversized = Encoder{}.u(1000).raw('x').out;
     Reader bad = reader(oversized);
     REQUIRE(read_bytes(bad).empty() && !bad.ok);
+}
+
+void adjacent_optional_fields() {
+    // Reuse an entry so every field in a NULL batch must actually be reset.
+    using Entry = DefaultIncrementalRefreshMessage::MDEntries;
+    Entry decoded{};
+    auto read = [&](const fast_test::IncrementalEntry& entry) {
+        const auto packet = fast_test::incremental(1, {entry});
+        Reader r = reader(packet, kPreambleSize);
+        DefaultIncrementalRefreshMessage message{};
+        REQUIRE(read_template_id(r) == message.kTemplateId);
+        REQUIRE(decode(r, message, [&](const auto&, const auto&) {
+            Reader item{r.mark, r.p};
+            REQUIRE(decode(item, decoded) && item.p == item.end);
+        }));
+        REQUIRE(r.p == r.end);
+    };
+    fast_test::IncrementalEntry e{};
+    e.rpt_seq = 7;
+    e.trd_type = 0;
+    e.order_side = "2";
+    read(e);
+    REQUIRE(decoded.TrdType.present && decoded.TrdType.value == 0);
+    REQUIRE(decoded.OrderSide.present && decoded.OrderSide.value.size() == 1);
+    e.trd_type.reset();
+    e.order_side.reset();
+    read(e);
+    REQUIRE(!decoded.TrdType.present && !decoded.OrderSide.present && decoded.RptSeq == 7);
 }
 
 void incremental_message() {
@@ -186,8 +271,8 @@ void other_templates() {
             statuses[1].second == 18);
 
     // News: unicode byte vectors, optional fields and a text sequence.
-    const Bytes news = Encoder{}.header(6, 9).nu({}).ns("N1").nu({}).ns({}).nu(2).vec("Заголовок").ns("D").u(1).vec(
-        "body").out;
+    const Bytes news =
+        Encoder{}.header(6, 9).nu({}).ns("N1").nu({}).ns({}).nu(2).vec("Заголовок").ns("D").u(1).vec("body").out;
     Reader r3 = reader(news, kPreambleSize);
     News news_message;
     std::string text;
@@ -214,7 +299,8 @@ void other_templates() {
         REQUIRE(auction.TradePeriodID.value == 8 && r4.p == r4.end);
     }
 
-    REQUIRE(template_name(31) == "DefaultIncrementalRefreshMessage" && template_name(SecurityDefinition::kTemplateId) == "SecurityDefinition");
+    REQUIRE(template_name(31) == "DefaultIncrementalRefreshMessage" &&
+            template_name(SecurityDefinition::kTemplateId) == "SecurityDefinition");
     REQUIRE(template_name(12345).empty() && kTemplatesSha256.size() == 64);
 }
 
@@ -228,7 +314,8 @@ void random_input() {
         state ^= state << 17;
         return state;
     };
-    static constexpr std::uint32_t kIds[] = {31, 32, 47, 4, 48, 37, 45, 6, 7, 46, 42, 9, 29, 30, 33, 34, 35, 1000, 1001};
+    static constexpr std::uint32_t kIds[] = {31, 32, 47, 4,  48, 37, 45, 6,    7,   46,
+                                             42, 9,  29, 30, 33, 34, 35, 1000, 1001};
     const auto ignore = [](const auto&, const auto&) {};
     std::uint64_t accepted = 0;
     for (int iteration = 0; iteration < 200000; ++iteration) {
@@ -287,6 +374,7 @@ int main() {
         specification_examples();
         integer_boundaries();
         strings_and_nulls();
+        adjacent_optional_fields();
         incremental_message();
         other_templates();
         random_input();

@@ -38,7 +38,7 @@ inline bool exact_units(const Decimal& d, int decimals, std::int64_t& out) {
 // One side's levels, best first, built by scanning every order of the instrument.
 inline std::vector<Level> brute_force_levels(const OrderBook& book, std::uint32_t slot, char side,
                                              std::size_t* left_out = nullptr) {
-    std::map<std::int64_t, std::pair<std::int64_t, std::uint32_t>> by_price;
+    std::map<std::int64_t, std::pair<__int128, std::uint32_t>> by_price;
     book.for_each(slot, [&](const moex::fast::asts::Order& order) {
         if (order.side != side || order.status == 'T')
             return;

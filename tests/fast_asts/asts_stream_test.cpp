@@ -543,6 +543,9 @@ void loss_confirms_or_rebuilds() {
     REQUIRE(sink.all_stale == 2 && stream.unsynced() == 2);
     snap(stream, asts_test::order_snapshot(1, "USD", "CETS", 7, {}));
     snap(stream, asts_test::order_snapshot(2, "EUR", "CETS", 10, {}));
+    REQUIRE(stream.unsynced() == 2); // the independently arriving first cycle can predate our loss
+    snap(stream, asts_test::order_snapshot(1, "USD", "CETS", 7, {}));
+    snap(stream, asts_test::order_snapshot(2, "EUR", "CETS", 10, {}));
     REQUIRE(stream.unsynced() == 0 && stream.stats().confirmed_by_snapshot == 2 && sink.clears == 3);
     REQUIRE(sink.book.orders(usd) == 3 && sink.book.orders(eur) == 2);
 }
@@ -580,7 +583,9 @@ void duplicates_reordering_and_garbage() {
     feed(stream, p100);
     feed(stream, p100); // feed B
     feed(stream, p102, 1000);
+    REQUIRE(stream.arbiter().waiting_for_gap());
     feed(stream, p101, 1100);
+    REQUIRE(!stream.arbiter().waiting_for_gap());
     feed(stream, p102, 1200);
     const std::uint32_t usd = stream.find("USD", "CETS");
     REQUIRE(stream.next_sequence() == 70103 && sink.book.orders(usd) == 2 && stream.rpt_seq(usd) == 8);
@@ -599,6 +604,236 @@ void duplicates_reordering_and_garbage() {
     corrupt.resize(corrupt.size() - 2);
     feed(stream, corrupt);
     REQUIRE(stream.stats().malformed == 2 && sink.all_stale == 2);
+}
+
+void recovery_boundaries() {
+    {
+        BookSink sink;
+        TestStream stream(sink);
+        feed(stream, asts_test::heartbeat(100));
+        snap(stream,
+             asts_test::order_snapshot(1, "USD", "CETS", 10, {{'0', "A", {9000, -2}, {1, 0}}}, true, false, 100));
+        feed(stream, asts_test::orders(101, {add("USD", "", 11, 'J', 0, 0)}));
+        snap(stream,
+             asts_test::order_snapshot(2, "USD", "CETS", 10, {{'1', "B", {9100, -2}, {1, 0}}}, false, true, 100));
+        const auto usd = stream.find("USD", "CETS");
+        REQUIRE(stream.synced(usd) && stream.rpt_seq(usd) == 11 && sink.book.orders(usd) == 0 &&
+                stream.unsynced() == 0);
+    }
+    for (const std::size_t budget : {0u, 70u}) {
+        BookSink sink;
+        StreamConfig config;
+        config.recovery_queue_bytes = budget;
+        TestStream stream(sink, config);
+        feed(stream, asts_test::orders(100, {add("USD", "A", 11, '0', 9000, 1)}));
+        feed(stream, asts_test::orders(101, {add("EUR", "B", 31, '1', 9150, 1)}));
+        snap(stream, asts_test::order_snapshot(1, "USD", "CETS", 10, {}, true, true, 99));
+        const auto usd = stream.find("USD", "CETS");
+        REQUIRE(!stream.synced(usd) && stream.stats().queue_dropped > 0);
+        snap(stream,
+             asts_test::order_snapshot(2, "USD", "CETS", 11, {{'0', "A", {9000, -2}, {1, 0}}}, true, true, 100));
+        REQUIRE(stream.synced(usd) && stream.rpt_seq(usd) == 11 && sink.book.find(usd, "A") != nullptr);
+    }
+    {
+        BookSink sink;
+        StreamConfig config;
+        config.reorder_timeout_ns = 1000;
+        TestStream stream(sink, config);
+        feed(stream, asts_test::orders(100, {add("USD", "A", 1, '0', 9000, 1)}), 1000);
+        // Generated before the missing update but delayed on the independent OLS feed.
+        auto before_loss =
+            asts_test::order_snapshot(1, "USD", "CETS", 1, {{'0', "A", {9000, -2}, {1, 0}}}, true, true, 100);
+        feed(stream, asts_test::heartbeat(102), 3000);
+        stream.on_timer(5000);
+        snap(stream, before_loss);
+        const auto usd = stream.find("USD", "CETS");
+        REQUIRE(!stream.synced(usd) && stream.stats().confirmed_by_snapshot == 0);
+        snap(stream, asts_test::order_snapshot(2, "USD", "CETS", 2, {{'0', "B", {9100, -2}, {1, 0}}}, true, true, 101));
+        REQUIRE(stream.synced(usd) && sink.book.find(usd, "B") && !sink.book.find(usd, "A"));
+    }
+}
+
+void indexed_replay_work() {
+    BookSink sink;
+    TestStream stream(sink);
+    constexpr unsigned count = 150;
+    // Each pair shares one packet; the copy fields still decode from the start when
+    // either symbol gets a snapshot. Repeated timers must not decode other symbols' backlog.
+    for (unsigned i = 0; i < count; i += 2)
+        feed(stream, asts_test::orders(100 + i / 2, {add(std::to_string(i), "A", 2, '0', 9000, 1),
+                                                     add(std::to_string(i), "B", 3, '1', 9200, 1),
+                                                     add(std::to_string(i + 1), "C", 2, '0', 9010, 1)}));
+    for (unsigned i = 0; i < count; ++i) {
+        const auto name = std::to_string(i);
+        snap(stream, asts_test::order_snapshot(i + 1, name, "CETS", 1, {}));
+        stream.on_timer(10'000'000ull * (i + 1));
+        REQUIRE(stream.synced(stream.find(name, "CETS")) &&
+                sink.book.orders(stream.find(name, "CETS")) == (i % 2 ? 1u : 2u));
+        REQUIRE(stream.stats().replayed == i + 1);
+    }
+    REQUIRE(stream.stats().queued == count / 2 && stream.stats().queue_dropped == 0);
+}
+
+void announced_restart() {
+    BookSink sink;
+    StreamConfig config;
+    config.tcp_replay = true;
+    config.reorder_timeout_ns = 10;
+    TestStream stream(sink, config);
+    feed(stream, asts_test::orders(1, {add("USD", "old", 1, '0', 9000, 1)}));
+    auto old_replay = asts_test::orders(2, {add("USD", "old2", 2, '1', 9150, 1)});
+    feed(stream, asts_test::heartbeat(3), 100);
+    stream.on_timer(200);
+    const auto old_generation = stream.replay_generation();
+    const auto usd = stream.find("USD", "CETS");
+    REQUIRE(stream.recovery_pending() && !stream.synced(usd));
+    auto restart = Encoder{}.header(4, TradingSessionStatus::kTemplateId).i(103).ns({}).s("CURR").out;
+    feed(stream, restart, 300);
+    feed(stream, restart, 301);    // feed B
+    feed(stream, old_replay, 302); // delayed multicast from before the restart
+    REQUIRE(!stream.recovery_pending() && stream.stats().restarts == 1 && sink.book.orders(usd) == 0);
+    feed(stream, asts_test::orders(1, {add("USD", "new", 1, '0', 9200, 1)}), 400);
+    auto new_replay = asts_test::orders(2, {add("USD", "new2", 2, '1', 9300, 1)});
+    feed(stream, asts_test::heartbeat(3), 500);
+    stream.on_timer(600);
+    const auto generation = stream.replay_generation();
+    REQUIRE(old_generation != generation && stream.recovery_pending());
+    stream.on_recovered(old_generation, old_replay.data() + kPreambleSize, old_replay.size() - kPreambleSize);
+    stream.replay_finished(old_generation, 2, 2, true);
+    REQUIRE(stream.recovery_pending() && !sink.book.find(usd, "old2"));
+    stream.on_recovered(generation, new_replay.data() + kPreambleSize, new_replay.size() - kPreambleSize);
+    stream.replay_finished(generation, 2, 2, true);
+    REQUIRE(stream.synced(usd) && stream.rpt_seq(usd) == 2 && sink.book.find(usd, "new2") &&
+            !sink.book.find(usd, "old"));
+
+    // Tag 340 is also present in W, including when a surplus snapshot arrives after recovery.
+    auto connected = Encoder{}.header(4, TradingSessionStatus::kTemplateId).i(102).ns({}).s("CURR").out;
+    feed(stream, connected, 700);
+    auto snapshot_restart =
+        Encoder{}.header(1, W_OLS_CURR::kTemplateId).nu(0).i(0).nu(1).nu(1).ni(103).ns("CETS").s("USD").ni({}).u(0).out;
+    snap(stream, snapshot_restart);
+    snap(stream, snapshot_restart);
+    REQUIRE(stream.stats().restarts == 2 && !stream.synced(usd) && sink.book.orders() == 0);
+}
+
+void invalid_stream_messages() {
+    BookSink sink;
+    TestStream stream(sink);
+    feed(stream, asts_test::orders(10, {add("USD", "A", 1, '0', 9000, 1)}));
+    auto bad_heartbeat = asts_test::heartbeat(11);
+    bad_heartbeat.pop_back();
+    feed(stream, bad_heartbeat);
+    REQUIRE(stream.stats().malformed == 1 && !stream.synced(stream.find("USD", "CETS")));
+    auto wrong_seq = asts_test::heartbeat(1);
+    wrong_seq[0] = 4;
+    snap(stream, wrong_seq);
+    auto trailing = asts_test::heartbeat(2);
+    trailing.push_back(0x80);
+    snap(stream, trailing);
+    auto unknown = Encoder{}.header(3, 9999).out;
+    snap(stream, unknown);
+    REQUIRE(stream.stats().malformed == 3 && stream.stats().unknown_templates == 1 && stream.needs_snapshot());
+}
+
+void invalid_batches_are_atomic() {
+    BookSink sink;
+    StreamConfig config;
+    config.tcp_replay = true;
+    config.reorder_timeout_ns = 10;
+    TestStream stream(sink, config);
+    feed(stream, asts_test::orders(10, {add("USD", "kept", 1, '0', 9000, 1)}));
+    const auto usd = stream.find("USD", "CETS");
+    auto damaged = asts_test::orders(11, {remove("USD", "kept", 2, '0'), add("USD", "bad", 3, '1', 9150, 1)});
+    damaged.pop_back();
+    feed(stream, damaged);
+    REQUIRE(stream.stats().malformed == 1 && !stream.synced(usd) && sink.book.find(usd, "kept") &&
+            !sink.book.find(usd, "bad"));
+    feed(stream, asts_test::orders(12, {add("USD", "next", 2, '1', 9200, 1)}));
+    REQUIRE(!stream.synced(usd) && !sink.book.find(usd, "next"));
+    snap(stream, asts_test::order_snapshot(1, "USD", "CETS", 2, {{'1', "next", {9200, -2}, {1, 0}}}, true, true, 12));
+    REQUIRE(stream.synced(usd) && !sink.book.find(usd, "kept") && sink.book.find(usd, "next"));
+
+    auto invalid_replay = asts_test::orders(13, {remove("USD", "next", 3, '1'), add("USD", "bad", 4, '0', 9000, 1)});
+    invalid_replay.push_back(0x80);
+    feed(stream, asts_test::heartbeat(14), 100);
+    stream.on_timer(200);
+    const auto generation = stream.replay_generation();
+    stream.on_recovered(generation, invalid_replay.data() + kPreambleSize, invalid_replay.size() - kPreambleSize);
+    stream.replay_finished(generation, 13, 13, true);
+    REQUIRE(!stream.synced(usd) && !stream.recovery_pending() && stream.stats().recovered_packets == 0);
+    REQUIRE(stream.stats().replay_ranges_failed == 1 && sink.book.find(usd, "next") && !sink.book.find(usd, "bad"));
+
+    auto unkeyed = asts_test::orders(
+        15, {add("USD", "bad", 3, '0', 9200, 1), add("SYMBOL-TOO-LONG-TO-KEY", "x", 1, '1', 9300, 1)});
+    feed(stream, unkeyed);
+    REQUIRE(stream.stats().unkeyed_entries == 1 && !sink.book.find(usd, "bad") && !stream.synced(usd));
+    snap(stream, asts_test::order_snapshot(1, "SYMBOL-TOO-LONG-TO-KEY", "CETS", 1, {}));
+    REQUIRE(stream.stats().unkeyed_entries == 2 && stream.needs_snapshot() && !stream.synced(usd));
+    auto missing_board = add("USD", "bad", 3, '0', 9200, 1);
+    missing_board.board.reset();
+    feed(stream, asts_test::orders(16, {missing_board}));
+    REQUIRE(stream.stats().unkeyed_entries == 3 && !stream.synced(usd));
+}
+
+void restart_before_sequence_arbitration() {
+    BookSink sink;
+    TestStream stream(sink);
+    feed(stream, asts_test::orders(1500, {add("USD", "old", 1, '0', 9000, 1)}));
+    auto old_data = asts_test::orders(1501, {add("USD", "late", 2, '1', 9100, 1)});
+    auto reset = Encoder{}.header(1, TradingSessionStatus::kTemplateId).i(103).ns({}).s("CURR").out;
+    feed(stream, reset);
+    feed(stream, old_data);
+    const auto usd = stream.find("USD", "CETS");
+    REQUIRE(stream.stats().restarts == 1 && !stream.synced(usd) && sink.book.orders() == 0);
+    feed(stream, asts_test::orders(2, {add("USD", "new", 1, '0', 9300, 1)}));
+    feed(stream, reset);
+    snap(stream, reset);
+    REQUIRE(stream.stats().restarts == 1 && stream.synced(usd) && sink.book.orders() == 1 &&
+            sink.book.find(usd, "new"));
+}
+
+void snapshot_reset_survives_fragment_gap() {
+    BookSink sink;
+    TestStream stream(sink);
+    feed(stream, asts_test::orders(10, {add("USD","old",1,'0',9000,1)}));
+    snap(stream, asts_test::heartbeat(1));
+    auto reset = Encoder{}.header(5, TradingSessionStatus::kTemplateId).i(103).ns({}).s("CURR").out;
+    snap(stream, reset);
+    snap(stream, reset);
+    REQUIRE(stream.stats().restarts == 1 && !stream.synced(stream.find("USD", "CETS")) && sink.book.orders() == 0);
+}
+
+void validate_redundant_snapshot_receipt() {
+    BookSink sink;
+    TestStream stream(sink);
+    synced(sink, stream);
+    REQUIRE(!stream.needs_snapshot());
+    auto extra = asts_test::order_snapshot(3, "USD", "CETS", 5, {{'1', "bad", {9100, -2}, {2, 0}}});
+    extra.pop_back();
+    snap(stream, extra);
+    REQUIRE(stream.stats().malformed == 1 && stream.unsynced() == 0 && !stream.needs_snapshot());
+    REQUIRE(!sink.book.find(stream.find("USD", "CETS"), "bad"));
+
+    BookSink late_sink;
+    TestStream late(late_sink);
+    feed(late, asts_test::heartbeat(100));
+    auto first = asts_test::order_snapshot(7, "USD", "CETS", 8, {{'1', "bad", {9100, -2}, {2, 0}}});
+    snap(late, first);
+    first.pop_back(); // otherwise identical header and exchange timestamp on the second leg
+    snap(late, first);
+    REQUIRE(late.stats().malformed == 1 && late.unsynced() == 1);
+}
+
+void validate_first_incremental_copy() {
+    const auto valid = [](const Bytes& b) { return TestStream::valid_incremental_copy(b.data(), b.size()); };
+    auto packet = asts_test::orders(10, {add("USD", "ok", 1, '0', 9000, 1)});
+    REQUIRE(valid(packet));
+    packet.pop_back();
+    REQUIRE(!valid(packet));
+    REQUIRE(!valid(asts_test::orders(10, {add("USD", "bad", 1, 'X', 9000, 1)})));
+    REQUIRE(!valid(asts_test::orders(10, {add("USD", "", 1, '0', 9000, 1)})));
+    REQUIRE(!valid(asts_test::order_snapshot(10, "USD", "CETS", 1, {})));
+    REQUIRE(valid(asts_test::heartbeat(10)));
 }
 
 // Reference model through a lossy, duplicating, reordering A/B channel, with snapshot
@@ -622,7 +857,7 @@ void randomized_lossy_channel(std::uint64_t seed, bool with_replay) {
     struct Truth {
         OrderMap orders;
         std::int32_t rpt_seq{};
-        std::vector<OrderMap> history{OrderMap{}}; // state after each RptSeq
+        std::vector<OrderMap> history{OrderMap{}};                      // state after each RptSeq
         std::vector<std::pair<std::uint32_t, std::uint32_t>> published; // packet seq -> RptSeq after it
     };
     std::vector<Truth> truth(kInstruments);
@@ -818,6 +1053,15 @@ int main(int argc, char** argv) {
         loss_confirms_or_rebuilds();
         fragmented_snapshots();
         duplicates_reordering_and_garbage();
+        recovery_boundaries();
+        indexed_replay_work();
+        announced_restart();
+        invalid_stream_messages();
+        invalid_batches_are_atomic();
+        restart_before_sequence_arbitration();
+        snapshot_reset_survives_fragment_gap();
+        validate_redundant_snapshot_receipt();
+        validate_first_incremental_copy();
         const std::uint64_t seeds = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 25;
         for (std::uint64_t seed = 1; seed <= seeds; ++seed) {
             randomized_lossy_channel(seed, false);

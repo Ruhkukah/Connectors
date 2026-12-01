@@ -138,10 +138,10 @@ void arbitrates_and_reorders() {
     feed(stream, p11);
     feed(stream, p11); // feed B copy
     feed(stream, p13, 1000);
-    REQUIRE(best_bid(sink, 1) == 101 && stream.next_sequence() == 12);
+    REQUIRE(best_bid(sink, 1) == 101 && stream.next_sequence() == 12 && stream.waiting_for_gap());
     feed(stream, p13, 1100);
     feed(stream, p12, 1200);
-    REQUIRE(best_bid(sink, 1) == 103 && stream.next_sequence() == 14);
+    REQUIRE(best_bid(sink, 1) == 103 && stream.next_sequence() == 14 && !stream.waiting_for_gap());
     feed(stream, p12, 1300);
     REQUIRE(stream.stats().gaps == 0 && stream.stats().duplicates == 3 && stream.stats().reordered == 1);
     REQUIRE(sink.all_stale == 0 && stream.unsynced() == 0);
@@ -280,6 +280,209 @@ void recovery_queue_overflow() {
     REQUIRE(stream.unsynced() == 0 && best_bid(sink, 1) == 140);
     feed(stream, fast_test::incremental(41, {bid(1, 1, 41, 1, 141, 1)}));
     REQUIRE(best_bid(sink, 1) == 141);
+}
+
+void empty_book_supersedes_partial_snapshot() {
+    BookSink sink;
+    Stream stream(sink);
+    feed(stream, fast_test::incremental(19, {bid(0, 1, 10, 1, 100, 1)}));
+    snap(stream, fast_test::sequence_reset(50, 1));
+    snap(stream, fast_test::snapshot(1, 1, 10, 19, {{'0', 1, Dec{100, 0}, 1}}, 0));
+    IncrementalEntry clear;
+    clear.security_id = 1;
+    clear.type = 'J';
+    clear.rpt_seq = 11;
+    feed(stream, fast_test::incremental(20, {clear, bid(0, 1, 12, 1, 150, 1)}));
+    snap(stream, fast_test::snapshot(2, 1, 10, 19, {{'0', 2, Dec{95, 0}, 1}}, 1));
+    snap(stream, fast_test::sequence_reset(3, 1));
+    REQUIRE(stream.synced(0) && stream.unsynced() == 0);
+    REQUIRE(sink.books[0].bids().count == 1 && best_bid(sink, 1) == 150);
+}
+
+void evicted_updates_require_a_newer_watermark() {
+    BookSink sink;
+    StreamConfig config;
+    config.recovery_queue_bytes = 256;
+    Stream stream(sink, config);
+    feed(stream, fast_test::incremental(10, {}));
+    snap(stream, fast_test::sequence_reset(80, 1));
+    for (std::uint32_t seq = 11; seq <= 30; ++seq)
+        feed(stream, fast_test::incremental(seq, {bid(0, 1, seq - 10, 1, seq, 1)}));
+    snap(stream, fast_test::snapshot(1, 2, 1, 10, {{'0', 1, Dec{999, 0}, 1}}));
+    snap(stream, fast_test::sequence_reset(2, 1));
+    REQUIRE(stream.stats().queue_dropped > 0 && !stream.synced(0) && stream.synced(1));
+    snap(stream, fast_test::snapshot(1, 1, 20, 30, {{'0', 1, Dec{30, 0}, 1}}));
+    snap(stream, fast_test::sequence_reset(2, 1));
+    REQUIRE(!stream.needs_snapshot() && best_bid(sink, 1) == 30);
+}
+
+// A zero-sized recovery queue can still consume live updates and natural refreshes.
+void queue_capacity_only_applies_to_unsynced_instruments() {
+    BookSink sink;
+    StreamConfig config;
+    config.recovery_queue_bytes = 0;
+    Stream stream(sink, config);
+    feed(stream, fast_test::sequence_reset(50, 1));
+    feed(stream, fast_test::incremental(1, {bid(0, 1, 1, 1, 100, 1)}));
+    REQUIRE(best_bid(sink, 1) == 100 && !stream.needs_snapshot() && stream.stats().queue_dropped == 0);
+    feed(stream, fast_test::incremental(2, {bid(1, 1, 5, 1, 105, 1)}));
+    REQUIRE(stream.needs_snapshot() && stream.stats().queue_dropped == 1);
+    snap(stream, fast_test::sequence_reset(80, 1));
+    snap(stream, fast_test::snapshot(1, 1, 5, 2, {{'0', 1, Dec{105, 0}, 1}}));
+    snap(stream, fast_test::sequence_reset(2, 1));
+    REQUIRE(!stream.needs_snapshot() && best_bid(sink, 1) == 105);
+}
+
+void older_snapshot_cannot_resurrect_a_trimmed_update() {
+    BookSink sink;
+    Stream stream(sink);
+    feed(stream, fast_test::incremental(10, {bid(0, 1, 1, 1, 100, 1)}));
+    snap(stream, fast_test::sequence_reset(80, 1));
+    snap(stream, fast_test::snapshot(1, 2, 1, 10, {{'0', 1, Dec{200, 0}, 1}}));
+    // The first snapshot allowed safe queue compaction through 10. An older
+    // instrument-specific snapshot cannot be joined to a queue now missing 10.
+    snap(stream, fast_test::snapshot(2, 1, 0, 9, {}));
+    snap(stream, fast_test::sequence_reset(3, 1));
+    REQUIRE(!stream.synced(0) && stream.synced(1));
+    snap(stream, fast_test::snapshot(1, 1, 1, 10, {{'0', 1, Dec{100, 0}, 1}}));
+    snap(stream, fast_test::sequence_reset(2, 1));
+    REQUIRE(stream.synced(0) && best_bid(sink, 1) == 100);
+}
+
+void replay_waits_for_incremental_event_boundary() {
+    BookSink sink;
+    Stream stream(sink);
+    feed(stream, fast_test::incremental(20, {bid(0, 1, 6, 1, 150, 1)}, 0));
+    snap(stream, fast_test::sequence_reset(80, 1));
+    snap(stream, fast_test::snapshot(1, 1, 5, 19, {{'0', 1, Dec{100, 0}, 1}}));
+    snap(stream, fast_test::sequence_reset(2, 1));
+    REQUIRE(sink.batches == 0 && !stream.batch_complete() && best_bid(sink, 1) == 150);
+    feed(stream, fast_test::incremental(21, {bid(1, 1, 7, 1, 200, 1)}, 1));
+    REQUIRE(sink.batches == 1 && stream.batch_complete() && best_bid(sink, 1) == 200);
+}
+
+void weekend_reset_pair_uses_exchange_baseline() {
+    BookSink sink;
+    Stream stream(sink);
+    const auto first = fast_test::sequence_reset(99, 1), second = fast_test::sequence_reset(99, 99);
+    feed(stream, first);
+    feed(stream, second);
+    feed(stream, fast_test::incremental(99, {bid(1, 1, 14, 1, 150, 1)}));
+    feed(stream, first); // redundant A/B copies cannot reset the new day's stream
+    feed(stream, second);
+    REQUIRE(stream.stats().sequence_resets == 2 && stream.stats().gaps == 0 && stream.next_sequence() == 100);
+    REQUIRE(stream.needs_snapshot() && !stream.synced(0));
+    snap(stream, fast_test::sequence_reset(77, 1));
+    snap(stream, fast_test::snapshot(1, 1, 13, 98, {{'0', 1, Dec{140, 0}, 1}}));
+    snap(stream, fast_test::sequence_reset(2, 1));
+    REQUIRE(!stream.needs_snapshot() && best_bid(sink, 1) == 150);
+}
+
+void damaged_controls_do_not_certify_an_empty_snapshot() {
+    BookSink sink;
+    Stream stream(sink);
+    feed(stream, fast_test::incremental(10, {bid(0, 1, 1, 1, 100, 1)}));
+    snap(stream, fast_test::sequence_reset(80, 1));
+    snap(stream, fast_test::snapshot(1, 2, 1, 10, {{'0', 1, Dec{101, 0}, 1}}));
+    auto truncated = fast_test::sequence_reset(2, 1);
+    truncated.pop_back();
+    snap(stream, truncated);
+    snap(stream, fast_test::sequence_reset(3, 1));
+    REQUIRE(stream.stats().malformed == 1 && !stream.synced(0));
+    snap(stream, fast_test::snapshot(1, 2, 1, 10, {{'0', 1, Dec{101, 0}, 1}}));
+    auto unknown = fast_test::Encoder{}.header(2, 999).out;
+    snap(stream, unknown);
+    snap(stream, fast_test::sequence_reset(3, 1));
+    REQUIRE(stream.stats().unknown_templates == 1 && !stream.synced(0));
+    auto heartbeat = fast_test::heartbeat(11);
+    heartbeat.pop_back();
+    feed(stream, heartbeat);
+    REQUIRE(stream.stats().malformed == 2 && stream.next_sequence() == 12 && stream.needs_snapshot());
+    auto wrong = fast_test::incremental(13, {bid(0, 1, 2, 1, 102, 1)});
+    wrong[0] = 12; // preamble must repeat the FIX sequence number
+    feed(stream, wrong);
+    REQUIRE(stream.stats().malformed == 3 && !stream.synced(0));
+}
+
+void inactive_snapshot_leg_still_validates_receipts() {
+    BookSink sink;
+    Stream stream(sink);
+    feed(stream, fast_test::sequence_reset(50, 1));
+    feed(stream, fast_test::incremental(1, {bid(0, 1, 1, 1, 100, 1)}));
+    REQUIRE(!stream.needs_snapshot());
+    auto sample = fast_test::snapshot(1, 1, 1, 1, {{'0', 1, Dec{999, 0}, 1}});
+    snap(stream, sample);
+    snap(stream, fast_test::Encoder{}.header(2, 999).out);
+    sample.pop_back();
+    snap(stream, sample);
+    REQUIRE(stream.stats().malformed == 1 && stream.stats().unknown_templates == 1);
+    REQUIRE(stream.synced(0) && !stream.needs_snapshot() && best_bid(sink, 1) == 100);
+}
+
+void first_incremental_receipt_validates_ignored_copies() {
+    const auto valid = [](const Bytes& p) { return Stream::valid_incremental_copy(p.data(), p.size()); };
+    auto sample = fast_test::incremental(1, {bid(0, 1, 1, 1, 100, 1)});
+    REQUIRE(valid(sample) && valid(fast_test::heartbeat(2)) && valid(fast_test::sequence_reset(20, 1)));
+    sample.pop_back();
+    REQUIRE(!valid(sample));
+    sample = fast_test::heartbeat(1);
+    sample[0] = 2;
+    REQUIRE(!valid(sample) && !valid(fast_test::Encoder{}.header(2, 999).out));
+    REQUIRE(!valid(fast_test::incremental(3, {bid(0, 1, 1, 1, 100, 1)}, 2)));
+    auto missing = bid(0, 1, 1, 1, 100, 1);
+    missing.security_id.reset();
+    REQUIRE(!valid(fast_test::incremental(3, {missing})));
+}
+
+void unkeyed_update_rejects_batch_and_deferred_recovery() {
+    struct ObservingSink : BookSink {
+        int ready{};
+        void on_instrument_state(std::uint32_t, bool synced) {
+            ready += synced;
+        }
+    } sink;
+    MarketStream<ObservingSink> stream(sink);
+    const auto put = [&](const Bytes& p) { stream.on_incremental(p.data(), p.size(), 0); };
+    const auto snapshot = [&](const Bytes& p) { stream.on_snapshot(p.data(), p.size()); };
+    auto clear = bid(0, 1, 2, 1, 101, 1);
+    clear.type = 'J';
+    auto missing_id = bid(0, 1, 3, 1, 103, 1);
+    missing_id.security_id.reset();
+    put(fast_test::incremental(10, {bid(0, 1, 1, 1, 100, 1)}));
+    const int before = sink.batches;
+    put(fast_test::incremental(11, {clear, missing_id, bid(0, 1, 3, 1, 150, 1)}));
+    REQUIRE(stream.stats().malformed == 1 && stream.stats().unkeyed_entries == 1 && stream.needs_snapshot());
+    REQUIRE(!stream.synced(0) && sink.batches == before && sink.ready == 0);
+    put(fast_test::incremental(12, {clear}, 2)); // invalid LastFragment must not announce natural recovery either
+    REQUIRE(stream.stats().malformed == 2 && !stream.synced(0) && sink.batches == before && sink.ready == 0);
+    put(fast_test::incremental(13, {bid(1, 1, 5, 1, 200, 1)}, 0));
+    snapshot(fast_test::sequence_reset(80, 1));
+    snapshot(fast_test::snapshot(1, 1, 4, 12, {{'0', 1, Dec{180, 0}, 1}}));
+    snapshot(fast_test::sequence_reset(2, 1));
+    REQUIRE(stream.synced(0) && !stream.batch_complete() && sink.batches == before && sink.ready == 0);
+    put(fast_test::incremental(14, {bid(1, 1, 6, 1, 210, 1)}, 1));
+    REQUIRE(stream.batch_complete() && sink.batches == before + 1 && sink.ready == 1 && best_bid(sink, 1) == 210);
+}
+
+void configured_depth_caps_snapshots_and_incrementals() {
+    AggregateBook<50> book;
+    book.set_depth(20);
+    std::uint8_t type = '0' | 0x80;
+    DefaultSnapshotMessage::MDEntries level{};
+    level.MDEntryType = {&type, 1};
+    level.MarketDepth = {50, true};
+    for (std::uint32_t i = 1; i <= 21; ++i) {
+        level.MDPriceLevel = {i, true};
+        book.apply(level);
+    }
+    REQUIRE(book.bids().count == 20);
+    DefaultIncrementalRefreshMessage::MDEntries entry{};
+    entry.MDEntryType = level.MDEntryType;
+    entry.MDPriceLevel = {1, true};
+    book.apply(entry); // missing tag 264
+    entry.MarketDepth = {50, true};
+    book.apply(entry);
+    REQUIRE(book.bids().count == 20);
 }
 
 // Reference model: random book activity pushed through a lossy, duplicating,
@@ -477,6 +680,17 @@ int main(int argc, char** argv) {
         sequence_reset_and_heartbeats();
         empty_book_resumes_without_snapshot();
         recovery_queue_overflow();
+        empty_book_supersedes_partial_snapshot();
+        evicted_updates_require_a_newer_watermark();
+        replay_waits_for_incremental_event_boundary();
+        queue_capacity_only_applies_to_unsynced_instruments();
+        older_snapshot_cannot_resurrect_a_trimmed_update();
+        weekend_reset_pair_uses_exchange_baseline();
+        damaged_controls_do_not_certify_an_empty_snapshot();
+        inactive_snapshot_leg_still_validates_receipts();
+        first_incremental_receipt_validates_ignored_copies();
+        unkeyed_update_rejects_batch_and_deferred_recovery();
+        configured_depth_caps_snapshots_and_incrementals();
         const std::uint64_t seeds = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 200;
         for (std::uint64_t seed = 1; seed <= seeds; ++seed)
             randomized_lossy_channel(seed);

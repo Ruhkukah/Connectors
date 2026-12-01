@@ -8,11 +8,14 @@
 // bounds-checked through one sticky error flag instead of per-field branches
 // in the caller.
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace moex::fast {
 
@@ -31,6 +34,16 @@ struct Reader {
         return 0;
     }
 };
+
+// Consecutive operatorless nullable fields all encode absence as a single 0x80 byte.
+template <std::size_t N> [[nodiscard]] inline bool consume_nulls(Reader& r) noexcept {
+    static_assert(N > 0 && N <= 8);
+    static constexpr std::uint8_t nulls[8] = {0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80};
+    if (r.remaining() < N || std::memcmp(r.p, nulls, N) != 0)
+        return false;
+    r.p += N;
+    return true;
+}
 
 template <class T> struct Opt {
     T value{};
@@ -89,72 +102,112 @@ struct Decimal {
     std::int32_t exponent{};
 
     [[nodiscard]] double to_double() const noexcept {
-        static constexpr double kPow10[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
-                                            1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18};
+        static constexpr double kPow10[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8, 1e9,
+                                            1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18};
         const auto value = static_cast<double>(mantissa);
-        if (exponent >= 0)
-            return exponent <= 18 ? value * kPow10[exponent] : value * 1e18 * kPow10[18];
-        return exponent >= -18 ? value / kPow10[-exponent] : 0.0;
+        if (exponent >= 0 && exponent <= 18)
+            return value * kPow10[exponent];
+        if (exponent < 0 && exponent >= -18)
+            return value / kPow10[-exponent];
+        return value * std::pow(10.0, exponent);
     }
-    // Mantissa rescaled to 10^-decimals units, truncating toward zero when precision is lost.
+    // Truncate toward zero on lost precision and clamp at the int64 limits on overflow.
     [[nodiscard]] std::int64_t scaled(std::int32_t decimals) const noexcept {
         std::int64_t value = mantissa;
-        for (std::int32_t shift = exponent + decimals; shift > 0 && value != 0; --shift)
+        std::int64_t shift = std::int64_t{exponent} + decimals;
+        for (; shift > 0 && value != 0; --shift) {
+            if (value > INT64_MAX / 10)
+                return INT64_MAX;
+            if (value < INT64_MIN / 10)
+                return INT64_MIN;
             value *= 10;
-        for (std::int32_t shift = exponent + decimals; shift < 0 && value != 0; ++shift)
+        }
+        for (; shift < 0 && value != 0; ++shift)
             value /= 10;
         return value;
     }
     friend bool operator==(const Decimal&, const Decimal&) = default;
 };
 
+namespace detail {
+// In the last group of a full-width field the encoded value can need one extra bit for NULL.
+// This uncommon path checks the mathematical value before narrowing it to the template's type.
+template <class T, bool Nullable>
+[[nodiscard, gnu::noinline, gnu::cold]] inline Opt<T> full_width(Reader& r, const std::uint8_t* start) noexcept {
+    constexpr std::size_t groups = (sizeof(T) * 8 + 1 + 6) / 7;
+    if (static_cast<std::size_t>(r.p - start) == groups) {
+        __int128 value = std::is_signed_v<T> && (*start & 0x40u) ? -1 : 0;
+        for (const std::uint8_t* p = start; p < r.p; ++p)
+            value = value * 128 + (*p & 0x7Fu);
+        if constexpr (Nullable) {
+            if (value == 0)
+                return {};
+            if (value > 0)
+                --value;
+        }
+        if (value >= std::numeric_limits<T>::min() && value <= std::numeric_limits<T>::max())
+            return {static_cast<T>(value), true};
+    }
+    r.fail();
+    return {};
+}
+
+template <class T, bool Nullable> [[nodiscard]] inline Opt<T> integer(Reader& r) noexcept {
+    const std::uint8_t* start = r.p;
+    if (r.p < r.end) {
+        const std::uint8_t first = *r.p++;
+        // The large majority of optional fields are NULL or single-group values.
+        // Check the declared width only on the multi-group path.
+        std::uint64_t bits = first & 0x7Fu;
+        if constexpr (std::is_signed_v<T>)
+            bits = static_cast<std::uint64_t>(static_cast<std::int64_t>(bits ^ 0x40u) - 0x40);
+        if (!(first & 0x80u)) {
+            do {
+                if (r.p == r.end) {
+                    r.fail();
+                    return {};
+                }
+                const std::uint8_t byte = *r.p++;
+                bits = (bits << 7) | (byte & 0x7Fu);
+                if (byte & 0x80u)
+                    break;
+            } while (true);
+            if (r.p - start > static_cast<std::ptrdiff_t>(sizeof(T) * 8 / 7)) [[unlikely]]
+                return full_width<T, Nullable>(r, start);
+        }
+        const T raw = static_cast<T>(bits);
+        if constexpr (Nullable)
+            return {static_cast<T>(raw - (raw > 0)), raw != 0};
+        return {raw, true};
+    }
+    r.fail();
+    return {};
+}
+} // namespace detail
+
 [[nodiscard]] inline std::uint64_t read_u64(Reader& r) noexcept {
-    std::uint64_t value = 0;
-    while (r.p < r.end) {
-        const std::uint8_t byte = *r.p++;
-        value = (value << 7) | (byte & 0x7Fu);
-        if (byte & 0x80u)
-            return value;
-    }
-    return r.fail();
+    return detail::integer<std::uint64_t, false>(r).value;
 }
-
 [[nodiscard]] inline std::int64_t read_i64(Reader& r) noexcept {
-    if (r.p >= r.end)
-        return static_cast<std::int64_t>(r.fail());
-    std::uint64_t value = (*r.p & 0x40u) ? ~std::uint64_t{0} : 0;
-    while (r.p < r.end) {
-        const std::uint8_t byte = *r.p++;
-        value = (value << 7) | (byte & 0x7Fu);
-        if (byte & 0x80u)
-            return static_cast<std::int64_t>(value);
-    }
-    return static_cast<std::int64_t>(r.fail());
+    return detail::integer<std::int64_t, false>(r).value;
 }
-
 [[nodiscard]] inline std::uint32_t read_u32(Reader& r) noexcept {
-    return static_cast<std::uint32_t>(read_u64(r));
+    return detail::integer<std::uint32_t, false>(r).value;
 }
 [[nodiscard]] inline std::int32_t read_i32(Reader& r) noexcept {
-    return static_cast<std::int32_t>(read_i64(r));
+    return detail::integer<std::int32_t, false>(r).value;
 }
-
-// Nullable integers: 0 is NULL, non-negative values travel incremented by one.
 [[nodiscard]] inline Opt<std::uint64_t> read_opt_u64(Reader& r) noexcept {
-    const std::uint64_t raw = read_u64(r);
-    return {raw - (raw != 0), raw != 0};
-}
-[[nodiscard]] inline Opt<std::uint32_t> read_opt_u32(Reader& r) noexcept {
-    const std::uint64_t raw = read_u64(r);
-    return {static_cast<std::uint32_t>(raw - (raw != 0)), raw != 0};
+    return detail::integer<std::uint64_t, true>(r);
 }
 [[nodiscard]] inline Opt<std::int64_t> read_opt_i64(Reader& r) noexcept {
-    const std::int64_t raw = read_i64(r);
-    return {raw - (raw > 0), raw != 0};
+    return detail::integer<std::int64_t, true>(r);
+}
+[[nodiscard]] inline Opt<std::uint32_t> read_opt_u32(Reader& r) noexcept {
+    return detail::integer<std::uint32_t, true>(r);
 }
 [[nodiscard]] inline Opt<std::int32_t> read_opt_i32(Reader& r) noexcept {
-    const std::int64_t raw = read_i64(r);
-    return {static_cast<std::int32_t>(raw - (raw > 0)), raw != 0};
+    return detail::integer<std::int32_t, true>(r);
 }
 
 namespace detail {
@@ -168,20 +221,34 @@ namespace detail {
     r.fail();
     return {};
 }
+// A zero preamble escapes an initial NUL. The one-byte preamble alone encodes an empty string.
+inline Ascii strip_ascii_preamble(Ascii run) noexcept {
+    if (run.length && run.front() == '\0')
+        return {run.data + 1, run.length - 1};
+    return run;
+}
 } // namespace detail
 
 [[nodiscard]] inline Ascii read_ascii(Reader& r) noexcept {
-    const Ascii run = detail::read_ascii_run(r);
-    return run.length == 1 && run.data[0] == 0x80u ? Ascii{} : run;
+    const auto run = detail::read_ascii_run(r);
+    if (run.length && run.data[0] && run.data[0] != 0x80u)
+        return run;
+    return detail::strip_ascii_preamble(run);
 }
 
 [[nodiscard]] inline Opt<Ascii> read_opt_ascii(Reader& r) noexcept {
-    const Ascii run = detail::read_ascii_run(r);
-    if (run.length == 1 && run.data[0] == 0x80u)
-        return {{}, false};
-    if (run.length == 2 && run.data[0] == 0x00u && run.data[1] == 0x80u)
-        return {{}, r.ok};
-    return {run, r.ok};
+    if (r.p == r.end) {
+        r.fail();
+        return {};
+    }
+    if (*r.p == 0x80u) {
+        ++r.p;
+        return {};
+    }
+    const auto run = detail::read_ascii_run(r);
+    if (run.length && run.data[0] != 0)
+        return {run, true};
+    return {detail::strip_ascii_preamble(detail::strip_ascii_preamble(run)), r.ok};
 }
 
 // charset="unicode" fields are length-prefixed byte vectors (UTF-8).
@@ -211,14 +278,26 @@ namespace detail {
 
 [[nodiscard]] inline Decimal read_decimal(Reader& r) noexcept {
     const std::int32_t exponent = read_i32(r);
+    if (exponent < -63 || exponent > 63) {
+        r.fail();
+        return {};
+    }
     return {read_i64(r), exponent};
 }
 
 // A NULL exponent means the whole decimal is absent and no mantissa follows.
-[[nodiscard]] inline Opt<Decimal> read_opt_decimal(Reader& r) noexcept {
+[[nodiscard, gnu::always_inline]] inline Opt<Decimal> read_opt_decimal(Reader& r) noexcept {
+    if (r.p < r.end && *r.p == 0x80u) {
+        ++r.p;
+        return {};
+    }
     const Opt<std::int32_t> exponent = read_opt_i32(r);
     if (!exponent.present)
         return {{}, false};
+    if (exponent.value < -63 || exponent.value > 63) {
+        r.fail();
+        return {};
+    }
     return {{read_i64(r), exponent.value}, true};
 }
 

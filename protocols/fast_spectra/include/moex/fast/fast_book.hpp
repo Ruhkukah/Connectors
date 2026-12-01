@@ -36,7 +36,11 @@ template <std::size_t Depth> class AggregateBook {
         bids_.count = asks_.count = 0;
     }
     void set_depth(std::uint32_t depth) noexcept {
-        depth_ = depth < Depth ? depth : static_cast<std::uint32_t>(Depth);
+        depth_ = depth != 0 && depth < Depth ? depth : static_cast<std::uint32_t>(Depth);
+        if (bids_.count > depth_)
+            bids_.count = depth_;
+        if (asks_.count > depth_)
+            asks_.count = depth_;
     }
 
     // Returns false for entries that are not book levels (trades, statistics).
@@ -51,7 +55,7 @@ template <std::size_t Depth> class AggregateBook {
         Side& side = type == '0' ? bids_ : asks_;
         const std::uint32_t level = e.MDPriceLevel.value_or(0);
         const std::uint32_t stated = e.MarketDepth.value_or(depth_);
-        const std::uint32_t depth = stated != 0 && stated < Depth ? stated : static_cast<std::uint32_t>(Depth);
+        const std::uint32_t depth = stated != 0 && stated < depth_ ? stated : depth_;
         if (level == 0 || level > depth)
             return true;
         const std::uint32_t index = level - 1;
@@ -93,7 +97,9 @@ template <std::size_t Depth> class AggregateBook {
             return false;
         Side& side = type == '0' ? bids_ : asks_;
         const std::uint32_t level = e.MDPriceLevel.value_or(side.count + 1);
-        if (level == 0 || level > Depth)
+        const auto stated = e.MarketDepth.value_or(depth_);
+        const auto depth = stated != 0 && stated < depth_ ? stated : depth_;
+        if (level == 0 || level > depth)
             return true;
         side.levels[level - 1] = {e.MDEntryPx.value, e.MDEntrySize.value_or(0)};
         if (side.count < level)

@@ -184,9 +184,17 @@ void market_wide_empty_book() {
 
     // Whole-market Empty Book.
     feed(stream, fast_test::orders_log(6, {empty_book({})}));
-    REQUIRE(sink.book.size() == 0 && stream.unsynced() == 0);
+    REQUIRE(sink.book.size() == 0 && stream.unsynced() == 2 && stream.needs_snapshot());
     feed(stream, fast_test::orders_log(7, {order(0, '0', 7, 5, 11, 104, 2)}));
-    REQUIRE(sink.book.size() == 1 && stream.stats().instrument_gaps == 1);
+    REQUIRE(sink.book.size() == 0);
+    snap(stream, fast_test::sequence_reset(90, 1));
+    snap(stream, fast_test::book_message(1, 5, 9, 5, {{'0', 6, Dec{103, 0}, 1, 1}})); // predates the clear
+    snap(stream, fast_test::sequence_reset(2, 1));
+    REQUIRE(sink.book.size() == 0 && stream.unsynced() == 2);
+    snap(stream, fast_test::book_message(1, 5, 10, 6, {}));
+    snap(stream, fast_test::sequence_reset(2, 1));
+    REQUIRE(sink.book.size() == 1 && sink.book.find(7) && !stream.needs_snapshot());
+    REQUIRE(stream.stats().instrument_gaps == 1);
 }
 
 // A snapshot newer than a queued Empty Book already reflects it.

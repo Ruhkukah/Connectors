@@ -12,9 +12,9 @@
 //    decides what to apply: the next number is applied, lower ones are already
 //    reflected, a jump means entries were missed.
 //  - A snapshot states an instrument as of its RptSeq. It is usable when the
-//    entries after it are all held (the first one queued is no later than
-//    RptSeq + 1), or, for an instrument with nothing queued, when its cycle
-//    began after the instrument fell out of sync.
+//    entries after it are all retained. Tag 369 can cover a transport hole directly.
+//    Quiet instruments can also recover from a later snapshot cycle after the
+//    preceding cycle has been observed beyond the exchange-time boundary.
 //  - Packet loss makes every instrument suspect but does not discard what is
 //    held: an instrument whose next entry carries the next RptSeq missed
 //    nothing and resumes at once; a quiet one is confirmed by a snapshot from a
@@ -34,6 +34,7 @@
 // only when an instrument is seen for the first time.
 
 #include "asts_arbiter.hpp"
+#include "asts_recovery_queue.hpp"
 #include "asts_messages.hpp"
 
 #include <algorithm>
@@ -42,6 +43,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace moex::fast::asts {
@@ -50,7 +52,8 @@ struct StreamConfig {
     std::uint32_t reorder_window{64};            // packets held while waiting for a missing one; rounded to 2^n
     std::uint64_t reorder_timeout_ns{2'000'000}; // how long to wait before declaring the packet lost
     std::size_t recovery_queue_bytes{std::size_t{32} << 20};
-    std::uint64_t replay_interval_ns{5'000'000}; // on_timer releases restored instruments at most this often
+    // Retained for source compatibility. A completed snapshot now drains its instrument immediately.
+    std::uint64_t replay_interval_ns{5'000'000};
     bool tcp_replay{}; // report lost ranges through Sink::on_loss and accept them back
     std::size_t expected_instruments{4096};
 };
@@ -84,7 +87,9 @@ template <class Incremental, class Snapshot> struct StreamSink {
     // With StreamConfig::tcp_replay: packets first_seq..last_seq were lost on both feeds.
     // Fetch them (TCP replay), pass each to Stream::on_recovered, then call
     // Stream::replay_finished; call it with ok = false if the range will not be fetched.
-    // A newer on_loss supersedes an unfinished one: finishing the older range is then a no-op.
+    // Implement on_loss(first_seq, last_seq, generation) to bind asynchronous responses to
+    // this loss, including when sequence numbers recur after a restart. Pass the generation
+    // into on_recovered and replay_finished. A newer loss supersedes the older request.
     // While a range is being recovered, on_incremental can arrive for an instrument
     // still reported as not in sync; its on_instrument_state(slot, true) follows.
     void on_loss(std::uint32_t /*first_seq*/, std::uint32_t /*last_seq*/) noexcept {}
@@ -96,15 +101,42 @@ template <class Incremental, class Snapshot> struct StreamSink {
 template <class Incremental, class Snapshot, class Sink> class Stream {
   public:
     explicit Stream(Sink& sink, StreamConfig config = {})
-        : sink_(sink), arbiter_(config.reorder_window, config.reorder_timeout_ns),
-          replay_interval_ns_(config.replay_interval_ns), tcp_replay_(config.tcp_replay),
+        : sink_(sink), arbiter_(config.reorder_window, config.reorder_timeout_ns), tcp_replay_(config.tcp_replay),
           queue_(config.recovery_queue_bytes) {
         std::size_t buckets = 16;
         while (buckets < config.expected_instruments * 2)
             buckets <<= 1;
         table_.assign(buckets, 0);
         instruments_.reserve(config.expected_instruments);
-        pending_slots_.reserve(kReplayBatch);
+    }
+
+    // Verify a socket's first receipt independently of A/B arbitration. A redundant
+    // packet may otherwise never enter the decoder. This check has no stream side effects.
+    [[nodiscard]] static bool valid_incremental_copy(const std::uint8_t* data, std::size_t size) noexcept {
+        if (size <= kPreambleSize)
+            return false;
+        Reader r{data + kPreambleSize, data + size};
+        std::uint64_t pmap;
+        const auto id = read_header(r, pmap);
+        const auto seq = read_preamble(data);
+        if (!r.ok)
+            return false;
+        if (id == Incremental::kTemplateId) {
+            Incremental message;
+            bool valid = true;
+            return decode(r, pmap, message,
+                          [&](const auto&, const auto& e) { valid &= valid_entry_key(e) && valid_update(e); }) &&
+                   valid && r.p == r.end && message.MsgSeqNum == seq;
+        }
+        if (id == Heartbeat::kTemplateId) {
+            Heartbeat heartbeat;
+            return decode(r, pmap, heartbeat) && r.p == r.end && heartbeat.MsgSeqNum == seq;
+        }
+        if (id == TradingSessionStatus::kTemplateId) {
+            TradingSessionStatus status;
+            return decode(r, pmap, status) && r.p == r.end && status.MsgSeqNum == seq;
+        }
+        return false;
     }
 
     void on_incremental(const std::uint8_t* data, std::size_t size, std::uint64_t now_ns) noexcept {
@@ -112,90 +144,221 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
             ++stats_.malformed;
             return;
         }
+        const auto seq = read_preamble(data);
+        if (reset_time_ || (arbiter_.started() && seq != arbiter_.next())) {
+            Reader prefix{data + kPreambleSize, data + size};
+            std::uint64_t pmap;
+            const auto id = read_header(prefix, pmap);
+            if (id == TradingSessionStatus::kTemplateId) {
+                TradingSessionStatus status;
+                if (decode(prefix, pmap, status) && prefix.p == prefix.end && status.MsgSeqNum == seq &&
+                    status.TradSesStatus == 103) {
+                    if (status.SendingTime > reset_time_) {
+                        ++stats_.packets;
+                        session_status(status);
+                    }
+                    return; // the status can itself be the first message with restarted numbering
+                }
+                if (reset_time_) {
+                    prefix = {data + kPreambleSize, data + size};
+                    (void)read_header(prefix, pmap);
+                }
+            }
+            if (reset_time_) {
+                (void)read_u32(prefix);
+                const auto time = read_u64(prefix);
+                if (prefix.ok && time < reset_time_)
+                    return;
+            }
+        }
         arbiter_.push(data, size, now_ns, deliver_, lost_);
     }
 
     void on_snapshot(const std::uint8_t* data, std::size_t size) noexcept {
         if (size <= kPreambleSize) {
-            ++stats_.malformed;
+            bad_snapshot();
             return;
         }
-        if (!needs_snapshot()) {
-            snapshot_expected_ = 0;
+        Reader r{data + kPreambleSize, data + size};
+        std::uint64_t pmap;
+        const auto id = read_header(r, pmap);
+        Reader prefix = r;
+        const auto seq = read_u32(prefix);
+        const auto time = read_u64(prefix);
+        if (!prefix.ok || seq != read_preamble(data)) {
+            bad_snapshot();
             return;
+        }
+        // A socket can deliver extra packets after leaving the snapshot group. Check
+        // their bodies as well: receipt of an undecodable A/B copy is not feed evidence.
+        const auto validate_unused_snapshot = [&] {
+            if (id == Snapshot::kTemplateId) {
+                Reader check = r;
+                Snapshot snapshot;
+                if (!decode(check, pmap, snapshot, [](const auto&, const auto&) {}) || check.p != check.end ||
+                    !valid_snapshot_header(snapshot))
+                    ++stats_.malformed;
+            }
+        };
+        if (time < reset_time_) {
+            validate_unused_snapshot();
+            return;
+        }
+        if (id == TradingSessionStatus::kTemplateId) {
+            Reader check = r;
+            TradingSessionStatus status;
+            if (!decode(check, pmap, status) || check.p != check.end) {
+                bad_snapshot();
+                return;
+            }
+            if (status.TradSesStatus == 103) {
+                if (time > reset_time_)
+                    session_status(status);
+                return; // a restart is authoritative even when intervening OLS packets are missing
+            }
+        }
+        if (time < cycle_time_) {
+            validate_unused_snapshot();
+            return;
+        }
+        const bool needed = needs_snapshot();
+        if (id == Snapshot::kTemplateId) {
+            // Tag 340 is a snapshot header field as well as a session-status message.
+            (void)read_opt_u32(prefix); // LastMsgSeqNumProcessed
+            (void)read_i32(prefix);     // RptSeq
+            (void)read_opt_u32(prefix); // LastFragment
+            (void)read_opt_u32(prefix); // RouteFirst
+            const auto status = read_opt_i32(prefix);
+            if (!prefix.ok) {
+                bad_snapshot();
+                return;
+            }
+            if (status.present && status.value == 103 && !snapshot_reset_latched_ && time > reset_time_) {
+                Snapshot complete;
+                if (!decode(r, pmap, complete, [](const auto&, const auto&) {}) || r.p != r.end)
+                    bad_snapshot();
+                else
+                    restart(time);
+                return;
+            }
+            if (!needed) {
+                validate_unused_snapshot();
+                snapshot_expected_ = 0;
+                return;
+            }
+        }
+        if (id != Snapshot::kTemplateId && id != TradingSessionStatus::kTemplateId && id != Heartbeat::kTemplateId) {
+            ++stats_.unknown_templates;
+            cycle_clean_ = fragment_active_ = false;
+            return;
+        }
+        if (id == Heartbeat::kTemplateId && prefix.p != prefix.end) {
+            bad_snapshot();
+            return;
+        }
+        if (seq == 1) {
+            // The marker closes the preceding cycle. Validate it before letting it certify coverage.
+            Reader check = r;
+            Snapshot snap;
+            TradingSessionStatus status;
+            if ((id == Snapshot::kTemplateId && (!decode(check, pmap, snap, [](const auto&, const auto&) {}) ||
+                                                 check.p != check.end || !valid_snapshot_header(snap))) ||
+                (id == TradingSessionStatus::kTemplateId && (!decode(check, pmap, status) || check.p != check.end))) {
+                bad_snapshot();
+                return;
+            }
         }
         ++stats_.snapshot_packets;
-        const std::uint32_t seq = read_preamble(data);
-        // Sequence numbers restart every cycle, so they alone cannot tell the other
-        // feed's copy of a packet from another cycle's packet with the same number.
-        std::uint64_t fingerprint = 0xCBF29CE484222325ull ^ size;
-        for (std::size_t i = kPreambleSize, end = std::min<std::size_t>(size, 40); i < end; ++i)
-            fingerprint = (fingerprint ^ data[i]) * 0x100000001B3ull;
-        Seen& seen = snapshot_seen_[seq % kSnapshotSeen];
         if (seq != snapshot_expected_) {
-            if (snapshot_expected_ != 0 && seen.seq == seq && seen.fingerprint == fingerprint)
-                return; // the other feed's copy
-            // Ahead of us: the missing packet may still come from the other feed.
-            if (seq > snapshot_expected_ && snapshot_expected_ != 0 && ++snapshot_miss_run_ < kSnapshotMissRun)
+            const Seen& seen = snapshot_seen_[seq % kSnapshotSeen];
+            if (seen.seq == seq && seen.time == time) {
+                validate_unused_snapshot();
                 return;
+            }
+            if (seq > snapshot_expected_ && snapshot_expected_ != 0 && ++snapshot_miss_run_ < kSnapshotMissRun) {
+                validate_unused_snapshot();
+                return;
+            }
             fragment_active_ = false;
-            if (seq != 1) { // a cycle normally ends by wrapping to 1; anything else lost packets
+            if (seq != 1) {
                 ++stats_.snapshot_resyncs;
                 cycle_clean_ = false;
             }
         }
         snapshot_miss_run_ = 0;
         snapshot_expected_ = seq + 1;
-        seen = {seq, fingerprint};
+        snapshot_seen_[seq % kSnapshotSeen] = {seq, time};
         if (seq == 1)
-            begin_cycle();
-        Reader r{data + kPreambleSize, data + size};
-        std::uint64_t pmap;
-        switch (read_header(r, pmap)) {
+            begin_cycle(time);
+        const auto malformed_before = stats_.malformed;
+        const auto generation_before = generation_;
+        switch (id) {
         case Snapshot::kTemplateId:
             process_snapshot(r, pmap);
             break;
         case TradingSessionStatus::kTemplateId: {
             TradingSessionStatus status;
-            if (decode(r, pmap, status))
-                sink_.on_session_status(std::as_const(status));
+            if (decode(r, pmap, status) && r.p == r.end)
+                session_status(status);
+            else
+                bad_snapshot();
             break;
         }
-        default:
+        default: // validated heartbeat
             break;
         }
+        if (stats_.malformed == malformed_before && generation_ == generation_before)
+            latest_snapshot_time_ = std::max(latest_snapshot_time_, time);
     }
 
-    // One packet of a lost range, fetched by TCP replay: the FAST message as the gate
-    // framed it, without the 4-byte sequence preamble. In sequence order.
+    // Bind this generation to the TCP request. Sequence numbers can recur after a restart.
+    [[nodiscard]] std::uint64_t replay_generation() const noexcept {
+        return generation_;
+    }
+
+    void on_recovered(std::uint64_t generation, const std::uint8_t* message, std::size_t size) noexcept {
+        if (!open_loss_ || generation != generation_)
+            return;
+        Reader r{message, message + size};
+        std::uint64_t pmap;
+        (void)read_header(r, pmap);
+        const auto seq = read_u32(r);
+        const auto time = read_u64(r);
+        if (!r.ok || seq != replay_next_ || seq > open_last_ || time < reset_time_)
+            return;
+        ++replay_next_;
+        const auto malformed_before = stats_.malformed, unknown_before = stats_.unknown_templates;
+        process_message(message, size, seq, true);
+        if (stats_.malformed == malformed_before && stats_.unknown_templates == unknown_before)
+            ++stats_.recovered_packets;
+    }
     void on_recovered(const std::uint8_t* message, std::size_t size) noexcept {
-        ++stats_.recovered_packets;
-        recovering_ = true;
-        process_message(message, message + size);
-        recovering_ = false;
+        on_recovered(generation_, message, size);
     }
 
-    // The range reported by the latest on_loss has been handed back in full (ok), or will not be.
-    void replay_finished(std::uint32_t first_seq, std::uint32_t last_seq, bool ok) noexcept {
-        if (!open_loss_ || open_first_ != first_seq || open_last_ != last_seq)
-            return; // superseded by a later loss
+    void replay_finished(std::uint64_t generation, std::uint32_t first_seq, std::uint32_t last_seq, bool ok) noexcept {
+        if (!open_loss_ || generation != generation_ || open_first_ != first_seq || open_last_ != last_seq)
+            return;
         open_loss_ = false;
-        if (!ok) {
+        if (!ok || replay_next_ != static_cast<std::uint64_t>(last_seq) + 1) {
             ++stats_.replay_ranges_failed;
-            return; // snapshots take it from here
+            return;
         }
-        // Nothing has been lost since, so the entries held since the loss follow on directly,
-        // and an instrument with nothing held and nothing recovered was never touched.
-        replay();
         for (std::uint32_t slot = 0; slot < instruments_.size(); ++slot) {
-            Instrument& inst = instruments_[slot];
-            if (inst.state != State::Stale || !inst.intact || inst.barred || inst.first_rpt != 0)
+            auto& inst = instruments_[slot];
+            if (!inst.stale || !inst.intact || inst.barred)
                 continue;
-            inst.state = State::Synced;
-            --stale_;
-            ++stats_.confirmed_by_replay;
-            sink_.on_instrument_state(slot, true);
+            const bool had_queue = !inst.chain.empty();
+            if (finish(slot)) {
+                if (had_queue)
+                    ++stats_.resumed_without_snapshot;
+                else
+                    ++stats_.confirmed_by_replay;
+            }
         }
+    }
+    void replay_finished(std::uint32_t first_seq, std::uint32_t last_seq, bool ok) noexcept {
+        replay_finished(generation_, first_seq, last_seq, ok);
     }
 
     // True while the range reported by the latest on_loss is still outstanding.
@@ -203,18 +366,14 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
         return open_loss_;
     }
 
-    // Call periodically so a held-back packet is released and restored instruments are not kept waiting.
+    // Release held packets if the other feed did not fill the gap before its deadline.
     void on_timer(std::uint64_t now_ns) noexcept {
         arbiter_.on_timer(now_ns, deliver_, lost_);
-        if (pending_ && now_ns - last_replay_ns_ >= replay_interval_ns_) {
-            last_replay_ns_ = now_ns;
-            replay();
-        }
     }
 
     // True while the snapshot feed is needed; leave its multicast groups otherwise.
     [[nodiscard]] bool needs_snapshot() const noexcept {
-        return arbiter_.started() && (!covered_ || stale_ + pending_ > 0);
+        return (arbiter_.started() || reset_time_) && (!covered_ || stale_ > 0);
     }
     [[nodiscard]] std::uint32_t next_sequence() const noexcept {
         return arbiter_.next();
@@ -223,10 +382,10 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
         return instruments_.size();
     }
     [[nodiscard]] std::size_t unsynced() const noexcept {
-        return stale_ + pending_;
+        return stale_;
     }
     [[nodiscard]] bool synced(std::uint32_t slot) const noexcept {
-        return instruments_[slot].state == State::Synced;
+        return !instruments_[slot].stale;
     }
     // RptSeq of the last entry reflected in a synced instrument.
     [[nodiscard]] std::uint32_t rpt_seq(std::uint32_t slot) const noexcept {
@@ -265,178 +424,251 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
     static constexpr std::size_t kBoardSize = 8;
     using Key = std::array<char, kSymbolSize + kBoardSize>; // zero-padded symbol, then zero-padded board
 
-    // Stale: waiting for a usable snapshot. Pending: snapshot taken, queued entries still to be replayed.
-    enum class State : std::uint8_t { Synced, Stale, Pending };
-
     struct Instrument {
         Key key{};
-        std::uint32_t rpt_seq{};
-        std::uint32_t first_rpt{};   // RptSeq of the first entry seen since it went stale; 0 if none
-        std::uint32_t stale_cycle{}; // snapshot cycle during which it went stale
-        State state{State::Stale};
-        bool intact{}; // stale, but what the sink holds is exactly the state as of rpt_seq
-        bool barred{}; // carries a loss that replay will not make good; only an entry or a snapshot clears it
+        RecoveryQueue::Chain chain;
+        std::uint32_t rpt_seq{}, first_rpt{}, highest_rpt{}, stale_cycle{};
+        bool stale{true}, intact{}, barred{};
     };
     struct Seen {
         std::uint32_t seq{};
-        std::uint64_t fingerprint{};
+        std::uint64_t time{};
     };
-    struct Record { // followed by the packet
-        std::uint32_t seq;
-        std::uint32_t size;
-    };
-    static constexpr std::uint32_t kSnapshotMissRun = 8;
-    static constexpr std::uint32_t kSnapshotSeen = 64;
-    static constexpr std::size_t kReplayBatch = 64;
+    static constexpr std::uint32_t kSnapshotMissRun = 8, kSnapshotSeen = 64;
 
     void deliver(const std::uint8_t* data, std::size_t size, std::uint32_t seq) noexcept {
         ++stats_.packets;
-        if (process(data, size))
-            enqueue(data, size, seq);
+        process_message(data + kPreambleSize, size - kPreambleSize, seq, false);
     }
 
-    bool process(const std::uint8_t* data, std::size_t size) noexcept {
-        return process_message(data + kPreambleSize, data + size);
+    void invalidate_message(std::uint32_t seq, bool recovered) {
+        const auto boundary = recovered ? open_last_ : seq;
+        if (recovered)
+            ++stats_.replay_ranges_failed;
+        mark_all_stale(false);
+        last_missing_ = boundary;
+        // The entire packet must be treated as unknown. Do not extend or confirm a
+        // previously held book from a prefix of a failed decode.
+        for (auto& inst : instruments_) {
+            inst.intact = false;
+            inst.barred = true;
+        }
     }
 
-    // Returns true when the message touches an unsynced instrument and must be kept for replay.
-    bool process_message(const std::uint8_t* begin, const std::uint8_t* end) noexcept {
-        Reader r{begin, end};
+    void bad_incremental(std::uint32_t seq, bool recovered) {
+        ++stats_.malformed;
+        invalidate_message(seq, recovered);
+    }
+    void bad_snapshot() {
+        ++stats_.malformed;
+        fragment_active_ = cycle_clean_ = false;
+    }
+
+    void observe_incremental_time(std::uint64_t time, bool recovered) {
+        if (awaiting_loss_time_ && !recovered) {
+            epoch_time_ = time;
+            awaiting_loss_time_ = false;
+        }
+    }
+
+    void process_message(const std::uint8_t* message, std::size_t size, std::uint32_t seq, bool recovered) {
+        Reader r{message, message + size};
         std::uint64_t pmap;
-        switch (read_header(r, pmap)) {
-        case Incremental::kTemplateId:
-            return process_incremental(r, pmap);
-        case Heartbeat::kTemplateId:
-            return false;
+        const auto id = read_header(r, pmap);
+        if (!r.ok) {
+            bad_incremental(seq, recovered);
+            return;
+        }
+        switch (id) {
+        case Incremental::kTemplateId: {
+            Incremental m;
+            bool queued = false;
+            const auto apply = [&](const auto& header, const auto& e) {
+                const auto slot = find_or_add(e.Symbol.value, optional_text(e.TradingSessionID));
+                if (slot == UINT32_MAX)
+                    return;
+                auto& inst = instruments_[slot];
+                const auto rpt = static_cast<std::uint32_t>(e.RptSeq.value);
+                if (!inst.stale && rpt == inst.rpt_seq + 1) [[likely]] {
+                    inst.rpt_seq = rpt;
+                    sink_.on_incremental(slot, header, e);
+                    return;
+                }
+                if (!inst.stale) {
+                    if (rpt <= inst.rpt_seq)
+                        return;
+                    ++stats_.instrument_gaps;
+                    if (!needs_snapshot())
+                        snapshot_expected_ = 0;
+                    inst.stale = true;
+                    inst.intact = true;
+                    inst.stale_cycle = cycle_id_;
+                    inst.highest_rpt = inst.first_rpt = 0;
+                    ++stale_;
+                    sink_.on_instrument_state(slot, false);
+                }
+                if (inst.intact && rpt <= inst.rpt_seq)
+                    return;
+                const bool natural = (rpt == 1 || entry_type(e) == 'J') && rpt >= inst.highest_rpt;
+                if (natural || (inst.intact && rpt == inst.rpt_seq + 1)) {
+                    if (fragment_active_ && fragment_slot_ == slot)
+                        fragment_active_ = false;
+                    if (natural) {
+                        sink_.on_clear(slot);
+                        queue_.discard(inst.chain);
+                        inst.first_rpt = 0;
+                    }
+                    inst.rpt_seq = rpt;
+                    inst.intact = true;
+                    sink_.on_incremental(slot, header, e);
+                    if (!recovered && finish(slot))
+                        ++stats_.resumed_without_snapshot;
+                    return;
+                }
+                if (recovered) {
+                    inst.barred = true;
+                    inst.chain.dropped_through = std::max(inst.chain.dropped_through, rpt);
+                } else {
+                    if (!inst.first_rpt)
+                        inst.first_rpt = rpt;
+                    queue_.push(instruments_, slot, seq, rpt, message, size, stats_.queue_dropped);
+                    queued = true;
+                }
+                inst.highest_rpt = std::max(inst.highest_rpt, rpt);
+            };
+            // The common one-entry message can commit directly at its known end. For short
+            // multi-entry batches retain the decoded entries until every field and key is valid.
+            // Longer batches get a validation pass instead of allocating during a burst.
+            std::size_t count = 0;
+            bool valid = true;
+            const auto fields = r;
+            const bool ok = decode(r, pmap, m, [&](const auto& header, const auto& e) {
+                if (!valid_entry_key(e)) {
+                    ++stats_.unkeyed_entries;
+                    valid = false;
+                } else if (!valid_update(e)) {
+                    valid = false;
+                }
+                if (header.NoMDEntries == 1) {
+                    if (valid && header.MsgSeqNum == seq && r.ok && r.p == r.end) {
+                        observe_incremental_time(header.SendingTime, recovered);
+                        apply(header, e);
+                    }
+                } else if (header.NoMDEntries <= staged_.size()) {
+                    staged_[count++] = e;
+                }
+            });
+            if (!ok || !valid || r.p != r.end || m.MsgSeqNum != seq) {
+                bad_incremental(seq, recovered);
+                return;
+            }
+            observe_incremental_time(m.SendingTime, recovered);
+            if (m.NoMDEntries > staged_.size()) {
+                r = fields;
+                (void)decode(r, pmap, m, apply);
+            } else {
+                for (std::size_t i = 0; i < count; ++i)
+                    apply(m, staged_[i]);
+            }
+            stats_.queued += queued;
+            sink_.on_batch_end();
+            return;
+        }
+        case Heartbeat::kTemplateId: {
+            Heartbeat heartbeat;
+            if (!decode(r, pmap, heartbeat) || r.p != r.end || heartbeat.MsgSeqNum != seq)
+                bad_incremental(seq, recovered);
+            else
+                observe_incremental_time(heartbeat.SendingTime, recovered);
+            return;
+        }
         case TradingSessionStatus::kTemplateId: {
             TradingSessionStatus status;
-            if (decode(r, pmap, status))
-                sink_.on_session_status(std::as_const(status));
-            else
-                ++stats_.malformed;
-            return false;
+            if (!decode(r, pmap, status) || r.p != r.end || status.MsgSeqNum != seq)
+                bad_incremental(seq, recovered);
+            else {
+                observe_incremental_time(status.SendingTime, recovered);
+                session_status(status);
+            }
+            return;
         }
         default:
             ++stats_.unknown_templates;
-            return false;
+            invalidate_message(seq, recovered);
         }
     }
 
-    bool process_incremental(Reader& r, std::uint64_t pmap) noexcept {
-        Incremental message;
-        bool keep = false;
-        const bool ok = decode(r, pmap, message, [&](const auto& m, const auto& e) {
-            if (!e.Symbol.present || !e.RptSeq.present) {
-                ++stats_.unkeyed_entries;
-                return;
-            }
-            const std::uint32_t slot = find_or_add(e.Symbol.value, optional_text(e.TradingSessionID));
-            if (slot == UINT32_MAX)
-                return;
-            Instrument& inst = instruments_[slot];
-            const auto rpt_seq = static_cast<std::uint32_t>(e.RptSeq.value);
-            if (inst.state != State::Synced) {
-                if (inst.state == State::Stale && inst.intact && rpt_seq <= inst.rpt_seq + 1) {
-                    if (rpt_seq <= inst.rpt_seq)
-                        return; // already reflected
-                    if (recovering_) {
-                        // A recovered entry extends what is held, but later entries may already be
-                        // queued behind it, so the instrument stays out of sync until they are run.
-                        inst.rpt_seq = rpt_seq;
-                        sink_.on_incremental(slot, m, e);
-                        return;
-                    }
-                    // The very next entry: nothing was missed for this instrument.
-                } else if (recovering_) {
-                    // Cannot be placed: the instrument was already missing something older. It is
-                    // not kept, so replay cannot vouch for the instrument, which waits for a snapshot.
-                    inst.barred = true;
-                    return;
-                } else if (rpt_seq == 1 || entry_type(e) == 'J') {
-                    // The day's first entry and Empty Book both state the instrument completely.
-                    inst.rpt_seq = rpt_seq - 1;
-                    sink_.on_clear(slot);
-                } else {
-                    if (inst.first_rpt == 0)
-                        inst.first_rpt = rpt_seq;
-                    keep = true;
-                    return;
-                }
-                --(inst.state == State::Stale ? stale_ : pending_);
-                inst.state = State::Synced;
-                ++stats_.resumed_without_snapshot;
-                sink_.on_instrument_state(slot, true);
-            }
-            if (rpt_seq == inst.rpt_seq + 1) [[likely]] {
-                inst.rpt_seq = rpt_seq;
-                sink_.on_incremental(slot, m, e);
-            } else if (rpt_seq > inst.rpt_seq) {
-                ++stats_.instrument_gaps;
-                inst.state = State::Stale;
-                inst.intact = false;
-                inst.barred = false;
-                inst.first_rpt = rpt_seq;
-                inst.stale_cycle = cycle_id_;
-                if (!needs_snapshot())
-                    snapshot_expected_ = 0; // rejoin the snapshot feed mid-cycle
-                ++stale_;
-                sink_.on_instrument_state(slot, false);
-                keep = true;
-            } // else: already reflected, by a snapshot or by an earlier pass
-        });
-        if (!ok) {
-            ++stats_.malformed;
-            if (!recovering_) {
-                // What it carried is unknown and cannot be asked for by range.
-                open_loss_ = false;
-                mark_all_stale();
-                for (Instrument& inst : instruments_)
-                    inst.barred = true;
-            }
-            return false;
-        }
-        sink_.on_batch_end();
-        return keep;
+    void session_status(const TradingSessionStatus& status) {
+        if (status.TradSesStatus == 103 && status.SendingTime > reset_time_)
+            restart(status.SendingTime);
+        else if (status.TradSesStatus >= 100 && status.TradSesStatus <= 102)
+            snapshot_reset_latched_ = false;
+        sink_.on_session_status(std::as_const(status));
     }
 
-    void process_snapshot(Reader& r, std::uint64_t pmap) noexcept {
+    void restart(std::uint64_t time) {
+        ++stats_.restarts;
+        reset_time_ = time;
+        snapshot_reset_latched_ = true;
+        mark_all_stale(true);
+        epoch_time_ = time;
+        awaiting_loss_time_ = false;
+        arbiter_.reset();
+        std::fill(std::begin(snapshot_seen_), std::end(snapshot_seen_), Seen{});
+    }
+
+    void process_snapshot(Reader& r, std::uint64_t pmap) {
         Snapshot message;
         bool begun = false, use = false;
         std::uint32_t slot = UINT32_MAX;
         const auto begin = [&](const Snapshot& m) {
             begun = true;
+            if (m.TradSesStatus.present) {
+                if (m.TradSesStatus.value >= 100 && m.TradSesStatus.value <= 102)
+                    snapshot_reset_latched_ = false;
+            }
+            if (!valid_snapshot_header(m)) {
+                bad_snapshot();
+                return;
+            }
+            if (generation_needs_cycle_ && !prior_cycle_after_loss_)
+                return;
             slot = find_or_add(m.Symbol, optional_text(m.TradingSessionID));
             if (slot == UINT32_MAX)
                 return;
+            auto& inst = instruments_[slot];
+            const auto rpt = static_cast<std::uint32_t>(m.RptSeq);
             if (m.RouteFirst.value_or(1) == 0) {
-                // A later fragment counts only as the continuation of a group seen from its start.
-                if (fragment_active_ && fragment_slot_ == slot)
+                if (fragment_active_ && fragment_slot_ == slot && fragment_rpt_ == rpt && inst.stale)
                     use = fragment_use_;
                 else
                     fragment_active_ = false;
                 return;
             }
-            Instrument& inst = instruments_[slot];
-            const auto rpt_seq = static_cast<std::uint32_t>(m.RptSeq);
-            const bool fresh = cycle_id_ > inst.stale_cycle; // generated after the instrument went stale
-            if (inst.state == State::Stale && inst.intact && fresh && rpt_seq == inst.rpt_seq) {
-                // Nothing happened to it since: what the sink holds is current.
-                inst.state = State::Synced;
-                --stale_;
-                ++stats_.confirmed_by_snapshot;
-                sink_.on_instrument_state(slot, true);
-            } else if (inst.state == State::Stale) {
-                use = inst.first_rpt != 0 ? inst.first_rpt <= rpt_seq + 1 : fresh && (!inst.intact || rpt_seq > inst.rpt_seq);
-                if (use) {
-                    inst.intact = false;
-                    sink_.on_clear(slot);
-                } else {
-                    ++stats_.snapshots_too_old;
-                }
-            }
             fragment_active_ = true;
             fragment_slot_ = slot;
-            fragment_use_ = use;
+            fragment_rpt_ = rpt;
+            fragment_use_ = false;
+            fragment_confirm_ = false;
+            if (!inst.stale)
+                return;
+            // Tag 369 can directly cover an observed hole. For a quiet instrument its value
+            // can be old forever. In that case use a cycle following one observed beyond the
+            // exchange-time boundary; arrival of an independently delayed cycle start is insufficient.
+            const bool covered_loss = last_missing_ && m.LastMsgSeqNumProcessed.value_or(0) >= last_missing_;
+            const bool fresh_cycle =
+                cycle_id_ > inst.stale_cycle && cycle_time_ > epoch_time_ && (!post_loss_ || prior_cycle_after_loss_);
+            const bool can_bridge = inst.first_rpt ? inst.first_rpt <= rpt + 1 : fresh_cycle || covered_loss;
+            if (!can_bridge || rpt < inst.chain.dropped_through || (inst.intact && rpt < inst.rpt_seq)) {
+                ++stats_.snapshots_too_old;
+                return;
+            }
+            fragment_confirm_ = inst.intact && rpt == inst.rpt_seq;
+            if (!fragment_confirm_) {
+                inst.intact = false;
+                sink_.on_clear(slot);
+                use = fragment_use_ = true;
+            }
         };
         const bool ok = decode(r, pmap, message, [&](const auto& m, const auto& e) {
             if (!begun)
@@ -444,150 +676,167 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
             if (use)
                 sink_.on_snapshot(slot, m, e);
         });
-        if (!ok) {
-            ++stats_.malformed;
-            fragment_active_ = false;
-            cycle_clean_ = false;
+        if (!ok || r.p != r.end || message.RptSeq < 0) {
+            bad_snapshot();
             return;
         }
         if (!begun)
             begin(message);
         if (message.LastFragment.value_or(1) == 0)
             return;
-        if (use && fragment_active_) {
-            Instrument& inst = instruments_[slot];
-            inst.rpt_seq = static_cast<std::uint32_t>(message.RptSeq);
-            --stale_;
-            ++stats_.snapshots_applied;
-            if (inst.first_rpt == 0) {
-                // Nothing arrived for it while it was stale, so there is nothing to replay.
-                inst.state = State::Synced;
-                sink_.on_instrument_state(slot, true);
-            } else {
-                inst.state = State::Pending;
-                pending_slots_.push_back(slot);
-                if (++pending_ >= kReplayBatch)
-                    replay();
+        if (fragment_active_ && slot == fragment_slot_ && (use || fragment_confirm_)) {
+            auto& inst = instruments_[slot];
+            inst.rpt_seq = fragment_rpt_;
+            inst.intact = true;
+            if (finish(slot)) {
+                if (fragment_confirm_)
+                    ++stats_.confirmed_by_snapshot;
+                else
+                    ++stats_.snapshots_applied;
             }
         }
         fragment_active_ = false;
     }
 
-    // Sequence number 1 on the snapshot feed opens a cycle and closes the one before it.
-    void begin_cycle() noexcept {
+    // Only the restored instrument's retained packets are decoded. Notify the consumer
+    // after the full contiguous suffix has been applied, including the last batch boundary.
+    bool finish(std::uint32_t slot) {
+        auto& inst = instruments_[slot];
+        if (!inst.intact || inst.rpt_seq < inst.chain.dropped_through)
+            return false;
+        if (!inst.chain.empty()) {
+            ++stats_.replay_passes;
+            const auto sym = symbol(slot), session = board(slot);
+            bool gap = false;
+            queue_.drain(inst.chain, [&](const std::uint8_t* data, std::size_t size, std::uint32_t last_rpt) {
+                if (gap || last_rpt <= inst.rpt_seq)
+                    return;
+                ++stats_.replayed;
+                Reader r{data, data + size};
+                std::uint64_t pmap;
+                (void)read_header(r, pmap);
+                Incremental message;
+                (void)decode(r, pmap, message, [&](const auto& m, const auto& e) {
+                    if (gap || !e.Symbol.present || !(e.Symbol.value == sym) ||
+                        !(optional_text(e.TradingSessionID) == session) || !e.RptSeq.present || e.RptSeq.value <= 0)
+                        return;
+                    const auto rpt = static_cast<std::uint32_t>(e.RptSeq.value);
+                    if (rpt <= inst.rpt_seq)
+                        return;
+                    if (rpt != inst.rpt_seq + 1) {
+                        gap = true;
+                        return;
+                    }
+                    inst.rpt_seq = rpt;
+                    sink_.on_incremental(slot, m, e);
+                });
+                sink_.on_batch_end();
+            });
+            if (gap) {
+                inst.chain.dropped_through = inst.highest_rpt;
+                return false;
+            }
+        }
+        if (inst.rpt_seq < inst.highest_rpt)
+            return false;
+        inst.chain.dropped_through = inst.first_rpt = inst.highest_rpt = 0;
+        inst.stale = inst.barred = false;
+        --stale_;
+        sink_.on_instrument_state(slot, true);
+        return true;
+    }
+
+    void begin_cycle(std::uint64_t time) {
         ++stats_.snapshot_cycles;
-        // A cycle seen whole, begun after the last loss, has named every instrument. (A tail
-        // lost on both feeds would go unnoticed here; such an instrument then surfaces through
-        // its next entry, whose RptSeq sends it for a snapshot.)
-        if (cycle_clean_ && cycle_id_ > epoch_cycle_)
+        if (cycle_clean_ && cycle_id_ > epoch_cycle_ && cycle_time_ > epoch_time_)
             covered_ = true;
-        if (pending_)
-            replay();
+        if (latest_snapshot_time_ > epoch_time_ && latest_snapshot_time_ < time && !awaiting_loss_time_)
+            prior_cycle_after_loss_ = true;
+        if (prior_cycle_after_loss_)
+            generation_needs_cycle_ = false;
         ++cycle_id_;
+        cycle_time_ = time;
         cycle_clean_ = true;
     }
 
-    // Releases every instrument whose snapshot has arrived by running the queued packets
-    // again: RptSeq makes that idempotent. Packets still needed by others are kept.
-    void replay() noexcept {
-        ++stats_.replay_passes;
-        for (const std::uint32_t slot : pending_slots_) {
-            Instrument& inst = instruments_[slot];
-            if (inst.state != State::Pending)
-                continue; // resumed on its own in the meantime
-            inst.state = State::Synced;
-            sink_.on_instrument_state(slot, true);
-        }
-        pending_slots_.clear();
-        pending_ = 0;
-        replay_aborted_ = false;
-        const std::size_t end = queue_end_;
-        std::size_t read = queue_head_, write = 0;
-        while (read < end && !replay_aborted_) {
-            Record record;
-            std::memcpy(&record, queue_.data() + read, sizeof(record));
-            const std::size_t length = sizeof(record) + record.size;
-            ++stats_.replayed;
-            if (process(queue_.data() + read + sizeof(record), record.size)) {
-                std::memmove(queue_.data() + write, queue_.data() + read, length);
-                write += length;
-            }
-            read += length;
-        }
-        if (!replay_aborted_) {
-            queue_head_ = 0;
-            queue_end_ = write;
-        }
-    }
-
-    void enqueue(const std::uint8_t* data, std::size_t size, std::uint32_t seq) noexcept {
-        const std::size_t length = sizeof(Record) + size;
-        if (queue_end_ + length > queue_.size() && !make_room(length)) {
-            ++stats_.queue_dropped; // larger than the whole queue; its instruments will show a gap and resync
-            return;
-        }
-        const Record record{seq, static_cast<std::uint32_t>(size)};
-        std::memcpy(queue_.data() + queue_end_, &record, sizeof(record));
-        std::memcpy(queue_.data() + queue_end_ + sizeof(record), data, size);
-        queue_end_ += length;
-        ++stats_.queued;
-    }
-
-    bool make_room(std::size_t length) noexcept {
-        if (pending_)
-            replay();
-        // Still short: give up the oldest half. An instrument that needed it will find a
-        // RptSeq gap when it is replayed and wait for a later snapshot.
-        std::size_t head = queue_head_;
-        while (head < queue_end_ && (queue_end_ - head > queue_.size() / 2 || queue_end_ - head + length > queue_.size())) {
-            Record record;
-            std::memcpy(&record, queue_.data() + head, sizeof(record));
-            head += sizeof(record) + record.size;
-            ++stats_.queue_dropped;
-        }
-        std::memmove(queue_.data(), queue_.data() + head, queue_end_ - head);
-        queue_end_ -= head;
-        queue_head_ = 0;
-        return queue_end_ + length <= queue_.size();
-    }
-
-    void lost(std::uint32_t first_seq, std::uint32_t last_seq, bool restarted) noexcept {
+    void lost(std::uint32_t first_seq, std::uint32_t last_seq, bool restarted) {
         mark_all_stale(restarted);
+        last_missing_ = restarted ? 0 : last_seq;
         open_loss_ = tcp_replay_ && !restarted;
         if (!open_loss_)
             return;
         open_first_ = first_seq;
         open_last_ = last_seq;
-        sink_.on_loss(first_seq, last_seq);
+        replay_next_ = first_seq;
+        if constexpr (requires { sink_.on_loss(first_seq, last_seq, generation_); })
+            sink_.on_loss(first_seq, last_seq, generation_);
+        else
+            sink_.on_loss(first_seq, last_seq);
     }
 
-    // Packets were lost: every instrument is suspect. After a restart of the gate's
-    // numbering RptSeq starts over as well, so nothing held says anything about the new run.
-    void mark_all_stale(bool restarted = false) noexcept {
-        for (Instrument& inst : instruments_) {
-            // Replay can make this one loss good for an instrument that was whole until now.
-            // One still being restored has just lost what was queued for it as well, so only
-            // its own next entry or a snapshot can clear it.
-            inst.barred = inst.state != State::Synced;
-            // A synced or restored instrument's data is still exact as of its RptSeq.
-            inst.intact = !restarted && (inst.state != State::Stale || inst.intact);
-            if (restarted)
+    void mark_all_stale(bool restarted) {
+        ++generation_;
+        open_loss_ = false;
+        for (std::uint32_t slot = 0; slot < instruments_.size(); ++slot) {
+            auto& inst = instruments_[slot];
+            inst.barred = inst.stale;
+            inst.intact = !restarted && (!inst.stale || inst.intact);
+            const auto floor = restarted ? 0 : std::max(inst.chain.dropped_through, inst.highest_rpt);
+            if (restarted) {
+                sink_.on_clear(slot);
                 inst.rpt_seq = 0;
-            inst.state = State::Stale;
-            inst.first_rpt = 0;
+            }
+            inst.chain = {};
+            inst.chain.dropped_through = floor;
+            inst.stale = true;
+            inst.first_rpt = inst.highest_rpt = 0;
             inst.stale_cycle = cycle_id_;
         }
         stale_ = instruments_.size();
-        pending_ = 0;
-        pending_slots_.clear();
-        queue_head_ = queue_end_ = 0;
-        replay_aborted_ = true;
+        queue_.reset();
         covered_ = false;
         epoch_cycle_ = cycle_id_;
-        fragment_active_ = false;
-        snapshot_expected_ = 0; // whatever cycle is in flight began before this loss
-        cycle_clean_ = false;
+        fragment_active_ = cycle_clean_ = prior_cycle_after_loss_ = false;
+        snapshot_expected_ = 0;
+        last_missing_ = 0;
+        cycle_time_ = latest_snapshot_time_ = 0;
+        generation_needs_cycle_ = restarted || (generation_needs_cycle_ && !prior_cycle_after_loss_);
+        post_loss_ = awaiting_loss_time_ = true;
         sink_.on_all_stale();
+    }
+
+    static bool valid_key(Ascii symbol, Ascii board) {
+        return !symbol.empty() && symbol.size() <= kSymbolSize && !board.empty() && board.size() <= kBoardSize;
+    }
+    template <class Entry> static bool valid_entry_key(const Entry& e) {
+        return e.RptSeq.present && e.RptSeq.value > 0 && valid_key(e.Symbol.value, optional_text(e.TradingSessionID));
+    }
+
+    template <class Entry> static bool valid_update(const Entry& e) {
+        const auto type = entry_type(e);
+        if (!type || (e.MDUpdateAction.present && e.MDUpdateAction.value > 2))
+            return false;
+        if constexpr (Incremental::kTemplateId == X_OLR_FOND::kTemplateId ||
+                      Incremental::kTemplateId == X_OLR_CURR::kTemplateId) {
+            if (type == 'J')
+                return true;
+            return (type == '0' || type == '1' || type == 'f' || type == 'g') && e.MDEntryID.present &&
+                   !e.MDEntryID.value.empty();
+        }
+        if constexpr (Incremental::kTemplateId == X_TLR_FOND::kTemplateId ||
+                      Incremental::kTemplateId == X_TLR_CURR::kTemplateId) {
+            return type == 'J' || (type == 'z' && e.MDEntryID.present && !e.MDEntryID.value.empty() &&
+                                   e.MDUpdateAction.value_or(0) == 0);
+        }
+        return true;
+    }
+
+    bool valid_snapshot_header(const Snapshot& m) {
+        if (!valid_key(m.Symbol, optional_text(m.TradingSessionID))) {
+            ++stats_.unkeyed_entries;
+            return false;
+        }
+        return m.RptSeq >= 0 && m.RouteFirst.value_or(1) <= 1 && m.LastFragment.value_or(1) <= 1;
     }
 
     template <class Text> static Ascii optional_text(const Text& text) noexcept {
@@ -676,24 +925,14 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
     std::vector<std::uint32_t> table_;
     std::uint32_t last_slot_{};
     std::size_t stale_{};
-    std::size_t pending_{};
-    std::vector<std::uint32_t> pending_slots_;
-    bool covered_{}; // a complete snapshot cycle has been seen since the last loss
-
-    std::uint64_t replay_interval_ns_{};
-    std::uint64_t last_replay_ns_{};
-
-    // TCP replay: the one loss currently being made good.
-    std::uint32_t open_first_{}, open_last_{};
-    bool open_loss_{};
-    bool tcp_replay_{};
-    bool recovering_{}; // inside on_recovered
-
-    // Recovery queue: Record-prefixed packets in arrival order, live in [queue_head_, queue_end_).
-    std::vector<std::uint8_t> queue_;
-    std::size_t queue_head_{};
-    std::size_t queue_end_{};
-    bool replay_aborted_{};
+    bool covered_{};
+    bool post_loss_{}, generation_needs_cycle_{}, awaiting_loss_time_{true}, prior_cycle_after_loss_{},
+        snapshot_reset_latched_{};
+    std::uint32_t last_missing_{}, open_first_{}, open_last_{};
+    std::uint64_t epoch_time_{}, cycle_time_{}, latest_snapshot_time_{}, reset_time_{}, generation_{}, replay_next_{};
+    bool open_loss_{}, tcp_replay_{};
+    RecoveryQueue queue_;
+    std::array<typename Incremental::GroupMDEntries, 16> staged_;
 
     // Snapshot feed.
     std::uint32_t snapshot_expected_{};
@@ -703,7 +942,8 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
     std::uint32_t epoch_cycle_{1}; // cycle in flight at the last loss (or at start)
     bool cycle_clean_{};
     bool fragment_active_{};
-    bool fragment_use_{};
+    bool fragment_use_{}, fragment_confirm_{};
+    std::uint32_t fragment_rpt_{};
     std::uint32_t fragment_slot_{};
 };
 

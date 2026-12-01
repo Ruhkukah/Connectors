@@ -19,7 +19,8 @@ bool parse_endpoint(const std::string& text, UdpEndpoint& out) {
     const std::string port = text.substr(colon + 1, at == std::string::npos ? at : at - colon - 1);
     char* end = nullptr;
     const long value = std::strtol(port.c_str(), &end, 10);
-    if (port.empty() || *end != '\0' || value <= 0 || value > 65535)
+    if ((at != std::string::npos && at + 1 == text.size()) || port.empty() || *end != '\0' || value <= 0 ||
+        value > 65535)
         return false;
     out.group = text.substr(0, colon);
     out.port = static_cast<std::uint16_t>(value);
@@ -48,8 +49,7 @@ bool UdpReceiver::membership(int fd, const UdpEndpoint& endpoint, bool join) {
         ip_mreq request{};
         request.imr_multiaddr = group;
         request.imr_interface = interface;
-        result = ::setsockopt(fd, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, &request,
-                              sizeof(request));
+        result = ::setsockopt(fd, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, &request, sizeof(request));
     } else {
         ip_mreq_source request{};
         request.imr_multiaddr = group;
@@ -65,6 +65,11 @@ bool UdpReceiver::membership(int fd, const UdpEndpoint& endpoint, bool join) {
     return true;
 }
 
+int UdpReceiver::socket_error(const char* operation) {
+    error_ = std::string(operation) + ": " + std::strerror(errno);
+    return -1;
+}
+
 int UdpReceiver::add(const UdpEndpoint& endpoint) {
     const int fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (fd < 0) {
@@ -78,6 +83,13 @@ int UdpReceiver::add(const UdpEndpoint& endpoint) {
 #endif
     // Best effort: the kernel clamps this to net.core.rmem_max.
     ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &endpoint.receive_buffer_bytes, sizeof(endpoint.receive_buffer_bytes));
+    int receive_buffer = 0;
+    socklen_t opt_size = sizeof(receive_buffer);
+    if (::getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receive_buffer, &opt_size) < 0) {
+        socket_error("getsockopt SO_RCVBUF");
+        ::close(fd);
+        return -1;
+    }
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(endpoint.port);
@@ -99,7 +111,7 @@ int UdpReceiver::add(const UdpEndpoint& endpoint) {
         return -1;
     }
     fds_.push_back({fd, POLLIN, 0});
-    sockets_.push_back({endpoint, true});
+    sockets_.push_back({endpoint, true, receive_buffer});
     return static_cast<int>(fds_.size() - 1);
 }
 

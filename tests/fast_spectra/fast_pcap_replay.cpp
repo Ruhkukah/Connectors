@@ -7,6 +7,8 @@
 //       replay one stream through MarketStream and report what it made of it
 //   fast_pcap_replay <capture.pcap> --orders-log 1 --incr G:P --snap G:P
 //       the same for ORDERS-LOG, maintaining the per-order book
+// Replay exits 0 for eligible matching snapshots and complete final sync, 3 for partial
+// coverage (including heartbeat-only clips), 1 for mismatches, bad data or missing input.
 
 #include "moex/fast/fast_book.hpp"
 #include "moex/fast/fast_market_stream.hpp"
@@ -14,6 +16,7 @@
 #include "moex/fast/fast_udp.hpp"
 
 #include <arpa/inet.h>
+#include <charconv>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -72,8 +75,10 @@ template <class Handler> bool for_each_datagram(const std::uint8_t* file, std::s
         const std::uint32_t captured = le32(file + offset + 8);
         const std::uint8_t* frame = file + offset + 16;
         offset += 16 + std::size_t{captured};
-        if (offset > size)
-            break;
+        if (offset > size) {
+            std::fprintf(stderr, "truncated pcap frame\n");
+            return false;
+        }
         std::size_t at = 12;
         while (at + 2 <= captured && be16(frame + at) == 0x8100)
             at += 4;
@@ -91,6 +96,10 @@ template <class Handler> bool for_each_datagram(const std::uint8_t* file, std::s
         if (length < 8 || at + length > captured)
             continue;
         handler(Datagram{time_ns, destination, be16(frame + at + 2), frame + at + 8, length - 8});
+    }
+    if (offset != size) {
+        std::fprintf(stderr, "truncated pcap record header\n");
+        return false;
     }
     return true;
 }
@@ -260,6 +269,25 @@ struct OrdersSink : OrderBookSink {
     }
 };
 
+template <class Stream> bool fully_synced(const Stream& stream) {
+    return stream.instruments() && !stream.needs_snapshot() && !stream.waiting_for_gap() && stream.batch_complete();
+}
+
+int audit_result(std::uint64_t comparisons, std::uint64_t mismatches, const StreamStats& stats, bool fully_synced,
+                 bool order_errors = false) {
+    if (mismatches || stats.malformed || stats.unknown_templates || order_errors) {
+        std::puts("snapshot_audit=FAIL");
+        return 1;
+    }
+    if (!comparisons || !fully_synced) {
+        std::printf("snapshot_audit=PARTIAL eligible_comparisons=%" PRIu64 " fully_synced=%d\n", comparisons,
+                    fully_synced);
+        return 3;
+    }
+    std::puts("snapshot_audit=PASS");
+    return 0;
+}
+
 int replay_orders_log(const std::uint8_t* file, std::size_t size, const std::unordered_map<std::uint64_t, int>& roles) {
     OrdersSink sink;
     OrdersLogStream<OrdersSink> stream(sink);
@@ -334,7 +362,7 @@ int replay_orders_log(const std::uint8_t* file, std::size_t size, const std::uno
             }
             max_unsynced = std::max(max_unsynced, stream.unsynced());
             max_orders = std::max(max_orders, sink.book.size());
-            if (!first_synced_ns && stream.instruments() && !stream.needs_snapshot())
+            if (!first_synced_ns && fully_synced(stream))
                 first_synced_ns = d.time_ns;
         }))
         return 1;
@@ -365,7 +393,8 @@ int replay_orders_log(const std::uint8_t* file, std::size_t size, const std::uno
     std::printf("audit against exchange snapshots: instruments compared=%" PRIu64 " (orders %" PRIu64 "), mismatches=%" PRIu64
                 "\n",
                 audited, audit_orders, audit_mismatch);
-    return 0;
+    return audit_result(audited, audit_mismatch, s, incremental && fully_synced(stream),
+                        b.unknown_change || b.unknown_delete);
 }
 
 } // namespace
@@ -376,23 +405,35 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::unordered_map<std::uint64_t, int> roles; // (ip << 16 | port) -> 1 incremental, 2 snapshot
-    std::uint32_t depth = 50;
+    std::uint32_t depth = 20;
     bool orders_log = false;
-    for (int i = 2; i + 1 < argc; i += 2) {
+    for (int i = 2; i < argc; ++i) {
         const std::string_view flag = argv[i];
         if (flag == "--orders-log") {
             orders_log = true;
+            if (i + 1 < argc && std::string_view(argv[i + 1]) == "1")
+                ++i; // the original CLI used --orders-log 1
             continue;
         }
+        if (++i == argc) {
+            std::fprintf(stderr, "missing value for %.*s\n", static_cast<int>(flag.size()), flag.data());
+            return 2;
+        }
         if (flag == "--depth") {
-            depth = static_cast<std::uint32_t>(std::strtoul(argv[i + 1], nullptr, 10));
+            const std::string_view value = argv[i];
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), depth);
+            if (error != std::errc{} || end != value.data() + value.size() ||
+                (depth != 1 && depth != 5 && depth != 20 && depth != 50)) {
+                std::fprintf(stderr, "invalid depth: %s (use 1, 5, 20, or 50)\n", argv[i]);
+                return 2;
+            }
             continue;
         }
         UdpEndpoint endpoint;
         in_addr parsed{};
-        if ((flag != "--incr" && flag != "--snap") || !parse_endpoint(argv[i + 1], endpoint) ||
+        if ((flag != "--incr" && flag != "--snap") || !parse_endpoint(argv[i], endpoint) ||
             inet_pton(AF_INET, endpoint.group.c_str(), &parsed) != 1) {
-            std::fprintf(stderr, "bad argument: %s %s\n", argv[i], argv[i + 1]);
+            std::fprintf(stderr, "bad argument: %s %s\n", argv[i - 1], argv[i]);
             return 2;
         }
         roles[std::uint64_t{ntohl(parsed.s_addr)} << 16 | endpoint.port] = flag == "--incr" ? 1 : 2;
@@ -484,7 +525,7 @@ int main(int argc, char** argv) {
                 stream.on_snapshot(d.data, d.size);
             }
             max_unsynced = std::max(max_unsynced, stream.unsynced());
-            if (!first_synced_ns && stream.instruments() && !stream.needs_snapshot())
+            if (!first_synced_ns && fully_synced(stream))
                 first_synced_ns = d.time_ns;
         }))
         return 1;
@@ -521,5 +562,5 @@ int main(int argc, char** argv) {
         with_ask += book.asks().count > 0;
     }
     std::printf("\nbooks with bids=%zu, with asks=%zu\n", with_bid, with_ask);
-    return 0;
+    return audit_result(audited, audit_mismatch, s, incremental && fully_synced(stream));
 }

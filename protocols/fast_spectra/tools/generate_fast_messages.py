@@ -10,6 +10,7 @@ dictionary handling the decoder deliberately omits, so generation fails
 loudly instead of emitting a decoder that silently misreads the stream.
 """
 import hashlib
+from itertools import groupby
 import sys
 import xml.etree.ElementTree as ET
 
@@ -106,6 +107,26 @@ def emit_struct(struct, indent, template_id=None):
     return lines
 
 
+def emit_entry_fields(entry):
+    lines = []
+    # The Spectra schema accepts no stateful operators. Three to eight consecutive
+    # optional fields can therefore be skipped together when each byte is NULL.
+    for optional, fields in groupby(entry.steps, key=lambda field: field[2].startswith("read_opt_")):
+        fields = list(fields)
+        for start in range(0, len(fields), 8):
+            chunk = fields[start:start + 8]
+            reads = [f"e.{name} = {reader}(r);" for _, name, reader in chunk]
+            if not optional or len(chunk) < 3:
+                lines += ["    " + read for read in reads]
+                continue
+            lines.append(f"    if (consume_nulls<{len(chunk)}>(r)) {{")
+            lines += [f"        e.{name} = {{}};" for _, name, _ in chunk]
+            lines.append("    } else {")
+            lines += ["        " + read for read in reads]
+            lines.append("    }")
+    return lines
+
+
 def emit_decoder(struct):
     has_sequences = bool(struct.nested)
     lines = []
@@ -113,8 +134,7 @@ def emit_decoder(struct):
     # consumer can keep an entry's bytes (Reader::mark .. Reader::p) and decode them later.
     for entry in struct.nested:
         lines.append(f"MOEX_FAST_INLINE bool decode(Reader& r, {struct.name}::{entry.name}& e) noexcept {{")
-        for _, name, reader in entry.steps:
-            lines.append(f"    e.{name} = {reader}(r);")
+        lines += emit_entry_fields(entry)
         lines.append("    return r.ok;")
         lines.append("}")
         lines.append("")

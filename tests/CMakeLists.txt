@@ -129,25 +129,47 @@ target_link_libraries(fast_decode_benchmark PRIVATE moex_fast_spectra)
 add_executable(fast_pcap_replay fast_spectra/fast_pcap_replay.cpp)
 target_link_libraries(fast_pcap_replay PRIVATE moex_fast_spectra)
 # The locked templates live in the ignored spec-lock cache; check the generated decoder when they are present.
-set(MOEX_FAST_TEMPLATES "${MOEX_SOURCE_ROOT}/spec-lock/test/fast/templatesT1/cache/templates.xml")
+set(MOEX_FAST_TEMPLATES "${MOEX_SOURCE_ROOT}/spec-lock/test/fast/templatesT1/cache/templates.xml" CACHE FILEPATH "MOEX SPECTRA templates for decoder verification")
 if(EXISTS "${MOEX_FAST_TEMPLATES}")
     add_test(NAME fast_generated_decoder_current COMMAND "${Python3_EXECUTABLE}"
         "${MOEX_SOURCE_ROOT}/protocols/fast_spectra/tools/generate_fast_messages.py" "${MOEX_FAST_TEMPLATES}"
         "${MOEX_SOURCE_ROOT}/protocols/fast_spectra/generated/fast_spectra_messages.hpp" --check)
     set_tests_properties(fast_generated_decoder_current PROPERTIES LABELS "unit;fast")
+else()
+    add_test(NAME fast_generated_decoder_current COMMAND "${CMAKE_COMMAND}" -E echo "SKIP: MOEX template XML missing")
+    set_tests_properties(fast_generated_decoder_current PROPERTIES LABELS "unit;fast" SKIP_REGULAR_EXPRESSION "SKIP:")
 endif()
 
-foreach(name IN ITEMS asts_stream_test asts_replay_test)
+foreach(name IN ITEMS asts_stream_test asts_replay_test asts_order_book_economics_test)
     moex_test(${name} fast_asts/${name}.cpp moex_fast_asts Threads::Threads)
     set_tests_properties(${name} PROPERTIES LABELS "unit;fast;sanitizer")
 endforeach()
 # Replays a packet capture through the ASTS connector and audits it against the capture's own snapshots.
 add_executable(asts_pcap_replay fast_asts/asts_pcap_replay.cpp)
 target_link_libraries(asts_pcap_replay PRIVATE moex_fast_asts)
-set(MOEX_ASTS_TEMPLATES "${MOEX_SOURCE_ROOT}/spec-lock/prod/fast_asts/cache/FIX50SP2-2025-Oct.xml")
+set(MOEX_ASTS_TEMPLATES "${MOEX_SOURCE_ROOT}/spec-lock/prod/fast_asts/cache/FIX50SP2-2025-Oct.xml" CACHE FILEPATH "MOEX ASTS templates for decoder verification")
 if(EXISTS "${MOEX_ASTS_TEMPLATES}")
     add_test(NAME asts_generated_decoder_current COMMAND "${Python3_EXECUTABLE}"
         "${MOEX_SOURCE_ROOT}/protocols/fast_asts/tools/generate_asts_messages.py" "${MOEX_ASTS_TEMPLATES}"
         "${MOEX_SOURCE_ROOT}/protocols/fast_asts/generated/asts_messages.hpp" --check)
     set_tests_properties(asts_generated_decoder_current PROPERTIES LABELS "unit;fast")
+else()
+    add_test(NAME asts_generated_decoder_current COMMAND "${CMAKE_COMMAND}" -E echo "SKIP: MOEX template XML missing")
+    set_tests_properties(asts_generated_decoder_current PROPERTIES LABELS "unit;fast" SKIP_REGULAR_EXPRESSION "SKIP:")
+endif()
+
+add_test(NAME fast_archive_verdict COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/fast_spectra/fast_archive_verdict_test.py"
+    "$<TARGET_FILE:fast_pcap_replay>" "$<TARGET_FILE:asts_pcap_replay>")
+set_tests_properties(fast_archive_verdict PROPERTIES LABELS "fast;integration;sanitizer")
+
+if(MOEX_BUILD_APPS)
+    add_executable(fast_runner_packets fast_spectra/fast_runner_packets.cpp)
+    add_test(NAME fast_runner_receipt COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fast_spectra/fast_runner_test.py"
+        "$<TARGET_FILE:moex_fast_md_runner>" "$<TARGET_FILE:moex_asts_md_runner>" "$<TARGET_FILE:fast_runner_packets>")
+    add_test(NAME fast_launcher_deadline COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fast_spectra/fast_launcher_test.py" "${MOEX_SOURCE_ROOT}/scripts/run_fast_test.py")
+    set_tests_properties(fast_launcher_deadline PROPERTIES LABELS "fast;integration" TIMEOUT 20)
+    set_tests_properties(fast_runner_receipt PROPERTIES LABELS "fast;integration;sanitizer" TIMEOUT 25)
 endif()

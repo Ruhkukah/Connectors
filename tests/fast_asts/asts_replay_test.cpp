@@ -407,13 +407,20 @@ void stream_recovers_through_the_client() {
     REQUIRE(stream.rpt_seq(usd) == 8 && stream.rpt_seq(eur) == 12 && stream.rpt_seq(cny) == 3);
     REQUIRE(sink.book.orders(usd) == 4 && sink.book.orders(eur) == 5 && sink.book.orders(cny) == 1);
     REQUIRE(stream.stats().snapshots_applied == applied_before && stream.stats().recovered_packets == 2);
-    REQUIRE(stream.stats().confirmed_by_replay == 1); // CNY: nothing lost, nothing held
+    REQUIRE(stream.stats().confirmed_by_replay == 1); // quiet CNY needed no queued data
+    REQUIRE(stream.stats().resumed_without_snapshot == 2); // USD and EUR replayed a live suffix
+    REQUIRE(sink.book.find(usd, "12") && sink.book.find(usd, "14") && sink.book.find(eur, "11") &&
+            sink.book.find(eur, "13") && sink.book.find(eur, "15") && sink.book.find(eur, "16"));
 
     // A range that cannot be fetched leaves recovery to snapshots, exactly as without replay.
     feed(asts_test::heartbeat(9000), 2'000'000'000);
     REQUIRE(sink.losses.size() == 2 && stream.unsynced() == 3);
     stream.replay_finished(sink.losses[1].first, sink.losses[1].second, false);
     REQUIRE(stream.unsynced() == 3 && stream.stats().replay_ranges_failed == 1);
+    snap(asts_test::order_snapshot(1, "USD", "CETS", 8, {}));
+    snap(asts_test::order_snapshot(2, "EUR", "CETS", 12, {}));
+    snap(asts_test::order_snapshot(3, "CNY", "CETS", 3, {}));
+    REQUIRE(stream.unsynced() == 3); // this cycle alone may already have been in flight at the gap
     snap(asts_test::order_snapshot(1, "USD", "CETS", 8, {}));
     snap(asts_test::order_snapshot(2, "EUR", "CETS", 12, {}));
     snap(asts_test::order_snapshot(3, "CNY", "CETS", 3, {}));
