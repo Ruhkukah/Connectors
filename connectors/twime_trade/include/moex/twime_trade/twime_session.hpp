@@ -1,6 +1,5 @@
 #pragma once
 
-#include "moex/twime_trade/twime_fake_transport.hpp"
 #include "moex/twime_trade/twime_rate_limit_model.hpp"
 #include "moex/twime_trade/twime_recovery_state.hpp"
 #include "moex/twime_trade/twime_sequence_state.hpp"
@@ -165,8 +164,6 @@ class TwimeApplicationListener {
 
 class TwimeSession {
   public:
-    TwimeSession(TwimeSessionConfig config, TwimeFakeTransport& transport, TwimeRecoveryStateStore& recovery_store,
-                 TwimeFakeClock& clock);
     TwimeSession(TwimeSessionConfig config, transport::ITwimeByteTransport& transport,
                  TwimeRecoveryStateStore& recovery_store, TwimeFakeClock& clock);
 
@@ -192,10 +189,6 @@ class TwimeSession {
     [[nodiscard]] std::vector<TwimeSessionEvent> drain_events();
 
   private:
-    TwimeSession(TwimeSessionConfig config, TwimeFakeTransport* fake_transport,
-                 transport::ITwimeByteTransport* byte_transport, TwimeRecoveryStateStore& recovery_store,
-                 TwimeFakeClock& clock);
-
     void connect();
     void send_establish();
     void fault(TwimeSessionEvent event);
@@ -203,13 +196,9 @@ class TwimeSession {
     void send_heartbeat();
     void send_retransmit_request(std::uint64_t from_seq_no, std::uint32_t count);
 
-    void poll_fake_transport();
-    void poll_byte_transport();
-    void on_byte_transport_opened(std::string summary);
-    void process_transport_event(const TwimeFakeTransportEvent& event);
-    void process_inbound_frame(const TwimeFakeTransportFrame& frame);
-    void process_inbound_message(const moex::twime_sbe::DecodedTwimeMessage& message,
-                                 const TwimeFakeTransportFrame& frame);
+    void on_transport_opened(std::string summary);
+    void process_inbound_frame(std::vector<std::byte> bytes);
+    void process_inbound_message(const moex::twime_sbe::DecodedTwimeMessage& message);
     void handle_peer_close(std::string peer_summary);
     // Recovers every inbound message below target_next_seq, one RetransmitRequest of at most the per-request
     // limit at a time. Returns false if the session faulted.
@@ -225,8 +214,7 @@ class TwimeSession {
     void start_pending_retransmission(std::uint64_t from_seq_no, std::uint32_t count);
     void clear_pending_retransmission() noexcept;
     [[nodiscard]] bool validate_retransmission_window(std::uint64_t next_seq_no, std::uint32_t count,
-                                                      const moex::twime_sbe::DecodedTwimeMessage& message,
-                                                      const TwimeFakeTransportFrame& frame);
+                                                      const moex::twime_sbe::DecodedTwimeMessage& message);
 
     void transition_to(TwimeSessionState new_state, std::string summary);
     void append_event(TwimeSessionEvent event);
@@ -244,8 +232,7 @@ class TwimeSession {
     [[nodiscard]] std::uint64_t next_heartbeat_due_ms() const noexcept;
 
     TwimeSessionConfig config_;
-    TwimeFakeTransport* fake_transport_{nullptr};
-    transport::ITwimeByteTransport* byte_transport_{nullptr};
+    transport::ITwimeByteTransport& transport_;
     TwimeRecoveryStateStore& recovery_store_;
     TwimeFakeClock& clock_;
     moex::twime_sbe::TwimeCodec codec_;
@@ -277,7 +264,7 @@ class TwimeSession {
     bool had_recovery_snapshot_{false};
     // First sequence number that is not part of the range being recovered; zero when no recovery is running.
     std::uint64_t recovery_target_next_seq_{0};
-    // Byte-stream only: live messages that arrived while older ones were still being recovered.
+    // Live messages that arrived while older ones were still being recovered.
     std::deque<std::vector<std::byte>> deferred_live_frames_;
     bool replaying_deferred_frames_{false};
     bool terminate_response_received_{false};

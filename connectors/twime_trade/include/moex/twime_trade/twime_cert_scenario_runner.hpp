@@ -29,8 +29,6 @@ enum class TwimeCertScenarioActionKind {
 struct TwimeCertScenarioAction {
     TwimeCertScenarioActionKind kind{TwimeCertScenarioActionKind::Connect};
     moex::twime_sbe::TwimeEncodeRequest message{};
-    std::uint64_t sequence_number{0};
-    bool consumes_sequence{false};
     std::uint64_t advance_ms{0};
     std::uint64_t retransmit_from_seq_no{0};
     std::uint32_t retransmit_count{0};

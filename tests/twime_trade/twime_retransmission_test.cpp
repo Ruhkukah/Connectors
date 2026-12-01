@@ -93,7 +93,7 @@ int main() {
             moex::twime_trade::test::script_message(transport, retransmission);
             for (std::uint64_t sequence_number = 11; sequence_number <= 15; ++sequence_number) {
                 auto response = moex::twime_trade::test::make_request("NewOrderSingleResponse");
-                moex::twime_trade::test::script_message(transport, response, sequence_number);
+                moex::twime_trade::test::script_message(transport, response);
             }
             session.poll_transport();
 

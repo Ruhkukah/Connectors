@@ -1,5 +1,6 @@
 #pragma once
 
+#include "moex/twime_trade/twime_fake_transport.hpp"
 #include "moex/twime_trade/twime_session.hpp"
 #include "moex/twime_trade/transport/twime_tcp_config.hpp"
 
@@ -23,14 +24,8 @@ inline std::vector<std::byte> encode_bytes(const moex::twime_sbe::TwimeEncodeReq
     return bytes;
 }
 
-inline void script_message(TwimeFakeTransport& transport, const moex::twime_sbe::TwimeEncodeRequest& request,
-                           std::uint64_t sequence_number = 0, bool consumes_sequence = false) {
-    const auto bytes = encode_bytes(request);
-    transport.script_inbound_frame(TwimeFakeTransportFrame{
-        .bytes = bytes,
-        .sequence_number = sequence_number,
-        .consumes_sequence = consumes_sequence,
-    });
+inline void script_message(TwimeFakeTransport& transport, const moex::twime_sbe::TwimeEncodeRequest& request) {
+    transport.script_inbound_frame(TwimeFakeTransportFrame{.bytes = encode_bytes(request)});
 }
 
 inline moex::twime_sbe::DecodedTwimeMessage decode_bytes(std::span<const std::byte> bytes) {

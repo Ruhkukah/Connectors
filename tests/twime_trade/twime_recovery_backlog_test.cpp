@@ -198,7 +198,7 @@ int main() {
         }
 
         {
-            // The fake-transport path chunks a heartbeat-detected gap the same way.
+            // A gap announced by a peer heartbeat is chunked the same way.
             moex::twime_trade::TwimeSessionConfig config;
             config.session_id = "recovery_backlog_fake_test";
             moex::twime_trade::TwimeFakeTransport transport;
@@ -216,19 +216,19 @@ int main() {
             require_state(session.state(), TwimeSessionState::Recovering, "a gap of 15 must start recovery");
             require(session.outbound_journal().last_n(1).front().cert_log_line.find("FromSeqNo=11, Count=10") !=
                         std::string::npos,
-                    "first fake-path chunk must request 11..20");
+                    "first chunk must request 11..20");
 
             moex::twime_trade::test::script_message(
                 transport, message("Retransmission", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(21)},
                                                       {"Count", TwimeFieldValue::unsigned_integer(10)}}));
             for (std::uint64_t number = 11; number <= 20; ++number) {
-                moex::twime_trade::test::script_message(transport, message("NewOrderSingleResponse", {}), number);
+                moex::twime_trade::test::script_message(transport, message("NewOrderSingleResponse", {}));
             }
             session.poll_transport();
-            require_state(session.state(), TwimeSessionState::Recovering, "fake-path recovery must continue");
+            require_state(session.state(), TwimeSessionState::Recovering, "recovery must continue");
             require(session.outbound_journal().last_n(1).front().cert_log_line.find("FromSeqNo=21, Count=5") !=
                         std::string::npos,
-                    "second fake-path chunk must request 21..25");
+                    "second chunk must request 21..25");
         }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

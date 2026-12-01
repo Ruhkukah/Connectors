@@ -56,7 +56,8 @@ struct OrderFlowFixture {
 
     // Sequenced application-layer message from the exchange.
     void inject(const moex::twime_sbe::TwimeEncodeRequest& message) {
-        script_message(transport, message, next_inbound_seq++, true);
+        script_message(transport, message);
+        ++next_inbound_seq;
         session.poll_transport();
     }
 

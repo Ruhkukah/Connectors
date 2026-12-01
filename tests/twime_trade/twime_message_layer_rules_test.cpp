@@ -42,7 +42,7 @@ int main() {
                                        "Sequence must not be recoverable");
 
         auto new_order_response = moex::twime_trade::test::make_request("NewOrderSingleResponse");
-        moex::twime_trade::test::script_message(transport, new_order_response, 11);
+        moex::twime_trade::test::script_message(transport, new_order_response);
         session.poll_transport();
         moex::twime_sbe::test::require(session.sequence_state().next_expected_inbound_seq() == 12,
                                        "NewOrderSingleResponse must consume application inbound sequence");
@@ -50,7 +50,7 @@ int main() {
                                        "NewOrderSingleResponse should be marked recoverable");
 
         auto execution_report = moex::twime_trade::test::make_request("ExecutionSingleReport");
-        moex::twime_trade::test::script_message(transport, execution_report, 12);
+        moex::twime_trade::test::script_message(transport, execution_report);
         session.poll_transport();
         moex::twime_sbe::test::require(session.sequence_state().next_expected_inbound_seq() == 13,
                                        "ExecutionSingleReport must consume application inbound sequence");

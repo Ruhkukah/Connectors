@@ -139,8 +139,18 @@ batch.
 - Sample field values live once in `twime_sample_messages.hpp` and are shared
   by the scenario runner and the tests.
 
-Still open from the same review: the session keeps separate fake-transport and
-byte-stream paths; on the fake transport an application message that arrives
-ahead of its sequence is still dispatched early; `TwimeFakeClock` is still the
-only clock type; the read path makes more system calls per message than it
-needs.
+## One transport path
+
+- `TwimeSession` takes only an `ITwimeByteTransport`. `TwimeFakeTransport` is
+  now an in-memory byte transport scripted one whole message at a time, so the
+  tests and synthetic scenarios drive the same code as the TCP transport.
+- Frames no longer carry a sequence number or a `consumes_sequence` flag: as on
+  the wire, the session numbers inbound application messages itself. The
+  conditions that only explicit numbers could produce (a missing number, an
+  application message ahead of its sequence, a retransmitted message that does
+  not match its window) are gone with them.
+- `TwimeCertScenarioAction` lost its `sequence_number` and `consumes_sequence`
+  fields for the same reason.
+
+Still open from the same review: `TwimeFakeClock` is still the only clock
+type; the read path makes more system calls per message than it needs.

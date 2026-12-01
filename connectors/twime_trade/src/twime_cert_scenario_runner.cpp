@@ -1,5 +1,7 @@
 #include "moex/twime_trade/twime_cert_scenario_runner.hpp"
 
+#include "moex/twime_trade/twime_fake_transport.hpp"
+
 #include "moex/twime_sbe/twime_sample_messages.hpp"
 #include "moex/twime_sbe/twime_schema.hpp"
 
@@ -194,27 +196,22 @@ TwimeCertScenario retransmit_last5() {
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
                     .message = request_with_defaults("NewOrderSingleResponse"),
-                    .sequence_number = 11,
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
                     .message = request_with_defaults("NewOrderSingleResponse"),
-                    .sequence_number = 12,
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
                     .message = request_with_defaults("NewOrderSingleResponse"),
-                    .sequence_number = 13,
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
                     .message = request_with_defaults("NewOrderSingleResponse"),
-                    .sequence_number = 14,
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
                     .message = request_with_defaults("NewOrderSingleResponse"),
-                    .sequence_number = 15,
                 },
             },
         .expected_final_state = TwimeSessionState::Active,
@@ -407,7 +404,6 @@ TwimeCertScenarioAction new_order_response_action(std::uint64_t cl_ord_id, std::
                                 {"ClOrdID", TwimeFieldValue::unsigned_integer(cl_ord_id)},
                                 {"OrderID", TwimeFieldValue::signed_integer(kScenarioOrderId)},
                             }),
-        .sequence_number = sequence_number,
     };
 }
 
@@ -431,7 +427,6 @@ TwimeCertScenario order_new_accept_fill() {
                                             {"LastQty", TwimeFieldValue::unsigned_integer(5)},
                                             {"OrderQty", TwimeFieldValue::unsigned_integer(0)},
                                         }),
-                    .sequence_number = 12,
                 },
             },
         .expected_final_state = TwimeSessionState::Active,
@@ -460,7 +455,6 @@ TwimeCertScenario order_cancel() {
                                             {"ClOrdID", TwimeFieldValue::unsigned_integer(2)},
                                             {"OrderID", TwimeFieldValue::signed_integer(kScenarioOrderId)},
                                         }),
-                    .sequence_number = 12,
                 },
             },
         .expected_final_state = TwimeSessionState::Active,
@@ -499,7 +493,6 @@ TwimeCertScenario order_replace() {
                                             {"PrevOrderID", TwimeFieldValue::signed_integer(kScenarioOrderId)},
                                             {"Price", TwimeFieldValue::decimal(100500)},
                                         }),
-                    .sequence_number = 12,
                 },
             },
         .expected_final_state = TwimeSessionState::Active,
@@ -526,7 +519,6 @@ TwimeCertScenario order_mass_cancel() {
                                             {"ClOrdID", TwimeFieldValue::unsigned_integer(1)},
                                             {"TotalAffectedOrders", TwimeFieldValue::signed_integer(0)},
                                         }),
-                    .sequence_number = 11,
                 },
             },
         .expected_final_state = TwimeSessionState::Active,
@@ -596,11 +588,7 @@ TwimeCertScenarioResult TwimeCertScenarioRunner::run(const TwimeCertScenario& sc
                 result.cert_log_lines = session.cert_log_lines();
                 return result;
             }
-            transport.script_inbound_frame(TwimeFakeTransportFrame{
-                .bytes = bytes,
-                .sequence_number = action.sequence_number,
-                .consumes_sequence = action.consumes_sequence,
-            });
+            transport.script_inbound_frame(TwimeFakeTransportFrame{.bytes = std::move(bytes)});
             session.poll_transport();
             break;
         }
