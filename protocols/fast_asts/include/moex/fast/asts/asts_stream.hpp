@@ -279,6 +279,8 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
                 validate_unused_snapshot();
                 return;
             }
+            if (fragment_active_)
+                cycle_clean_ = false; // the preceding instrument never reached LastFragment
             fragment_active_ = false;
             if (seq != 1) {
                 ++stats_.snapshot_resyncs;
@@ -512,7 +514,7 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
                 const bool natural = (rpt == 1 || entry_type(e) == 'J') && rpt >= inst.highest_rpt;
                 if (natural || (inst.intact && rpt == inst.rpt_seq + 1)) {
                     if (fragment_active_ && fragment_slot_ == slot)
-                        fragment_active_ = false;
+                        fragment_use_ = fragment_confirm_ = false; // still track fragment continuity on the wire
                     if (natural) {
                         sink_.on_clear(slot);
                         queue_.discard(inst.chain);
@@ -639,12 +641,17 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
             auto& inst = instruments_[slot];
             const auto rpt = static_cast<std::uint32_t>(m.RptSeq);
             if (m.RouteFirst.value_or(1) == 0) {
-                if (fragment_active_ && fragment_slot_ == slot && fragment_rpt_ == rpt && inst.stale)
-                    use = fragment_use_;
-                else
-                    fragment_active_ = false;
+                if (!fragment_active_ || fragment_slot_ != slot || fragment_rpt_ != rpt) {
+                    fragment_active_ = cycle_clean_ = false;
+                    return;
+                }
+                if (!inst.stale)
+                    fragment_use_ = fragment_confirm_ = false;
+                use = fragment_use_;
                 return;
             }
+            if (fragment_active_)
+                cycle_clean_ = false; // a new RouteFirst interrupted the preceding instrument
             fragment_active_ = true;
             fragment_slot_ = slot;
             fragment_rpt_ = rpt;
@@ -684,6 +691,8 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
             begin(message);
         if (message.LastFragment.value_or(1) == 0)
             return;
+        if (fragment_active_ && slot == fragment_slot_)
+            cycle_has_snapshot_ = true;
         if (fragment_active_ && slot == fragment_slot_ && (use || fragment_confirm_)) {
             auto& inst = instruments_[slot];
             inst.rpt_seq = fragment_rpt_;
@@ -748,7 +757,7 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
 
     void begin_cycle(std::uint64_t time) {
         ++stats_.snapshot_cycles;
-        if (cycle_clean_ && cycle_id_ > epoch_cycle_ && cycle_time_ > epoch_time_)
+        if (cycle_clean_ && cycle_has_snapshot_ && cycle_id_ > epoch_cycle_ && cycle_time_ > epoch_time_)
             covered_ = true;
         if (latest_snapshot_time_ > epoch_time_ && latest_snapshot_time_ < time && !awaiting_loss_time_)
             prior_cycle_after_loss_ = true;
@@ -757,6 +766,7 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
         ++cycle_id_;
         cycle_time_ = time;
         cycle_clean_ = true;
+        cycle_has_snapshot_ = false;
     }
 
     void lost(std::uint32_t first_seq, std::uint32_t last_seq, bool restarted) {
@@ -940,7 +950,7 @@ template <class Incremental, class Snapshot, class Sink> class Stream {
     Seen snapshot_seen_[kSnapshotSeen]{}; // recently processed snapshot packets
     std::uint32_t cycle_id_{1};
     std::uint32_t epoch_cycle_{1}; // cycle in flight at the last loss (or at start)
-    bool cycle_clean_{};
+    bool cycle_clean_{}, cycle_has_snapshot_{};
     bool fragment_active_{};
     bool fragment_use_{}, fragment_confirm_{};
     std::uint32_t fragment_rpt_{};

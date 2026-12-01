@@ -836,6 +836,46 @@ void validate_first_incremental_copy() {
     REQUIRE(valid(asts_test::heartbeat(10)));
 }
 
+void empty_or_unfinished_cycles_do_not_certify_coverage() {
+    BookSink sink;
+    TestStream stream(sink);
+    feed(stream, asts_test::heartbeat(100));
+    snap(stream, asts_test::heartbeat(1));
+    snap(stream, asts_test::heartbeat(2));
+    snap(stream, asts_test::heartbeat(1));
+    REQUIRE(stream.instruments() == 0 && stream.needs_snapshot());
+
+    snap(stream, asts_test::order_snapshot(2, "USD", "CETS", 0, {}));
+    snap(stream, asts_test::order_snapshot(3, "EUR", "CETS", 0, {}, true, false));
+    snap(stream, asts_test::heartbeat(1)); // final EUR fragment missing at cycle boundary
+    feed(stream, asts_test::orders(101, {add("EUR", "A", 1, '0', 9000, 1)}));
+    REQUIRE(stream.unsynced() == 0 && stream.needs_snapshot());
+    snap(stream, asts_test::order_snapshot(2, "USD", "CETS", 0, {}));
+    snap(stream, asts_test::order_snapshot(3, "EUR", "CETS", 1, {{'0', "A", {9000, -2}, {1, 0}}}));
+    snap(stream, asts_test::heartbeat(1));
+    REQUIRE(stream.unsynced() == 0 && !stream.needs_snapshot());
+    {
+        BookSink interrupted_sink;
+        TestStream interrupted(interrupted_sink);
+        feed(interrupted, asts_test::heartbeat(100));
+        snap(interrupted, asts_test::order_snapshot(1, "USD", "CETS", 0, {}));
+        snap(interrupted, asts_test::order_snapshot(2, "EUR", "CETS", 0, {}, true, false));
+        snap(interrupted, asts_test::order_snapshot(3, "GLD", "CETS", 0, {})); // replaced EUR without a LastFragment
+        snap(interrupted, asts_test::heartbeat(1));
+        feed(interrupted, asts_test::orders(101, {add("EUR", "A", 1, '0', 9000, 1)}));
+        REQUIRE(interrupted.unsynced() == 0 && interrupted.needs_snapshot());
+    }
+    {
+        BookSink indexed_sink;
+        TestStream indexed(indexed_sink);
+        feed(indexed, asts_test::orders(100, {add("EUR", "A", 1, '0', 9000, 1)})); // already synced by incremental
+        snap(indexed, asts_test::order_snapshot(1, "EUR", "CETS", 1, {}, true, false));
+        snap(indexed, asts_test::order_snapshot(2, "EUR", "CETS", 1, {{'0', "A", {9000, -2}, {1, 0}}}, false, true));
+        snap(indexed, asts_test::heartbeat(1));
+        REQUIRE(indexed.unsynced() == 0 && !indexed.needs_snapshot() && indexed_sink.book.orders() == 1);
+    }
+}
+
 // Reference model through a lossy, duplicating, reordering A/B channel, with snapshot
 // cycles shaped like the gate's: generated at one instant, trickled out while
 // incrementals keep flowing, every instrument named. Whenever the stream calls an
@@ -1062,6 +1102,7 @@ int main(int argc, char** argv) {
         snapshot_reset_survives_fragment_gap();
         validate_redundant_snapshot_receipt();
         validate_first_incremental_copy();
+        empty_or_unfinished_cycles_do_not_certify_coverage();
         const std::uint64_t seeds = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 25;
         for (std::uint64_t seed = 1; seed <= seeds; ++seed) {
             randomized_lossy_channel(seed, false);
