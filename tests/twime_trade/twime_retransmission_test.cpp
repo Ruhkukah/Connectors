@@ -8,7 +8,7 @@ namespace {
 
 void establish_active_session(moex::twime_trade::TwimeSession& session,
                               moex::twime_trade::TwimeFakeTransport& transport) {
-    session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+    session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
     auto ack = moex::twime_trade::test::make_request("EstablishmentAck");
     for (auto& field : ack.fields) {
         if (field.name == "NextSeqNo") {

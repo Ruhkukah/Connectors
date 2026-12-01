@@ -25,7 +25,7 @@ enum class TwimeRecoveryMode {
 
 enum class TwimeSessionState {
     Created,
-    ConnectingFake,
+    Connecting,
     Establishing,
     Active,
     Terminating,
@@ -36,7 +36,7 @@ enum class TwimeSessionState {
 };
 
 enum class TwimeSessionCommandType {
-    ConnectFake,
+    Connect,
     SendTerminate,
     SendHeartbeat,
     RequestRetransmit,
@@ -192,7 +192,13 @@ class TwimeSession {
     [[nodiscard]] std::vector<TwimeSessionEvent> drain_events();
 
   private:
-    void connect_fake();
+    TwimeSession(TwimeSessionConfig config, TwimeFakeTransport* fake_transport,
+                 transport::ITwimeByteTransport* byte_transport, TwimeRecoveryStateStore& recovery_store,
+                 TwimeFakeClock& clock);
+
+    void connect();
+    void send_establish();
+    void fault(TwimeSessionEvent event);
     void send_terminate();
     void send_heartbeat();
     void send_retransmit_request(std::uint64_t from_seq_no, std::uint32_t count);

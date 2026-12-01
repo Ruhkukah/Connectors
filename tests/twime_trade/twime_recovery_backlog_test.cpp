@@ -74,7 +74,7 @@ void feed_retransmission(TwimeSession& session, TwimeScriptedTransport& transpor
 }
 
 void establish(TwimeSession& session, TwimeScriptedTransport& transport, std::uint64_t next_seq_no) {
-    session.apply_command({TwimeSessionCommandType::ConnectFake});
+    session.apply_command({TwimeSessionCommandType::Connect});
     static_cast<void>(transport.drain_written_bytes());
     transport.queue_read_bytes(
         encode_bytes(message("EstablishmentAck", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(next_seq_no)}})));
@@ -205,7 +205,7 @@ int main() {
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
             moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
             TwimeSession session(config, transport, recovery_store, clock);
-            session.apply_command({TwimeSessionCommandType::ConnectFake});
+            session.apply_command({TwimeSessionCommandType::Connect});
             moex::twime_trade::test::script_message(
                 transport, message("EstablishmentAck", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(11)}}));
             session.poll_transport();

@@ -96,8 +96,8 @@ std::string state_name(moex::twime_trade::TwimeSessionState state) {
     switch (state) {
     case TwimeSessionState::Created:
         return "Created";
-    case TwimeSessionState::ConnectingFake:
-        return "ConnectingFake";
+    case TwimeSessionState::Connecting:
+        return "Connecting";
     case TwimeSessionState::Establishing:
         return "Establishing";
     case TwimeSessionState::Active:

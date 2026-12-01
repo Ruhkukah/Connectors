@@ -1,5 +1,7 @@
 #include "moex/plaza2_twime_reconciler/plaza2_twime_reconciler.hpp"
 
+#include "twime_generated_messages.hpp"
+
 #include "moex/twime_sbe/twime_codec.hpp"
 #include "moex/twime_sbe/twime_schema.hpp"
 
@@ -36,20 +38,32 @@ using moex::twime_trade::TwimeJournalEntry;
 using moex::twime_trade::TwimeSessionHealthSnapshot;
 using moex::twime_trade::TwimeSessionMetrics;
 
-constexpr std::uint16_t kTemplateNewOrderSingle = 6000;
-constexpr std::uint16_t kTemplateNewOrderIceberg = 6008;
-constexpr std::uint16_t kTemplateNewOrderIcebergX = 6011;
-constexpr std::uint16_t kTemplateOrderCancelRequest = 6006;
-constexpr std::uint16_t kTemplateOrderIcebergCancelRequest = 6009;
-constexpr std::uint16_t kTemplateOrderReplaceRequest = 6007;
-constexpr std::uint16_t kTemplateOrderIcebergReplaceRequest = 6010;
-constexpr std::uint16_t kTemplateNewOrderSingleResponse = 7015;
-constexpr std::uint16_t kTemplateNewOrderIcebergResponse = 7016;
-constexpr std::uint16_t kTemplateOrderCancelResponse = 7017;
-constexpr std::uint16_t kTemplateOrderReplaceResponse = 7018;
-constexpr std::uint16_t kTemplateExecutionSingleReport = 7019;
-constexpr std::uint16_t kTemplateExecutionMultilegReport = 7020;
-constexpr std::uint16_t kTemplateBusinessMessageReject = 5009;
+constexpr auto kTemplateNewOrderSingle = static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::NewOrderSingle);
+constexpr auto kTemplateNewOrderIceberg = static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::NewOrderIceberg);
+constexpr auto kTemplateNewOrderIcebergX =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::NewOrderIcebergX);
+constexpr auto kTemplateOrderCancelRequest =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::OrderCancelRequest);
+constexpr auto kTemplateOrderIcebergCancelRequest =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::OrderIcebergCancelRequest);
+constexpr auto kTemplateOrderReplaceRequest =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::OrderReplaceRequest);
+constexpr auto kTemplateOrderIcebergReplaceRequest =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::OrderIcebergReplaceRequest);
+constexpr auto kTemplateNewOrderSingleResponse =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::NewOrderSingleResponse);
+constexpr auto kTemplateNewOrderIcebergResponse =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::NewOrderIcebergResponse);
+constexpr auto kTemplateOrderCancelResponse =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::OrderCancelResponse);
+constexpr auto kTemplateOrderReplaceResponse =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::OrderReplaceResponse);
+constexpr auto kTemplateExecutionSingleReport =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::ExecutionSingleReport);
+constexpr auto kTemplateExecutionMultilegReport =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::ExecutionMultilegReport);
+constexpr auto kTemplateBusinessMessageReject =
+    static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::BusinessMessageReject);
 
 constexpr std::array<moex::plaza2::generated::StreamCode, 5> kRequiredPrivateStreams = {
     moex::plaza2::generated::StreamCode::kFortsTradeRepl,

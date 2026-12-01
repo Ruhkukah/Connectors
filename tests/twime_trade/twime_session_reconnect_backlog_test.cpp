@@ -16,7 +16,7 @@ using moex::twime_trade::test::require_state;
 using moex::twime_trade::transport::TwimeScriptedTransport;
 
 void establish(TwimeSession& session, TwimeScriptedTransport& transport) {
-    session.apply_command({TwimeSessionCommandType::ConnectFake});
+    session.apply_command({TwimeSessionCommandType::Connect});
     auto ack = moex::twime_trade::test::make_request("EstablishmentAck");
     for (auto& field : ack.fields) {
         if (field.name == "NextSeqNo") {
@@ -59,8 +59,8 @@ int main() {
             require(transport.drain_written_bytes().empty(), "the queued order must not have left before the fault");
 
             clock.advance(1500);
-            session.apply_command({TwimeSessionCommandType::ConnectFake});
-            require_state(session.state(), TwimeSessionState::Establishing, "ConnectFake must reconnect from Faulted");
+            session.apply_command({TwimeSessionCommandType::Connect});
+            require_state(session.state(), TwimeSessionState::Establishing, "Connect must reconnect from Faulted");
             const auto frames = moex::twime_trade::test::decode_streamed_frames(transport.drain_written_bytes());
             require(frames.size() == 1 && frames.front().metadata->name == "Establish",
                     "the new connection must start with Establish and nothing else");

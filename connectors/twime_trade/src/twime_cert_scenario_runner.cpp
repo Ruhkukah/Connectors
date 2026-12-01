@@ -1,5 +1,6 @@
 #include "moex/twime_trade/twime_cert_scenario_runner.hpp"
 
+#include "moex/twime_sbe/twime_sample_messages.hpp"
 #include "moex/twime_sbe/twime_schema.hpp"
 
 namespace moex::twime_trade {
@@ -8,142 +9,22 @@ namespace {
 
 using moex::twime_sbe::TwimeEncodeRequest;
 using moex::twime_sbe::TwimeFieldInput;
-using moex::twime_sbe::TwimeFieldKind;
-using moex::twime_sbe::TwimeFieldMetadata;
 using moex::twime_sbe::TwimeFieldValue;
-using moex::twime_sbe::TwimePrimitiveType;
 using moex::twime_sbe::TwimeSchemaView;
 
-TwimeEncodeRequest request(std::string_view name, std::uint16_t template_id,
-                           std::initializer_list<TwimeFieldInput> fields = {}) {
+// Template ids come from the schema, so scenarios name a message once.
+TwimeEncodeRequest request(std::string_view name, std::initializer_list<TwimeFieldInput> fields = {}) {
     TwimeEncodeRequest out;
     out.message_name = std::string(name);
-    out.template_id = template_id;
+    if (const auto* metadata = TwimeSchemaView::find_message_by_name(name)) {
+        out.template_id = metadata->template_id;
+    }
     out.fields.assign(fields.begin(), fields.end());
     return out;
 }
 
-TwimeFieldValue sample_value_for_field(const TwimeFieldMetadata& field) {
-    if (field.name == "ClOrdID") {
-        return TwimeFieldValue::unsigned_integer(102);
-    }
-    if (field.name == "ExpireDate") {
-        return TwimeFieldValue::timestamp(moex::twime_sbe::kTwimeTimestampNull);
-    }
-    if (field.name == "Timestamp" || field.name == "RequestTimestamp") {
-        return TwimeFieldValue::timestamp(1'715'000'000'000'000'000ULL);
-    }
-    if (field.name == "KeepaliveInterval") {
-        return TwimeFieldValue::delta_millisecs(1000);
-    }
-    if (field.name == "Credentials") {
-        return TwimeFieldValue::string("LOGIN");
-    }
-    if (field.name == "Price" || field.name == "LastPx" || field.name == "LegPrice") {
-        return TwimeFieldValue::decimal(100000);
-    }
-    if (field.name == "SecurityID") {
-        return TwimeFieldValue::signed_integer(347990);
-    }
-    if (field.name == "ClOrdLinkID") {
-        return TwimeFieldValue::signed_integer(7895424);
-    }
-    if (field.name == "OrderQty") {
-        return TwimeFieldValue::unsigned_integer(5);
-    }
-    if (field.name == "ComplianceID") {
-        return TwimeFieldValue::enum_name("Algorithm");
-    }
-    if (field.name == "TimeInForce") {
-        return TwimeFieldValue::enum_name("Day");
-    }
-    if (field.name == "Side") {
-        return TwimeFieldValue::enum_name("Buy");
-    }
-    if (field.name == "ClientFlags" || field.name == "Flags" || field.name == "Flags2") {
-        return TwimeFieldValue::unsigned_integer(0);
-    }
-    if (field.name == "Account") {
-        return TwimeFieldValue::string("AAAA");
-    }
-    if (field.name == "OrderID") {
-        return TwimeFieldValue::signed_integer(9001001);
-    }
-    if (field.name == "TradingSessionID") {
-        return TwimeFieldValue::signed_integer(1200);
-    }
-    if (field.name == "FromSeqNo") {
-        return TwimeFieldValue::unsigned_integer(21);
-    }
-    if (field.name == "NextSeqNo") {
-        return TwimeFieldValue::unsigned_integer(26);
-    }
-    if (field.name == "Count") {
-        return TwimeFieldValue::unsigned_integer(5);
-    }
-    if (field.name == "TerminationCode") {
-        return TwimeFieldValue::enum_name("Finished");
-    }
-    if (field.name == "EstablishmentRejectCode") {
-        return TwimeFieldValue::enum_name("Credentials");
-    }
-    if (field.name == "QueueSize") {
-        return TwimeFieldValue::unsigned_integer(2);
-    }
-    if (field.name == "PenaltyRemain") {
-        return TwimeFieldValue::unsigned_integer(1000);
-    }
-    if (field.name == "SessionRejectReason") {
-        return TwimeFieldValue::enum_name("Other");
-    }
-    if (field.name == "OrdRejReason") {
-        return TwimeFieldValue::signed_integer(-12);
-    }
-
-    const auto& type = *field.type;
-    switch (type.kind) {
-    case TwimeFieldKind::Primitive:
-        if (type.primitive_type == TwimePrimitiveType::Int8 || type.primitive_type == TwimePrimitiveType::Int16 ||
-            type.primitive_type == TwimePrimitiveType::Int32 || type.primitive_type == TwimePrimitiveType::Int64) {
-            return TwimeFieldValue::signed_integer(1);
-        }
-        return TwimeFieldValue::unsigned_integer(1);
-    case TwimeFieldKind::String:
-        return TwimeFieldValue::string("X");
-    case TwimeFieldKind::TimeStamp:
-        return TwimeFieldValue::timestamp(1'715'000'000'000'000'000ULL);
-    case TwimeFieldKind::DeltaMillisecs:
-        return TwimeFieldValue::delta_millisecs(1000);
-    case TwimeFieldKind::Decimal5:
-        return TwimeFieldValue::decimal(100000);
-    case TwimeFieldKind::Enum:
-        return TwimeFieldValue::enum_name(type.enum_metadata->values[0].name);
-    case TwimeFieldKind::Set:
-        return TwimeFieldValue::set_name(type.set_metadata->choices[0].name);
-    case TwimeFieldKind::Composite:
-    default:
-        return TwimeFieldValue::unsigned_integer(0);
-    }
-}
-
-TwimeEncodeRequest request_with_defaults(std::string_view name, std::uint16_t template_id) {
-    const auto* metadata = TwimeSchemaView::find_message_by_name(name);
-    if (metadata == nullptr) {
-        return request(name, template_id);
-    }
-
-    std::vector<TwimeFieldInput> fields;
-    fields.reserve(metadata->field_count);
-    for (std::size_t index = 0; index < metadata->field_count; ++index) {
-        const auto& field = metadata->fields[index];
-        fields.push_back({std::string(field.name), sample_value_for_field(field)});
-    }
-
-    TwimeEncodeRequest out;
-    out.message_name = std::string(name);
-    out.template_id = template_id;
-    out.fields = std::move(fields);
-    return out;
+TwimeEncodeRequest request_with_defaults(std::string_view name) {
+    return moex::twime_sbe::make_twime_sample_request(name);
 }
 
 TwimeSessionConfig default_config() {
@@ -157,7 +38,7 @@ TwimeSessionConfig default_config() {
 TwimeCertScenarioAction establish_ack_action(std::uint64_t next_seq_no = 11, std::uint32_t keepalive_ms = 1000) {
     return {
         .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-        .message = request("EstablishmentAck", 5001,
+        .message = request("EstablishmentAck",
                            {
                                {"RequestTimestamp", TwimeFieldValue::timestamp(1'715'000'000'000'000'100ULL)},
                                {"KeepaliveInterval", TwimeFieldValue::delta_millisecs(keepalive_ms)},
@@ -169,7 +50,7 @@ TwimeCertScenarioAction establish_ack_action(std::uint64_t next_seq_no = 11, std
 TwimeCertScenarioAction inbound_terminate_finished_action() {
     return {
         .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-        .message = request("Terminate", 5003, {{"TerminationCode", TwimeFieldValue::enum_name("Finished")}}),
+        .message = request("Terminate", {{"TerminationCode", TwimeFieldValue::enum_name("Finished")}}),
     };
 }
 
@@ -208,7 +89,7 @@ TwimeCertScenario session_reject() {
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
                     .message =
-                        request("EstablishmentReject", 5002,
+                        request("EstablishmentReject",
                                 {
                                     {"RequestTimestamp", TwimeFieldValue::timestamp(1'715'000'000'000'000'100ULL)},
                                     {"EstablishmentRejectCode", TwimeFieldValue::enum_name("Credentials")},
@@ -232,7 +113,7 @@ TwimeCertScenario heartbeat_sequence() {
                 {.kind = TwimeCertScenarioActionKind::TimerTick},
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = request("Sequence", 5006, {{"NextSeqNo", TwimeFieldValue::unsigned_integer(16)}}),
+                    .message = request("Sequence", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(16)}}),
                 },
             },
         .expected_final_state = TwimeSessionState::Recovering,
@@ -298,12 +179,12 @@ TwimeCertScenario retransmit_last5() {
                 establish_ack_action(11, 1000),
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = request("Sequence", 5006, {{"NextSeqNo", TwimeFieldValue::unsigned_integer(16)}}),
+                    .message = request("Sequence", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(16)}}),
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
                     .message =
-                        request("Retransmission", 5005,
+                        request("Retransmission",
                                 {
                                     {"NextSeqNo", TwimeFieldValue::unsigned_integer(16)},
                                     {"RequestTimestamp", TwimeFieldValue::timestamp(1'715'000'000'000'000'200ULL)},
@@ -312,27 +193,27 @@ TwimeCertScenario retransmit_last5() {
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = request_with_defaults("NewOrderSingleResponse", 7015),
+                    .message = request_with_defaults("NewOrderSingleResponse"),
                     .sequence_number = 11,
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = request_with_defaults("NewOrderSingleResponse", 7015),
+                    .message = request_with_defaults("NewOrderSingleResponse"),
                     .sequence_number = 12,
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = request_with_defaults("NewOrderSingleResponse", 7015),
+                    .message = request_with_defaults("NewOrderSingleResponse"),
                     .sequence_number = 13,
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = request_with_defaults("NewOrderSingleResponse", 7015),
+                    .message = request_with_defaults("NewOrderSingleResponse"),
                     .sequence_number = 14,
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = request_with_defaults("NewOrderSingleResponse", 7015),
+                    .message = request_with_defaults("NewOrderSingleResponse"),
                     .sequence_number = 15,
                 },
             },
@@ -431,7 +312,7 @@ TwimeCertScenario flood_reject() {
                 establish_ack_action(11, 1000),
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = request("FloodReject", 5007,
+                    .message = request("FloodReject",
                                        {
                                            {"ClOrdID", TwimeFieldValue::unsigned_integer(202)},
                                            {"QueueSize", TwimeFieldValue::unsigned_integer(2)},
@@ -454,7 +335,7 @@ TwimeCertScenario business_reject() {
                 establish_ack_action(11, 1000),
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = request("BusinessMessageReject", 5009,
+                    .message = request("BusinessMessageReject",
                                        {
                                            {"ClOrdID", TwimeFieldValue::unsigned_integer(202)},
                                            {"Timestamp", TwimeFieldValue::timestamp(1'715'000'000'000'000'300ULL)},
@@ -477,7 +358,7 @@ TwimeCertScenario business_reject_non_recoverable() {
                 establish_ack_action(11, 1000),
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = request("BusinessMessageReject", 5009,
+                    .message = request("BusinessMessageReject",
                                        {
                                            {"ClOrdID", TwimeFieldValue::unsigned_integer(202)},
                                            {"Timestamp", TwimeFieldValue::timestamp(1'715'000'000'000'000'300ULL)},
@@ -489,9 +370,8 @@ TwimeCertScenario business_reject_non_recoverable() {
     };
 }
 
-TwimeEncodeRequest response(std::string_view name, std::uint16_t template_id,
-                            std::initializer_list<TwimeFieldInput> overrides) {
-    auto out = request_with_defaults(name, template_id);
+TwimeEncodeRequest response(std::string_view name, std::initializer_list<TwimeFieldInput> overrides) {
+    auto out = request_with_defaults(name);
     for (const auto& override_field : overrides) {
         for (auto& field : out.fields) {
             if (field.name == override_field.name) {
@@ -522,7 +402,7 @@ TwimeCertScenarioAction submit_day_order_action() {
 TwimeCertScenarioAction new_order_response_action(std::uint64_t cl_ord_id, std::uint64_t sequence_number) {
     return {
         .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-        .message = response("NewOrderSingleResponse", 7015,
+        .message = response("NewOrderSingleResponse",
                             {
                                 {"ClOrdID", TwimeFieldValue::unsigned_integer(cl_ord_id)},
                                 {"OrderID", TwimeFieldValue::signed_integer(kScenarioOrderId)},
@@ -544,7 +424,7 @@ TwimeCertScenario order_new_accept_fill() {
                 new_order_response_action(1, 11),
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = response("ExecutionSingleReport", 7019,
+                    .message = response("ExecutionSingleReport",
                                         {
                                             {"ClOrdID", TwimeFieldValue::unsigned_integer(1)},
                                             {"OrderID", TwimeFieldValue::signed_integer(kScenarioOrderId)},
@@ -575,7 +455,7 @@ TwimeCertScenario order_cancel() {
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = response("OrderCancelResponse", 7017,
+                    .message = response("OrderCancelResponse",
                                         {
                                             {"ClOrdID", TwimeFieldValue::unsigned_integer(2)},
                                             {"OrderID", TwimeFieldValue::signed_integer(kScenarioOrderId)},
@@ -612,7 +492,7 @@ TwimeCertScenario order_replace() {
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = response("OrderReplaceResponse", 7018,
+                    .message = response("OrderReplaceResponse",
                                         {
                                             {"ClOrdID", TwimeFieldValue::unsigned_integer(2)},
                                             {"OrderID", TwimeFieldValue::signed_integer(kScenarioOrderId + 1)},
@@ -641,7 +521,7 @@ TwimeCertScenario order_mass_cancel() {
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = response("OrderMassCancelResponse", 7007,
+                    .message = response("OrderMassCancelResponse",
                                         {
                                             {"ClOrdID", TwimeFieldValue::unsigned_integer(1)},
                                             {"TotalAffectedOrders", TwimeFieldValue::signed_integer(0)},
@@ -665,7 +545,7 @@ TwimeCertScenario order_business_reject() {
                 submit_day_order_action(),
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message = request("BusinessMessageReject", 5009,
+                    .message = request("BusinessMessageReject",
                                        {
                                            {"ClOrdID", TwimeFieldValue::unsigned_integer(1)},
                                            {"Timestamp", TwimeFieldValue::timestamp(1'715'000'000'000'000'300ULL)},
@@ -699,7 +579,7 @@ TwimeCertScenarioResult TwimeCertScenarioRunner::run(const TwimeCertScenario& sc
     for (const auto& action : scenario.actions) {
         switch (action.kind) {
         case TwimeCertScenarioActionKind::Connect:
-            session.apply_command({TwimeSessionCommandType::ConnectFake});
+            session.apply_command({TwimeSessionCommandType::Connect});
             break;
         case TwimeCertScenarioActionKind::AdvanceClock:
             clock.advance(action.advance_ms);

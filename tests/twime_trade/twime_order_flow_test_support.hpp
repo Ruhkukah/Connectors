@@ -44,7 +44,7 @@ struct OrderFlowFixture {
     }
 
     void establish(std::uint64_t next_seq_no) {
-        session.apply_command({TwimeSessionCommandType::ConnectFake});
+        session.apply_command({TwimeSessionCommandType::Connect});
         script_message(transport, make_message("EstablishmentAck",
                                                {{"NextSeqNo", TwimeFieldValue::unsigned_integer(next_seq_no)}}));
         session.poll_transport();

@@ -5,7 +5,7 @@ metadata:
   mode: fake_transport
 steps:
   - step_id: connect_fake
-    action: issue ConnectFake command
+    action: issue Connect command
     expected: Establish emitted
   - step_id: inject_reject
     action: inject EstablishmentReject through fake transport

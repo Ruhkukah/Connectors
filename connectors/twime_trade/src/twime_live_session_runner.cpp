@@ -1,5 +1,7 @@
 #include "moex/twime_trade/twime_live_session_runner.hpp"
 
+#include "twime_generated_messages.hpp"
+
 #include "moex/twime_trade/transport/twime_credential_redaction.hpp"
 #include "moex/twime_trade/transport/twime_endpoint_resolver.hpp"
 #include "moex/twime_trade/transport/twime_test_network_gate.hpp"
@@ -14,8 +16,8 @@ std::string state_name(TwimeSessionState state) {
     switch (state) {
     case TwimeSessionState::Created:
         return "Created";
-    case TwimeSessionState::ConnectingFake:
-        return "ConnectingFake";
+    case TwimeSessionState::Connecting:
+        return "Connecting";
     case TwimeSessionState::Establishing:
         return "Establishing";
     case TwimeSessionState::Active:
@@ -99,7 +101,7 @@ TwimeLiveSessionRunResult TwimeLiveSessionRunner::start() {
 
     ++metrics_.reconnect_attempts;
     started_ = true;
-    session_.apply_command({.type = TwimeSessionCommandType::ConnectFake});
+    session_.apply_command({.type = TwimeSessionCommandType::Connect});
     refresh_health();
     return {.ok = true, .message = "live session start requested"};
 }
@@ -262,16 +264,17 @@ void TwimeLiveSessionRunner::handle_session_events(std::span<const TwimeSessionE
         switch (event.type) {
         case TwimeSessionEventType::OutboundMessage:
             append_operator_log("outbound " + event.message_name);
-            if (event.message_name == "Establish") {
+            if (event.template_id == static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::Establish)) {
                 establish_sent_seen_ = true;
                 establish_started_ms_ = session_clock_.now_ms();
             }
             break;
         case TwimeSessionEventType::InboundMessage:
-            if (event.message_name == "EstablishmentAck") {
+            if (event.template_id == static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::EstablishmentAck)) {
                 transport_open_seen_ = true;
                 append_operator_log("EstablishmentAck received");
-            } else if (event.message_name == "EstablishmentReject") {
+            } else if (event.template_id ==
+                       static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::EstablishmentReject)) {
                 append_operator_log("EstablishmentReject received");
             }
             break;
@@ -329,7 +332,7 @@ void TwimeLiveSessionRunner::maybe_attempt_reconnect() {
     reconnect_scheduled_ = false;
     append_operator_log("Attempting reconnect");
     ++metrics_.reconnect_attempts;
-    session_.apply_command({.type = TwimeSessionCommandType::ConnectFake});
+    session_.apply_command({.type = TwimeSessionCommandType::Connect});
 }
 
 TwimeLiveSessionRunResult TwimeLiveSessionRunner::validate_operator_arms() const {

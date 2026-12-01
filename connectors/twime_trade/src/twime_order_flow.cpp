@@ -1,6 +1,7 @@
 #include "moex/twime_trade/twime_order_flow.hpp"
 
 #include "moex/twime_sbe/twime_schema.hpp"
+#include "twime_generated_messages.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -16,20 +17,7 @@ using moex::twime_sbe::kTwimeTimestampNull;
 using moex::twime_sbe::TwimeEncodeRequest;
 using moex::twime_sbe::TwimeFieldValue;
 using moex::twime_sbe::TwimeLayer;
-
-constexpr std::uint16_t kTemplateFloodReject = 5007;
-constexpr std::uint16_t kTemplateSessionReject = 5008;
-constexpr std::uint16_t kTemplateBusinessReject = 5009;
-constexpr std::uint16_t kTemplateNewOrderSingle = 6000;
-constexpr std::uint16_t kTemplateOrderMassCancelRequest = 6004;
-constexpr std::uint16_t kTemplateOrderCancelRequest = 6006;
-constexpr std::uint16_t kTemplateOrderReplaceRequest = 6007;
-constexpr std::uint16_t kTemplateOrderMassCancelResponse = 7007;
-constexpr std::uint16_t kTemplateNewOrderSingleResponse = 7015;
-constexpr std::uint16_t kTemplateOrderCancelResponse = 7017;
-constexpr std::uint16_t kTemplateOrderReplaceResponse = 7018;
-constexpr std::uint16_t kTemplateExecutionSingleReport = 7019;
-constexpr std::uint16_t kTemplateExecutionMultilegReport = 7020;
+using moex::twime_sbe::TwimeTemplateId;
 
 constexpr std::int32_t kInt32Null = std::numeric_limits<std::int32_t>::max();
 constexpr std::uint64_t kClOrdIdNull = std::numeric_limits<std::uint64_t>::max();
@@ -255,7 +243,7 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_new_order(const TwimeNewOrderParam
 
     TwimeEncodeRequest request;
     request.message_name = "NewOrderSingle";
-    request.template_id = kTemplateNewOrderSingle;
+    request.template_id = static_cast<std::uint16_t>(TwimeTemplateId::NewOrderSingle);
     request.fields = {
         {"ClOrdID", TwimeFieldValue::unsigned_integer(next_cl_ord_id_)},
         {"ExpireDate", TwimeFieldValue::timestamp(gtd ? params.expire_date_ns : kTwimeTimestampNull)},
@@ -304,7 +292,7 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_cancel(const TwimeCancelOrderParam
 
     TwimeEncodeRequest request;
     request.message_name = "OrderCancelRequest";
-    request.template_id = kTemplateOrderCancelRequest;
+    request.template_id = static_cast<std::uint16_t>(TwimeTemplateId::OrderCancelRequest);
     request.fields = {
         {"ClOrdID", TwimeFieldValue::unsigned_integer(next_cl_ord_id_)},
         {"OrderID", TwimeFieldValue::signed_integer(params.order_id)},
@@ -342,7 +330,7 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_replace(const TwimeReplaceOrderPar
 
     TwimeEncodeRequest request;
     request.message_name = "OrderReplaceRequest";
-    request.template_id = kTemplateOrderReplaceRequest;
+    request.template_id = static_cast<std::uint16_t>(TwimeTemplateId::OrderReplaceRequest);
     request.fields = {
         {"ClOrdID", TwimeFieldValue::unsigned_integer(next_cl_ord_id_)},
         {"OrderID", TwimeFieldValue::signed_integer(params.order_id)},
@@ -381,7 +369,7 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_mass_cancel(const TwimeMassCancelP
 
     TwimeEncodeRequest request;
     request.message_name = "OrderMassCancelRequest";
-    request.template_id = kTemplateOrderMassCancelRequest;
+    request.template_id = static_cast<std::uint16_t>(TwimeTemplateId::OrderMassCancelRequest);
     request.fields = {
         {"ClOrdID", TwimeFieldValue::unsigned_integer(next_cl_ord_id_)},
         {"ClOrdLinkID", TwimeFieldValue::signed_integer(params.cl_ord_link_id.value_or(kInt32Null))},
@@ -536,16 +524,16 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         });
     };
 
-    switch (template_id) {
-    case kTemplateBusinessReject:
+    switch (static_cast<TwimeTemplateId>(template_id)) {
+    case TwimeTemplateId::BusinessMessageReject:
         reject_request(message, TwimeOrderRequestState::RejectedBusiness, signed_or_zero(message, "OrdRejReason"),
                        sequence_number);
         return;
-    case kTemplateSessionReject:
+    case TwimeTemplateId::SessionReject:
         reject_request(message, TwimeOrderRequestState::RejectedSession,
                        static_cast<std::int64_t>(unsigned_or_zero(message, "SessionRejectReason")), sequence_number);
         return;
-    case kTemplateFloodReject: {
+    case TwimeTemplateId::FloodReject: {
         const auto penalty_ms = unsigned_or_zero(message, "PenaltyRemain");
         flood_penalty_until_ms_ = std::max(flood_penalty_until_ms_, clock_.now_ms() + penalty_ms);
         reject_request(message, TwimeOrderRequestState::RejectedFlood, static_cast<std::int64_t>(penalty_ms),
@@ -558,7 +546,7 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         });
         return;
     }
-    case kTemplateNewOrderSingleResponse: {
+    case TwimeTemplateId::NewOrderSingleResponse: {
         const auto order_id = signed_or_zero(message, "OrderID");
         const auto order_qty = static_cast<std::uint32_t>(unsigned_or_zero(message, "OrderQty"));
         if (auto* record = claim_request(cl_ord_id, TwimeOrderRequestKind::NewOrder)) {
@@ -594,7 +582,7 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         });
         return;
     }
-    case kTemplateOrderCancelResponse: {
+    case TwimeTemplateId::OrderCancelResponse: {
         const auto order_id = signed_or_zero(message, "OrderID");
         if (auto* record = claim_request(cl_ord_id, TwimeOrderRequestKind::Cancel)) {
             record->result_order_id = order_id;
@@ -625,7 +613,7 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         });
         return;
     }
-    case kTemplateOrderReplaceResponse: {
+    case TwimeTemplateId::OrderReplaceResponse: {
         const auto order_id = signed_or_zero(message, "OrderID");
         const auto prev_order_id = signed_or_zero(message, "PrevOrderID");
         const auto order_qty = static_cast<std::uint32_t>(unsigned_or_zero(message, "OrderQty"));
@@ -677,7 +665,7 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         });
         return;
     }
-    case kTemplateOrderMassCancelResponse: {
+    case TwimeTemplateId::OrderMassCancelResponse: {
         const auto affected = static_cast<std::int32_t>(signed_or_zero(message, "TotalAffectedOrders"));
         if (auto* record = claim_request(cl_ord_id, TwimeOrderRequestKind::MassCancel)) {
             record->total_affected_orders = affected;
@@ -697,8 +685,8 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         });
         return;
     }
-    case kTemplateExecutionSingleReport:
-    case kTemplateExecutionMultilegReport: {
+    case TwimeTemplateId::ExecutionSingleReport:
+    case TwimeTemplateId::ExecutionMultilegReport: {
         const auto order_id = signed_or_zero(message, "OrderID");
         const auto last_qty = static_cast<std::uint32_t>(unsigned_or_zero(message, "LastQty"));
         const auto leaves_qty = static_cast<std::uint32_t>(unsigned_or_zero(message, "OrderQty"));

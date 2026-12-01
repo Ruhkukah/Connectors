@@ -80,7 +80,7 @@ build/apps/moex_twime_cert_runner --scenario-id twime_order_replace --output-dir
 ## Hardening done alongside this phase
 
 - `TCP_NODELAY` is set on the TWIME socket.
-- `ConnectFake` is accepted from `Faulted`, closes a transport left open, and
+- `Connect` is accepted from `Faulted`, closes a transport left open, and
   drops queued outbound bytes and partial inbound frames, so the live runner's
   scheduled reconnect now actually reconnects.
 - `max_pending_outbound_bytes` (default 64 KiB) faults the session when the
@@ -125,8 +125,22 @@ batch.
   `RetransmitRequest` timestamps are nanoseconds since the Unix epoch. The
   clock then advances monotonically from the steady clock.
 
-Still open from the same review: on the fake transport an application message
-that arrives ahead of its sequence is still dispatched early; the read path
-makes more system calls per message than it needs; the simplification items
-(duplicate constructors, shared fault helper, shared template ids, the
-fake/byte dual path) are untouched.
+## Simplification
+
+- One private constructor behind the two public ones; one `send_establish`.
+- One `fault(event)` helper: every fault records the pre-fault state in its
+  event and then changes state, in that order. Encode and decode failures now
+  emit a `Faulted` event as well.
+- Template ids come from the generated `TwimeTemplateId` enum in the session,
+  order flow, rate-limit model, live runner, scenario runner and reconciler.
+- `TwimeSessionCommandType::Connect` and `TwimeSessionState::Connecting`
+  replace `ConnectFake` and `ConnectingFake`; the state is reported as
+  `Connecting` in runner logs and summaries.
+- Sample field values live once in `twime_sample_messages.hpp` and are shared
+  by the scenario runner and the tests.
+
+Still open from the same review: the session keeps separate fake-transport and
+byte-stream paths; on the fake transport an application message that arrives
+ahead of its sequence is still dispatched early; `TwimeFakeClock` is still the
+only clock type; the read path makes more system calls per message than it
+needs.
