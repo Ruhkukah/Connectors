@@ -270,11 +270,10 @@ struct DtcSecurityDefinitionValidation {
 validate_dtc_security_definition(const DtcMarketDataSnapshot& snapshot, DtcSourceMode source_mode,
                                  const DtcReplayDefinitionTerms& replay_terms = {});
 
-// FOL only: complete captured terms must match exactly. Only the fully
-// recorded session row's revision may differ; all other table revisions,
-// LifeNum, session/status/terms and source identities remain strict.
-[[nodiscard]] bool full_order_log_provenance_only_change(const DtcSecurityDefinitionSnapshot& before,
-                                                         const DtcSecurityDefinitionSnapshot& after);
+// A nonempty acknowledgement is possible only for a complete FOL definition
+// with matching fixed native columns and a known transition in projected terms.
+[[nodiscard]] std::string_view full_order_log_definition_change(const DtcSecurityDefinitionSnapshot& before,
+                                                                const DtcSecurityDefinitionSnapshot& after);
 
 // Value conversion shared by the live owner-thread adapter and replay tests.
 [[nodiscard]] DtcMarketDataSnapshot make_dtc_market_data_snapshot(const ConnectorHostMarketDataSnapshot& market_data);

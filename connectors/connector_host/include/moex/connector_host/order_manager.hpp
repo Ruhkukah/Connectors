@@ -150,7 +150,7 @@ class OrderManager {
                                    bool dtc_origin = false);
     [[nodiscard]] std::string cancel_all(std::int32_t isin_id);
     void set_kill_switch(bool enabled);
-    void fence_dtc_entry();
+    void fence_dtc_entry(std::string_view reason = "DTC disconnected before venue dispatch");
     void poll(Clock::time_point now, std::int64_t utc_seconds);
     void on_reply(std::uint32_t user_id, const plaza2_trade::Plaza2TradeDecodedReply& reply, Clock::time_point now,
                   std::uint64_t trade_commit_sequence = 0);

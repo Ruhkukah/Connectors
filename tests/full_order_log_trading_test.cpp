@@ -208,6 +208,66 @@ int main(int argc, char** argv) {
             require(calls == 0, "AGGR/non-FOL callback behavior must remain unchanged");
             require(!host.stop(), "non-FOL observer baseline stop");
         }
+        for (const bool session_phase : {false, true}) {
+            configure();
+            auto config = configuration(session_phase ? "session-phase" : "instrument-phase");
+            config.async_dtc_persistence = true;
+            config.orders.max_commands_per_second = 1;
+            config.orders.dtc_connection_current = [] { return true; };
+            CgateTradingHost host(config);
+            warm(host);
+            const auto dtc_add = [&](std::string key) {
+                return host.prepare_dtc_add({.client_order_id = "dtc:" + key, .isin_id = 1001,
+                                             .price = "102500", .quantity = 1, .dtc_origin = true});
+            };
+            const auto phase = [&](int value, int revision) {
+                using enum gen::FieldCode;
+                const auto stream = session_phase ? gen::StreamCode::kFortsSessionstateRepl
+                                                  : gen::StreamCode::kFortsInstrumentstateRepl;
+                control.enqueue({.kind = fake::EventKind::Begin, .stream_code = stream});
+                control.enqueue({.stream_code = stream,
+                    .table_code = session_phase ? gen::TableCode::kFortsSessionstateReplSessionState
+                                                : gen::TableCode::kFortsInstrumentstateReplInstrumentState,
+                    .revision = revision,
+                    .fields = {
+                        {.field_code = session_phase ? kFortsSessionstateReplSessionStateReplId : kFortsInstrumentstateReplInstrumentStateReplId,
+                         .signed_value = session_phase ? 4101 : 4201},
+                        {.field_code = session_phase ? kFortsSessionstateReplSessionStateReplRev : kFortsInstrumentstateReplInstrumentStateReplRev,
+                         .signed_value = revision},
+                        {.field_code = session_phase ? kFortsSessionstateReplSessionStateSessId : kFortsInstrumentstateReplInstrumentStateIsinId,
+                         .signed_value = session_phase ? 321 : 1001},
+                        {.field_code = session_phase ? kFortsSessionstateReplSessionStatePublicState : kFortsInstrumentstateReplInstrumentStatePublicState,
+                         .signed_value = value}}});
+                control.enqueue({.kind = fake::EventKind::Commit, .stream_code = stream});
+                pump(host, 3);
+            };
+            require(place(host, "resting").empty(), "phase test resting order");
+            pump(host, 2);
+            const auto sent = control.commands().size();
+            const auto old_generation = host.dtc_phase_generation();
+            auto pending = dtc_add("queued");
+            require(pending.error.empty() && host.finish_dtc_add(pending.ext_id, true).empty() &&
+                        control.commands().size() == sent, "DTC Add must wait behind rate limiter");
+            require(host.move("resting", "102750", 1, true).empty(), "DTC Move must wait behind rate limiter");
+            phase(6, 40);
+            const auto& queued = host.dtc_orders().at("dtc:queued");
+            const auto& resting = host.dtc_orders().at("resting");
+            require(queued.state == OrderState::Cancelled && queued.last_error.find("phase") != std::string::npos &&
+                        resting.state == OrderState::Working && resting.last_error.find("phase") != std::string::npos &&
+                        host.dtc_phase_generation() != old_generation && !dtc_add("auction").error.empty(),
+                    "phase loss must discard both queued entries without cancelling a working order");
+            elapsed += std::chrono::seconds(2);
+            phase(7, 41);
+            require(control.commands().size() == sent && !dtc_add("halt").error.empty(), "no auction or halted posts");
+            require(host.cancel("resting").empty(), "cancel remains available on existing connection");
+            pump(host, 4);
+            require(control.commands().size() == sent + 1 && control.commands().back().name == "DelOrder",
+                    "cancel dispatch remains independent");
+            phase(1, 42);
+            require(control.commands().size() == sent + 1 && dtc_add("fresh").error.empty(),
+                    "continuous phase permits fresh orders only");
+            require(!host.stop(), "phase test stop");
+        }
         for (const bool invalidate : {false, true}) {
             configure();
             auto config = configuration(invalidate ? "publication-reset" : "publication-commit");

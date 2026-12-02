@@ -48,6 +48,9 @@ class CgateTradingHost {
     [[nodiscard]] std::uint64_t dtc_snapshot_generation() const noexcept {
         return dtc_snapshot_generation_;
     }
+    [[nodiscard]] std::uint64_t dtc_phase_generation() const noexcept {
+        return dtc_phase_generation_;
+    }
     [[nodiscard]] bool dtc_entry_ready(std::int32_t isin) const;
     [[nodiscard]] ConnectorHostMarketDataSnapshot dtc_market_data(std::int32_t isin) const;
     [[nodiscard]] const auto& dtc_orders() const noexcept {
@@ -95,7 +98,8 @@ class CgateTradingHost {
     plaza2_trade::CgateSession session_;
     std::unique_ptr<OrderManager> orders_;
     bool rebuilding_{true};
-    bool dtc_fill_history_gap_{};
+    bool dtc_fill_history_gap_{}, dtc_continuous_{};
+    std::uint64_t dtc_phase_generation_{};
     std::uint64_t dtc_snapshot_generation_{};
     bool shutdown_cancellation_requested_{};
     std::vector<std::int32_t> shutdown_scopes_;

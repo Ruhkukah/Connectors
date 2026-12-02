@@ -1058,7 +1058,7 @@ void OrderManager::set_kill_switch(bool enabled) {
     emit("kill_switch", enabled ? "{\"enabled\":true}" : "{\"enabled\":false}");
 }
 
-void OrderManager::fence_dtc_entry() {
+void OrderManager::fence_dtc_entry(std::string_view reason) {
     pending_dtc_add_.reset();
     for (auto queued = adds_.begin(); queued != adds_.end();) {
         if (!queued->dtc_origin) {
@@ -1075,7 +1075,7 @@ void OrderManager::fence_dtc_entry() {
             if (order.state == OrderState::PendingReplace)
                 order.state = order.executed > 0 ? OrderState::PartFilled : OrderState::Working;
         }
-        order.last_error = "DTC disconnected before venue dispatch";
+        order.last_error = reason;
         queued = adds_.erase(queued);
         changed(key);
     }

@@ -98,44 +98,80 @@ std::uint64_t definition_fingerprint(const DtcSecurityDefinitionSnapshot& defini
 
 } // namespace
 
-bool full_order_log_provenance_only_change(const DtcSecurityDefinitionSnapshot& before,
-                                           const DtcSecurityDefinitionSnapshot& after) {
+std::string_view full_order_log_definition_change(const DtcSecurityDefinitionSnapshot& before,
+                                                  const DtcSecurityDefinitionSnapshot& after) {
     const auto complete = [](const auto& value) {
-        const auto& identity = value.full_order_log_definition_identity;
-        const auto known = [&](const auto& p) {
+        const auto& id = value.full_order_log_definition_identity;
+        using Table = plaza2::generated::TableCode;
+        const auto known = [&](const auto& p, Table table) {
             return p.present && p.lifenum > 0 && p.repl_rev > 0 &&
-                   p.stream_code == plaza2::generated::StreamCode::kFortsRefdataRepl &&
-                   p.table_code != plaza2::projection::kNoTableCode && p.lifenum == value.session_provenance.lifenum;
+                   p.stream_code == plaza2::generated::StreamCode::kFortsRefdataRepl && p.table_code == table &&
+                   p.lifenum == value.session_provenance.lifenum;
         };
-        return identity.complete && identity.instrument && identity.session && identity.matching_id > 0 &&
-               identity.session_status_lifenum > 0 && identity.instrument_status_lifenum > 0 &&
-               identity.instrument->kind == plaza2::private_state::InstrumentKind::kFuture &&
-               identity.instrument->has_current_status && identity.instrument->current_status_refdata_bound &&
-               identity.session->has_current_status && identity.instrument->future_session_terms &&
-               identity.instrument->future_session_terms->settlement_price &&
-               identity.instrument->future_session_terms->raw_limit_up &&
-               identity.instrument->future_session_terms->raw_limit_down &&
-               identity.instrument->future_session_terms->min_step &&
-               identity.instrument->future_session_terms->lot_volume_units &&
-               known(value.definition_source_provenance) && known(value.future_instruments_provenance) &&
-               known(value.future_sess_contents_provenance) && known(value.session_provenance) &&
-               known(value.future_vcb_provenance) && known(identity.instrument->definition_source_provenance) &&
-               known(identity.instrument->future_vcb_provenance) &&
-               known(identity.instrument->future_session_terms->source);
+        if (!id.complete || !id.instrument || !id.session || !id.instrument->future_session_terms)
+            return false;
+        const auto& instrument = *id.instrument;
+        const auto& terms = *instrument.future_session_terms;
+        return id.matching_id > 0 && id.session_status_lifenum > 0 && id.instrument_status_lifenum > 0 &&
+               id.future_instruments_fixed_sha256.size() == 64 && id.future_sess_contents_fixed_sha256.size() == 64 &&
+               instrument.kind == plaza2::private_state::InstrumentKind::kFuture && instrument.current_session_member &&
+               instrument.has_current_status && instrument.current_status_refdata_bound &&
+               id.session->has_current_status && terms.settlement_price && terms.raw_limit_up && terms.raw_limit_down &&
+               terms.min_step && terms.lot_volume_units &&
+               known(value.future_instruments_provenance, Table::kFortsRefdataReplFutInstruments) &&
+               known(value.future_sess_contents_provenance, Table::kFortsRefdataReplFutSessContents) &&
+               known(value.session_provenance, Table::kFortsRefdataReplSession) &&
+               known(value.future_vcb_provenance, Table::kFortsRefdataReplFutVcb) &&
+               instrument.future_vcb_provenance == value.future_vcb_provenance &&
+               terms.source == value.future_sess_contents_provenance &&
+               instrument.definition_source_provenance == value.definition_source_provenance &&
+               (value.definition_source_provenance == value.future_instruments_provenance ||
+                value.definition_source_provenance == value.future_sess_contents_provenance);
     };
     if (!complete(before) || !complete(after))
-        return false;
-    auto old_terms = before, new_terms = after;
-    const auto normalize = [](DtcSecurityDefinitionSnapshot& value) {
-        value.definition_version = 0;
-        // All session columns are retained. Instrument/VCB tables contain
-        // other vendor columns not captured by the projected model, so their
-        // revisions deliberately retain the original strict comparison.
-        value.session_provenance.repl_rev = 0;
-    };
-    normalize(old_terms);
-    normalize(new_terms);
-    return old_terms == new_terms;
+        return {};
+    const auto& old_id = before.full_order_log_definition_identity;
+    const auto& old_i = *old_id.instrument;
+    const auto& old_session = *old_id.session;
+    if (after.session_provenance.repl_rev < before.session_provenance.repl_rev ||
+        after.future_sess_contents_provenance.repl_rev < before.future_sess_contents_provenance.repl_rev ||
+        after.future_instruments_provenance.repl_rev < before.future_instruments_provenance.repl_rev)
+        return {};
+    const bool contents =
+        after.future_sess_contents_provenance.repl_rev > before.future_sess_contents_provenance.repl_rev;
+    const bool instruments =
+        after.future_instruments_provenance.repl_rev > before.future_instruments_provenance.repl_rev;
+    if (contents != instruments &&
+        after.definition_source_provenance !=
+            (contents ? after.future_sess_contents_provenance : after.future_instruments_provenance))
+        return {};
+    if (!contents && !instruments && before.definition_source_provenance != after.definition_source_provenance)
+        return {};
+
+    auto comparable = after;
+    auto& id = comparable.full_order_log_definition_identity;
+    auto& i = *id.instrument;
+    auto& session = *id.session;
+    const bool status = i.current_status != old_i.current_status || i.state != old_i.state ||
+                        i.current_session_state != old_i.current_session_state || session.state != old_session.state ||
+                        session.current_status != old_session.current_status;
+    comparable.definition_version = before.definition_version;
+    // The status stream may also initialize session.state before the session row changes.
+    session.state = old_session.state;
+    comparable.session_provenance.repl_rev = before.session_provenance.repl_rev;
+    comparable.future_sess_contents_provenance.repl_rev = before.future_sess_contents_provenance.repl_rev;
+    comparable.future_instruments_provenance.repl_rev = before.future_instruments_provenance.repl_rev;
+    comparable.definition_source_provenance = i.definition_source_provenance = before.definition_source_provenance;
+    i.future_session_terms->source.repl_rev = old_i.future_session_terms->source.repl_rev;
+    session.current_status = old_session.current_status;
+    i.current_status = old_i.current_status;
+    if (contents) {
+        i.state = old_i.state;
+        i.current_session_state = old_i.current_session_state;
+    }
+    if (comparable != before)
+        return {};
+    return status ? "status" : "revision only";
 }
 
 DtcFrameDecoder::DtcFrameDecoder(std::size_t max_frame_size)

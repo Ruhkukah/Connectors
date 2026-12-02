@@ -228,7 +228,7 @@ class FullOrderLogTradingDtc {
             return;
         }
         if (command.kind != Command::Kind::Cancel &&
-            (!ready() || command.source_epoch != epoch ||
+            (!ready() || command.source_epoch != epoch || command.phase_generation != host_->dtc_phase_generation() ||
              command.snapshot_generation != host_->dtc_snapshot_generation())) {
             complete(cancellation, "DTC entry is fenced", now);
             return;
@@ -428,6 +428,7 @@ class FullOrderLogTradingDtc {
         out.orders_current = host_->dtc_snapshot_ready();
         out.fills_current = host_->dtc_fill_history_current();
         out.generation = host_->dtc_snapshot_generation();
+        out.phase_generation = host_->dtc_phase_generation();
         if (out.orders_current) {
             const auto* row = host_->dtc_private_state().find_position(account_, isin_, account_type_);
             const auto qty = row ? row->xpos : 0;

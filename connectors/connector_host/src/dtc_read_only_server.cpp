@@ -428,8 +428,18 @@ struct DtcReadOnlyServer::Impl {
             market_data_reject(id ? id : symbol_id, reason);
         }
     }
+    std::string definition_reason(std::string_view reason, const DtcMarketDataSnapshot* s) const {
+        std::string result(reason);
+        if (s && s->full_order_log && s->full_order_log_definition_identity && accepted_definition) {
+            const auto columns = plaza2::cgate::full_order_log_changed_columns(
+                accepted_definition->full_order_log_definition_identity, *s->full_order_log_definition_identity);
+            if (!columns.empty())
+                result += "; " + columns;
+        }
+        return result;
+    }
     void reject(std::string_view reason, const DtcMarketDataSnapshot* source_state = nullptr, bool reconnect = false) {
-        error = std::string(reason);
+        error = definition_reason(reason, source_state);
         // A partially written frame cannot be replaced by a LOGOFF header.
         if (sent) {
             disconnect();
@@ -525,6 +535,13 @@ struct DtcReadOnlyServer::Impl {
                      : empty_batch || s.empty_book    ? "empty"
                                                       : "nonempty") +
                     "\",\"definition_revision\":" + std::to_string(s.definition_revision);
+        if (s.full_order_log && s.full_order_log_definition_identity) {
+            const auto& id = *s.full_order_log_definition_identity;
+            if (id.complete && id.instrument && id.instrument->has_current_status && id.session &&
+                id.session->has_current_status)
+                json += ",\"session_status\":" + std::to_string(id.session->current_status) +
+                        ",\"instrument_status\":" + std::to_string(id.instrument->current_status);
+        }
         if (empty_batch)
             json += ",\"depth_snapshot\":{\"empty\":true,\"dtc_batch_sequence\":" + std::to_string(empty_batch) +
                     ",\"source_snapshot_version\":" + std::to_string(s.source_snapshot_version) +
@@ -544,19 +561,36 @@ struct DtcReadOnlyServer::Impl {
             return false;
         if (current == accepted_definition)
             return true;
-        if (!s.full_order_log || !s.definition_revision || !usable_flags(s) ||
-            !full_order_log_provenance_only_change(*accepted_definition, *current))
+        if (!s.full_order_log || !s.definition_revision || !usable_flags(s))
             return false;
+        const auto change = full_order_log_definition_change(*accepted_definition, *current);
+        const auto& previous = accepted_definition->full_order_log_definition_identity;
+        const auto& next = current->full_order_log_definition_identity;
+        if (change.empty())
+            return false;
+        const auto columns = plaza2::cgate::full_order_log_changed_columns(previous, next);
         // Metadata acknowledgement only. Do not touch private reconciliation,
         // trading fences, stream epoch, trade cursor or depth/batch sequences.
         if (!authority(s))
             return false;
+        std::string message = "FullOrderLog REFDATA change=" + std::string(change) +
+                              ";definition_revision=" + std::to_string(s.definition_revision) +
+                              ";session_repl_rev=" + std::to_string(accepted_definition->session_provenance.repl_rev) +
+                              "->" + std::to_string(current->session_provenance.repl_rev);
+        const auto status_change = [&](const char* column, auto old_value, auto new_value) {
+            if (old_value != new_value)
+                message +=
+                    ";" + std::string(column) + "=" + std::to_string(old_value) + "->" + std::to_string(new_value);
+        };
+        status_change("instrument_status", previous.instrument->current_status, next.instrument->current_status);
+        status_change("session_status", previous.session->current_status, next.session->current_status);
+        status_change("session.state", previous.session->state, next.session->state);
+        status_change("fut_sess_contents.state", previous.instrument->current_session_state,
+                      next.instrument->current_session_state);
+        if (!columns.empty())
+            message += "; " + columns;
         Bytes provenance;
-        str(provenance, 3,
-            "FullOrderLog REFDATA provenance changed; terms unchanged; definition_revision=" +
-                std::to_string(s.definition_revision) +
-                ";session_repl_rev=" + std::to_string(accepted_definition->session_provenance.repl_rev) + "->" +
-                std::to_string(current->session_provenance.repl_rev));
+        str(provenance, 3, message);
         if (!queue(701, provenance))
             return false;
         accepted_definition = *current;
@@ -572,7 +606,7 @@ struct DtcReadOnlyServer::Impl {
         }
         if (s.symbol != symbol || s.underlying_board != underlying_board || s.min_step != tick || s.isin_id != isin ||
             !definition_matches(s)) {
-            reject("source metadata changed; fresh definition required");
+            reject(definition_reason("source metadata changed; fresh definition required", &s));
             return;
         }
         if ((!s.full_order_log && s.levels.empty()) || s.levels.size() > config.max_depth_levels * 2 ||
@@ -1227,8 +1261,10 @@ struct DtcReadOnlyServer::Impl {
                               !trade_definition_current()))
             return refuse("reconcile open orders and positions before entry");
         const auto defer = [&](DtcTradeCommand command) {
-            if (command.kind != DtcTradeCommand::Kind::Cancel)
+            if (command.kind != DtcTradeCommand::Kind::Cancel) {
                 command.source_epoch = source.status_snapshot().stream_epoch;
+                command.phase_generation = state.phase_generation;
+            }
             const bool cancel = command.kind == DtcTradeCommand::Kind::Cancel;
             auto& pending = pending_trade_replies[cancel];
             if (pending || !trading.submit(command))

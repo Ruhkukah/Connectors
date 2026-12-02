@@ -90,6 +90,7 @@ struct CgateSessionConfig {
     std::function<std::uint64_t()> full_order_log_utc_now_ns;
     // Immutable TEST recovery without market-data listeners; never Add/Move.
     bool full_order_log_cancel_only{false};
+    std::function<void()> full_order_log_status_committed;
     // FOL uses one committed matching across public data and private recovery.
     bool full_order_log_partitioned{false};
     bool validate_order_message_layouts{false};

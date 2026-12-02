@@ -1441,6 +1441,8 @@ void complete_fol_identity(Replay& source) {
     s.definition_revision = 1;
     auto& identity = edit_fol_identity(s);
     identity.complete = true;
+    identity.future_instruments_fixed_sha256.assign(64, 'a');
+    identity.future_sess_contents_fixed_sha256.assign(64, 'b');
     identity.matching_id = 1;
     identity.session_status_lifenum = 21;
     identity.instrument_status_lifenum = 22;
@@ -1456,6 +1458,7 @@ void complete_fol_identity(Replay& source) {
     instrument.lot_volume = 10;
     instrument.lot_volume_units = 1000000000;
     instrument.has_current_status = instrument.current_status_refdata_bound = true;
+    instrument.current_session_member = true;
     instrument.current_status = 1;
     instrument.definition_source_provenance = s.definition_source_provenance;
     instrument.future_vcb_provenance = s.future_vcb_provenance;
@@ -1467,6 +1470,7 @@ void complete_fol_identity(Replay& source) {
     terms.min_step = moex::plaza2::private_state::SessionDecimal{1000};
     terms.lot_volume_units = instrument.lot_volume_units;
     terms.source = s.future_sess_contents_provenance;
+    terms.bounds = evaluate_future_price_bounds(terms);
     identity.session.emplace().sess_id = s.session_id;
     identity.session->has_current_status = true;
     identity.session->current_status = 1;
@@ -1503,6 +1507,51 @@ void full_order_log_provenance_policy() {
     h.pump(3);
     check(h.count(700) == 0 && h.count(140) == 0, "unchanged metadata is acknowledged exactly once");
 
+    const auto acknowledge = [&](std::string_view kind) {
+        ++h.source.state.definition_revision;
+        h.got.clear();
+        h.pump(3);
+        check(!h.eof && h.count(5) == 0 && h.count(145) == 0 && h.count(700) == 1 && h.count(701) == 1,
+              "an admitted metadata transition retains the connection and depth sequence");
+        const auto text = Read(h.first(701).payload).s.at(3);
+        check(text.find("change=" + std::string(kind) + ";") != std::string::npos, "correct REFDATA change reason");
+        const auto& id = *h.source.state.full_order_log_definition_identity;
+        const auto authority = Read(h.first(700).payload).s.at(1);
+        check(authority.find("\"instrument_status\":" + std::to_string(id.instrument->current_status)) !=
+                      std::string::npos &&
+                  authority.find("\"session_status\":" + std::to_string(id.session->current_status)) !=
+                      std::string::npos,
+              "700 carries current status from both committed status streams");
+    };
+    auto& state = h.source.state;
+    const auto republish = [&](bool contents) {
+        auto& i = *edit_fol_identity(state).instrument;
+        auto& p = contents ? state.future_sess_contents_provenance : state.future_instruments_provenance;
+        ++p.repl_rev;
+        state.definition_source_provenance = i.definition_source_provenance = p;
+        if (contents)
+            i.future_session_terms->source = p;
+    };
+    edit_fol_identity(state).session->state = 1; // First session_state row also fills a zero session.state.
+    acknowledge("status");
+    for (const int phase : {5, 6, 7, 1, 4}) {
+        auto& status = edit_fol_identity(state);
+        status.session->current_status = phase;
+        status.instrument->current_status = phase;
+        acknowledge("status");
+        ++state.session_provenance.repl_rev;
+        edit_fol_identity(state).session->state = phase;
+        acknowledge("status");
+        republish(true);
+        auto& i = *edit_fol_identity(state).instrument;
+        i.state = i.current_session_state = phase;
+        acknowledge("status");
+    }
+    for (const bool contents : {false, true, false, true}) {
+        republish(contents);
+        acknowledge("revision only");
+    }
+
     using Change = std::function<void(DtcMarketDataSnapshot&)>;
     std::vector<Change> changes;
 #define FOL_CHANGE(expression) changes.emplace_back([](DtcMarketDataSnapshot& s) { expression; })
@@ -1520,6 +1569,10 @@ void full_order_log_provenance_policy() {
     FOL_CHANGE(s.future_vcb_base_contract_code += "x");
     FOL_CHANGE(++s.future_vcb_base_contract_id);
     FOL_CHANGE(edit_fol_identity(s).complete = false);
+    FOL_CHANGE(edit_fol_identity(s).future_instruments_fixed_sha256.clear());
+    FOL_CHANGE(edit_fol_identity(s).future_instruments_fixed_sha256.front() = 'c');
+    FOL_CHANGE(edit_fol_identity(s).future_sess_contents_fixed_sha256.clear());
+    FOL_CHANGE(edit_fol_identity(s).future_sess_contents_fixed_sha256.front() = 'd');
     FOL_CHANGE(edit_fol_identity(s).instrument.reset());
     FOL_CHANGE(edit_fol_identity(s).session.reset());
     FOL_CHANGE(++edit_fol_identity(s).matching_id);
@@ -1546,10 +1599,9 @@ void full_order_log_provenance_policy() {
     INSTRUMENT_CHANGE(++*i.lot_volume_units);
     INSTRUMENT_CHANGE(++i.trade_mode_id);
     INSTRUMENT_CHANGE(++i.state);
-    INSTRUMENT_CHANGE(i.current_session_member = true);
+    INSTRUMENT_CHANGE(i.current_session_member = false);
     INSTRUMENT_CHANGE(++i.current_session_state);
     INSTRUMENT_CHANGE(i.has_current_status = false);
-    INSTRUMENT_CHANGE(++i.current_status);
     INSTRUMENT_CHANGE(i.current_status_refdata_bound = false);
     INSTRUMENT_CHANGE(++i.current_status_session_epoch);
     INSTRUMENT_CHANGE(++i.signs);
@@ -1576,13 +1628,11 @@ void full_order_log_provenance_policy() {
     INSTRUMENT_CHANGE(i.future_session_terms->bounds.lower = moex::plaza2::private_state::SessionDecimal{1});
     INSTRUMENT_CHANGE(i.future_session_terms->bounds.upper = moex::plaza2::private_state::SessionDecimal{2});
     INSTRUMENT_CHANGE(i.future_session_terms->bounds.formula_confirmed = false);
-    INSTRUMENT_CHANGE(i.future_session_terms->bounds.interval_valid = true);
+    INSTRUMENT_CHANGE(i.future_session_terms->bounds.interval_valid = false);
     SESSION_CHANGE(++t.sess_id);
     SESSION_CHANGE(++t.begin);
     SESSION_CHANGE(++t.end);
-    SESSION_CHANGE(++t.state);
     SESSION_CHANGE(t.has_current_status = false);
-    SESSION_CHANGE(++t.current_status);
     SESSION_CHANGE(t.eve_on = true);
     SESSION_CHANGE(++t.eve_begin);
     SESSION_CHANGE(++t.eve_end);
@@ -1645,6 +1695,32 @@ void full_order_log_provenance_policy() {
         changed.pump(3);
         check(changed.count(5) == 1 && changed.eof,
               "each visible/complete instrument/session/authority term change still logs off");
+    }
+    for (const std::string column : {"sort_order", "buy_deposit"}) {
+        Harness changed(c);
+        complete_fol_identity(changed.source);
+        auto& state = changed.source.state;
+        using NativeRow = moex::plaza2::cgate::FullOrderLogNativeRow;
+        auto initial = std::make_shared<NativeRow>();
+        initial->table = "fut_instruments";
+        initial->columns.push_back({column, "i4", "01000000", false});
+        edit_fol_identity(state).future_instruments_row = initial;
+        changed.logon();
+        changed.subscribe();
+        changed.got.clear();
+        auto replacement = std::make_shared<NativeRow>(*initial);
+        replacement->columns.front().raw_hex = "02000000";
+        auto& id = edit_fol_identity(state);
+        id.future_instruments_row = replacement;
+        id.future_instruments_fixed_sha256.front() = 'c';
+        ++state.future_instruments_provenance.repl_rev;
+        id.instrument->definition_source_provenance = state.definition_source_provenance =
+            state.future_instruments_provenance;
+        ++state.definition_revision;
+        changed.pump(3);
+        check(changed.eof && changed.count(5) == 1, "changed fixed native column logs off");
+        check(Read(changed.first(5).payload).s.at(1).find(column + "=i4:01000000->i4:02000000") != std::string::npos,
+              "LOGOFF identifies the changed fixed native column and its two values");
     }
     for (const bool fol : {false, true}) {
         Harness legacy(c);

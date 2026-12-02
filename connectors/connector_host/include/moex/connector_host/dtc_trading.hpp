@@ -25,7 +25,7 @@ struct DtcTradingSnapshot {
     std::vector<DtcOwnOrder> orders;
     std::optional<std::int64_t> position;
     bool orders_current{}, fills_current{};
-    std::uint64_t generation{};
+    std::uint64_t generation{}, phase_generation{};
 };
 
 struct DtcOwnBalance {
@@ -39,7 +39,7 @@ struct DtcTradeCommand {
     plaza2_trade::Plaza2TradeSide side{};
     std::int32_t quantity{};
     bool ioc{}, automated{};
-    std::uint64_t snapshot_generation{}, source_epoch{};
+    std::uint64_t snapshot_generation{}, source_epoch{}, phase_generation{};
 };
 
 struct DtcTradingHooks {

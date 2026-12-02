@@ -1019,6 +1019,7 @@ struct CgateSession::Impl {
             codes.push_back(s.stream_code);
         if (auto error = bridge.reset(codes); error)
             return error;
+        bridge.status_committed = config.full_order_log_status_committed;
         bridge.require_full_order_log_refdata(config.full_order_log_handler || config.full_order_log_partitioned,
                                               config.market_data_isin_ids, config.full_order_log_committed_refdata);
         if (auto error = bridge.begin_run(); error)

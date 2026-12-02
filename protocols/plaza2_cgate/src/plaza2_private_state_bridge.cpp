@@ -345,6 +345,9 @@ Plaza2Error Plaza2PrivateStateBridge::handle_transaction_commit(StreamCode strea
     const EventSpec commit{.kind = EventKind::kTransactionCommit, .stream_code = stream_code};
     projector_.on_event(scenario_, commit, state_);
     projector_.on_transaction_commit(scenario_, commit, state_);
+    if (status_committed &&
+        (stream_code == StreamCode::kFortsSessionstateRepl || stream_code == StreamCode::kFortsInstrumentstateRepl))
+        status_committed();
     if (require_matching_ && stream_code == StreamCode::kFortsRefdataRepl) {
         for (const auto& row : pending_native_rows_) {
             const auto code = row->table == "fut_instruments" ? generated::TableCode::kFortsRefdataReplFutInstruments

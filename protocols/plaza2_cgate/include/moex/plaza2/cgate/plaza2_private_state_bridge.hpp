@@ -34,6 +34,7 @@ class Plaza2PrivateStateBridge final : public Plaza2ListenerEventHandler {
     [[nodiscard]] FullOrderLogNativeRowPtr native_row(std::int64_t isin, std::int32_t sess_id,
                                                       const private_state::SourceRowProvenance& source) const;
     [[nodiscard]] bool full_order_log_definition_layout_known() const noexcept;
+    std::function<void()> status_committed; // Optional FOL writer callback, after projection.
     [[nodiscard]] Plaza2Error begin_run();
     [[nodiscard]] Plaza2Error end_run();
     // Local reset before a fresh status snapshot; no fabricated exchange event.

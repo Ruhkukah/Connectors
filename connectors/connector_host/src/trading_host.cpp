@@ -489,6 +489,23 @@ tr::CgateSessionConfig CgateTradingHost::session_config() {
     result.collect_poll_metrics = config_.measure_timings || config_.session.collect_poll_metrics;
     result.collect_post_metrics = config_.measure_timings || config_.measure_command_latency;
     result.publisher_rate_owner = tr::PublisherRateOwner::External;
+    if (config_.async_dtc_persistence && result.full_order_log_handler) {
+        result.full_order_log_status_committed = [this] {
+            // Observe each committed phase, including two transitions inside a
+            // single cg_conn_process call before the order queue drains.
+            const auto& data = session_.private_state();
+            const auto* instrument = config_.isin_ids.size() == 1 ? data.find_instrument(config_.isin_ids.front()) : nullptr;
+            const auto* session = instrument ? data.find_session(instrument->sess_id) : nullptr;
+            const bool continuous = session && session->has_current_status && session->current_status == 1 &&
+                                    instrument->has_current_status && instrument->current_status == 1;
+            if (!continuous || !dtc_continuous_) {
+                dtc_continuous_ = continuous;
+                ++dtc_phase_generation_;
+                if (!continuous)
+                    orders_->fence_dtc_entry("exchange trading phase changed before DTC dispatch");
+            }
+        };
+    }
     result.event_log = [this](auto kind, auto fields) { log_event(kind, fields); };
     result.listener_event_log = [this](const auto& event) {
         log_listener_event(event);
