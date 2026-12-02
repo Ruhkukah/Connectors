@@ -249,6 +249,52 @@ void set_lifenum(Plaza2PrivateStateProjector& projector, EngineState& state, Str
                        state);
 }
 
+void test_fol_row_ownership() {
+    using enum FieldCode;
+    for (const bool fol : {false, true}) {
+        InitialScenario fixture;
+        Plaza2PrivateStateProjector projector;
+        projector.enable_full_order_log_refdata(fol);
+        Plaza2FakeEngine engine;
+        const auto replay = engine.run(fixture.view(), &projector);
+        require(!replay.error, "ownership setup");
+        auto state = replay.state;
+        const auto publish = [&](bool dictionary, int rev) {
+            const auto code = StreamCode::kFortsRefdataRepl;
+            begin_transaction(projector, state, code);
+            if (dictionary)
+                stage_row(projector, state, code, TableCode::kFortsRefdataReplFutInstruments, rev,
+                          {signed_field(kFortsRefdataReplFutInstrumentsIsinId, 1001),
+                           signed_field(kFortsRefdataReplFutInstrumentsSigns, 50),
+                           text_field(kFortsRefdataReplFutInstrumentsName, "dictionary"),
+                           text_field(kFortsRefdataReplFutInstrumentsStepPriceCurr, "9"),
+                           text_field(kFortsRefdataReplFutInstrumentsSettlementPrice, "101")});
+            else
+                stage_row(projector, state, code, TableCode::kFortsRefdataReplFutSessContents, rev,
+                          {signed_field(kFortsRefdataReplFutSessContentsIsinId, 1001),
+                           signed_field(kFortsRefdataReplFutSessContentsSessId, 321),
+                           signed_field(kFortsRefdataReplFutSessContentsReplAct, 0),
+                           signed_field(kFortsRefdataReplFutSessContentsSigns, 562),
+                           text_field(kFortsRefdataReplFutSessContentsName, "session"),
+                           text_field(kFortsRefdataReplFutSessContentsStepPriceCurr, "1"),
+                           text_field(kFortsRefdataReplFutSessContentsSettlementPrice, "123")});
+            commit_transaction(projector, state, code, 1);
+        };
+        publish(true, 101);
+        publish(false, 102);
+        for (const auto rev : {103, 104}) {
+            const bool dictionary = rev % 2;
+            publish(dictionary, rev);
+            const auto* row = projector.find_instrument(1001);
+            require(row && row->signs == (fol || !dictionary ? 562 : 50) &&
+                            row->settlement_price == (fol || !dictionary ? "123" : "101") &&
+                            row->name == (fol || dictionary ? "dictionary" : "session") &&
+                            row->step_price_curr == (fol || dictionary ? "9" : "1"),
+                    "FOL field authority and legacy last-writer projection");
+        }
+    }
+}
+
 void test_future_terms() {
     using namespace moex::plaza2::private_state;
     const auto dec = parse_session_decimal;
@@ -426,6 +472,7 @@ void test_system_messages() {
 
 int main() {
     try {
+        test_fol_row_ownership();
         test_future_terms();
         test_system_messages();
         InitialScenario scenario;

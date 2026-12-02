@@ -188,7 +188,7 @@ void Plaza2PrivateStateBridge::require_full_order_log_refdata(bool required, std
     selected_.assign(selected.begin(), selected.end());
     committed_row_ = std::move(committed_row);
     require_matching_ = required;
-    projector_.enable_matching_map(required);
+    projector_.enable_full_order_log_refdata(required);
 }
 bool Plaza2PrivateStateBridge::full_order_log_definition_layout_known() const noexcept {
     return require_matching_ && std::ranges::all_of(definition_layout_known_, [](bool known) { return known; });

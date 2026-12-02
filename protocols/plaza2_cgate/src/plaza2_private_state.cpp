@@ -648,7 +648,7 @@ void reset_stream_watermarks(StreamHealthSnapshot& health) {
     health.periodic_snapshot_consistent = false;
 }
 
-bool consumed_private_table(TableCode table, bool matching_enabled) {
+bool consumed_private_table(TableCode table, bool fol_refdata) {
     using enum TableCode;
     switch (table) {
     case kFortsTradeReplMultilegOrdersLog:
@@ -664,7 +664,7 @@ bool consumed_private_table(TableCode table, bool matching_enabled) {
     case kFortsRefdataReplMultilegDict:
         return false;
     case kFortsRefdataReplInstr2matchingMap:
-        return matching_enabled;
+        return fol_refdata;
     default:
         return true;
     }
@@ -720,7 +720,7 @@ struct Plaza2PrivateStateProjector::Impl {
 
     StagedState staged;
     bool native_commit_phase{false};
-    bool matching_enabled{false};
+    bool fol_refdata{false};
     std::uint64_t refdata_revision{}, metadata_revision{};
     void metadata_changed(StreamCode code) {
         if (code == StreamCode::kFortsRefdataRepl || code == projection::kNoStreamCode)
@@ -1123,7 +1123,22 @@ struct Plaza2PrivateStateProjector::Impl {
             const auto has_status = instrument.has_current_status;
             const auto status = instrument.current_status;
             const auto status_epoch = instrument.current_status_session_epoch;
-            instrument = selected;
+            if (fol_refdata) {
+                // A staged next session can predate a newer dictionary row.
+                // Only replace the columns owned by the active session here.
+                instrument.sess_id = selected.sess_id;
+                instrument.state = selected.state;
+                instrument.current_session_state = selected.current_session_state;
+                instrument.current_session_member = selected.current_session_member;
+                instrument.base_contract_code = selected.base_contract_code;
+                instrument.signs = selected.signs;
+                instrument.settlement_price = selected.settlement_price;
+                instrument.trade_period_access = selected.trade_period_access;
+                instrument.future_session_terms = selected.future_session_terms;
+                instrument.definition_source_provenance = selected.definition_source_provenance;
+            } else {
+                instrument = selected;
+            }
             instrument.has_current_status = has_status;
             instrument.current_status = status;
             instrument.current_status_session_epoch = status_epoch;
@@ -1625,7 +1640,7 @@ struct Plaza2PrivateStateProjector::Impl {
 
     void clear_table_owned_state(TableCode table_code, std::int64_t clear_revision) {
         using enum TableCode;
-        if (!consumed_private_table(table_code, matching_enabled)) {
+        if (!consumed_private_table(table_code, fol_refdata)) {
             // Retain broad multileg loss diagnostics without retaining rows
             // or invalidating the declared regular-order execution baseline.
             if (table_code == kFortsTradeReplMultilegOrdersLog || table_code == kFortsTradeReplUserMultilegDeal) {
@@ -2447,22 +2462,25 @@ struct Plaza2PrivateStateProjector::Impl {
         instrument.isin = row.text(FieldCode::kFortsRefdataReplFutInstrumentsIsin);
         instrument.short_isin = row.text(FieldCode::kFortsRefdataReplFutInstrumentsShortIsin);
         instrument.name = row.text(FieldCode::kFortsRefdataReplFutInstrumentsName);
-        instrument.base_contract_code = row.text(FieldCode::kFortsRefdataReplFutInstrumentsBaseContractCode);
+
         instrument.inst_term = row.i32(FieldCode::kFortsRefdataReplFutInstrumentsInstTerm);
         instrument.roundto = row.i32(FieldCode::kFortsRefdataReplFutInstrumentsRoundto);
         instrument.lot_volume = row.i32(FieldCode::kFortsRefdataReplFutInstrumentsLotVolume);
         instrument.lot_volume_units = lot_volume_units(row, FieldCode::kFortsRefdataReplFutInstrumentsLotVolume,
                                                        FieldCode::kFortsRefdataReplFutInstrumentsXlotVolume);
         instrument.trade_mode_id = row.i32(FieldCode::kFortsRefdataReplFutInstrumentsTradeModeId);
-        instrument.signs = row.i32(FieldCode::kFortsRefdataReplFutInstrumentsSigns);
         instrument.is_spread = row.boolean(FieldCode::kFortsRefdataReplFutInstrumentsIsSpread);
         instrument.min_step = row.text(FieldCode::kFortsRefdataReplFutInstrumentsMinStep);
         instrument.step_price = row.text(FieldCode::kFortsRefdataReplFutInstrumentsStepPrice);
         instrument.step_price_curr = row.text(FieldCode::kFortsRefdataReplFutInstrumentsStepPriceCurr);
-        instrument.settlement_price = row.text(FieldCode::kFortsRefdataReplFutInstrumentsSettlementPrice);
         instrument.last_trade_date = row.i64(FieldCode::kFortsRefdataReplFutInstrumentsLastTradeDate);
         instrument.group_mask = row.i64(FieldCode::kFortsRefdataReplFutInstrumentsGroupMask);
-        instrument.trade_period_access = row.i64(FieldCode::kFortsRefdataReplFutInstrumentsTradePeriodAccess);
+        if (!fol_refdata) {
+            instrument.base_contract_code = row.text(FieldCode::kFortsRefdataReplFutInstrumentsBaseContractCode);
+            instrument.signs = row.i32(FieldCode::kFortsRefdataReplFutInstrumentsSigns);
+            instrument.settlement_price = row.text(FieldCode::kFortsRefdataReplFutInstrumentsSettlementPrice);
+            instrument.trade_period_access = row.i64(FieldCode::kFortsRefdataReplFutInstrumentsTradePeriodAccess);
+        }
         const auto lifenum = refdata_lifenum();
         instrument.definition_source_provenance = {.stream_code = StreamCode::kFortsRefdataRepl,
                                                    .table_code = TableCode::kFortsRefdataReplFutInstruments,
@@ -2500,22 +2518,29 @@ struct Plaza2PrivateStateProjector::Impl {
         instrument.current_status_refdata_bound = false;
         instrument.sess_id = sess_id;
         instrument.kind = InstrumentKind::kFuture;
-        instrument.isin = row.text(FieldCode::kFortsRefdataReplFutSessContentsIsin);
-        instrument.short_isin = row.text(FieldCode::kFortsRefdataReplFutSessContentsShortIsin);
-        instrument.name = row.text(FieldCode::kFortsRefdataReplFutSessContentsName);
+        // FOL resolves dictionary terms from fut_instruments and the day's
+        // signs, settlement and trading-period mask from fut_sess_contents.
+        if (!fol_refdata) {
+            instrument.isin = row.text(FieldCode::kFortsRefdataReplFutSessContentsIsin);
+            instrument.short_isin = row.text(FieldCode::kFortsRefdataReplFutSessContentsShortIsin);
+            instrument.name = row.text(FieldCode::kFortsRefdataReplFutSessContentsName);
+
+            instrument.inst_term = row.i32(FieldCode::kFortsRefdataReplFutSessContentsInstTerm);
+            instrument.roundto = row.i32(FieldCode::kFortsRefdataReplFutSessContentsRoundto);
+            instrument.lot_volume = row.i32(FieldCode::kFortsRefdataReplFutSessContentsLotVolume);
+            instrument.lot_volume_units = lot_volume_units(row, FieldCode::kFortsRefdataReplFutSessContentsLotVolume,
+                                                           FieldCode::kFortsRefdataReplFutSessContentsXlotVolume);
+            instrument.trade_mode_id = row.i32(FieldCode::kFortsRefdataReplFutSessContentsTradeModeId);
+            instrument.is_spread = row.boolean(FieldCode::kFortsRefdataReplFutSessContentsIsSpread);
+            instrument.min_step = row.text(FieldCode::kFortsRefdataReplFutSessContentsMinStep);
+            instrument.step_price = row.text(FieldCode::kFortsRefdataReplFutSessContentsStepPrice);
+            instrument.step_price_curr = row.text(FieldCode::kFortsRefdataReplFutSessContentsStepPriceCurr);
+            instrument.last_trade_date = row.i64(FieldCode::kFortsRefdataReplFutSessContentsLastTradeDate);
+            instrument.group_mask = row.i64(FieldCode::kFortsRefdataReplFutSessContentsGroupMask);
+        }
         instrument.base_contract_code = row.text(FieldCode::kFortsRefdataReplFutSessContentsBaseContractCode);
-        instrument.inst_term = row.i32(FieldCode::kFortsRefdataReplFutSessContentsInstTerm);
-        instrument.roundto = row.i32(FieldCode::kFortsRefdataReplFutSessContentsRoundto);
-        instrument.lot_volume = row.i32(FieldCode::kFortsRefdataReplFutSessContentsLotVolume);
-        instrument.lot_volume_units = lot_volume_units(row, FieldCode::kFortsRefdataReplFutSessContentsLotVolume,
-                                                       FieldCode::kFortsRefdataReplFutSessContentsXlotVolume);
-        instrument.trade_mode_id = row.i32(FieldCode::kFortsRefdataReplFutSessContentsTradeModeId);
         instrument.state = row.i32(FieldCode::kFortsRefdataReplFutSessContentsState);
         instrument.signs = row.i32(FieldCode::kFortsRefdataReplFutSessContentsSigns);
-        instrument.is_spread = row.boolean(FieldCode::kFortsRefdataReplFutSessContentsIsSpread);
-        instrument.min_step = row.text(FieldCode::kFortsRefdataReplFutSessContentsMinStep);
-        instrument.step_price = row.text(FieldCode::kFortsRefdataReplFutSessContentsStepPrice);
-        instrument.step_price_curr = row.text(FieldCode::kFortsRefdataReplFutSessContentsStepPriceCurr);
         instrument.settlement_price = row.text(FieldCode::kFortsRefdataReplFutSessContentsSettlementPrice);
         const auto lifenum = refdata_lifenum();
         instrument.definition_source_provenance = {.stream_code = StreamCode::kFortsRefdataRepl,
@@ -2523,8 +2548,6 @@ struct Plaza2PrivateStateProjector::Impl {
                                                    .repl_rev = event.signed_value,
                                                    .lifenum = lifenum.value_or(0),
                                                    .present = lifenum.has_value()};
-        instrument.last_trade_date = row.i64(FieldCode::kFortsRefdataReplFutSessContentsLastTradeDate);
-        instrument.group_mask = row.i64(FieldCode::kFortsRefdataReplFutSessContentsGroupMask);
         instrument.trade_period_access = row.i64(FieldCode::kFortsRefdataReplFutSessContentsTradePeriodAccess);
         instrument.current_session_member = row.i32(FieldCode::kFortsRefdataReplFutSessContentsReplAct) == 0;
         instrument.current_session_state = instrument.state;
@@ -2544,7 +2567,8 @@ struct Plaza2PrivateStateProjector::Impl {
                 .raw_limit_up = decimal(FieldCode::kFortsRefdataReplFutSessContentsLimitUp),
                 .raw_limit_down = decimal(FieldCode::kFortsRefdataReplFutSessContentsLimitDown),
                 .min_step = decimal(FieldCode::kFortsRefdataReplFutSessContentsMinStep),
-                .lot_volume_units = instrument.lot_volume_units,
+                .lot_volume_units = lot_volume_units(row, FieldCode::kFortsRefdataReplFutSessContentsLotVolume,
+                                                      FieldCode::kFortsRefdataReplFutSessContentsXlotVolume),
                 .repl_id = row.i64(FieldCode::kFortsRefdataReplFutSessContentsReplId),
                 .source = {.stream_code = StreamCode::kFortsRefdataRepl,
                            .table_code = TableCode::kFortsRefdataReplFutSessContents,
@@ -2682,11 +2706,11 @@ struct Plaza2PrivateStateProjector::Impl {
     }
 
     void apply_row(const projection::EventSpec& event, const RowReader& row) {
-        if (!consumed_private_table(event.table_code, matching_enabled)) {
+        if (!consumed_private_table(event.table_code, fol_refdata)) {
             staged.touched_streams.insert(event.stream_code);
             return;
         }
-        const auto service = generated::FieldsForTable(event.table_code, matching_enabled);
+        const auto service = generated::FieldsForTable(event.table_code, fol_refdata);
         if (service.size() < 3)
             return;
         const auto repl_id = row.i64(service[0].field_code);
@@ -3379,8 +3403,8 @@ void Plaza2PrivateStateProjector::on_transaction_commit(const projection::Scenar
     impl_->metadata_changed(event.stream_code);
 }
 
-void Plaza2PrivateStateProjector::enable_matching_map(bool enabled) {
-    impl_->matching_enabled = enabled;
+void Plaza2PrivateStateProjector::enable_full_order_log_refdata(bool enabled) {
+    impl_->fol_refdata = enabled;
 }
 std::uint64_t Plaza2PrivateStateProjector::refdata_revision() const noexcept {
     return impl_->refdata_revision;
