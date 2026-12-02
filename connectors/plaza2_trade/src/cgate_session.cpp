@@ -1019,7 +1019,8 @@ struct CgateSession::Impl {
             codes.push_back(s.stream_code);
         if (auto error = bridge.reset(codes); error)
             return error;
-        bridge.require_full_order_log_refdata(config.full_order_log_handler || config.full_order_log_partitioned);
+        bridge.require_full_order_log_refdata(config.full_order_log_handler || config.full_order_log_partitioned,
+                                              config.market_data_isin_ids, config.full_order_log_committed_refdata);
         if (auto error = bridge.begin_run(); error)
             return error;
         listeners.reserve(streams.size() + 3);
@@ -2212,6 +2213,11 @@ bool CgateSession::full_order_log_entry_ready(std::int64_t isin_id) const noexce
 }
 std::optional<std::int8_t> CgateSession::full_order_log_matching_id() const noexcept {
     return impl_->matching_id;
+}
+plaza2::cgate::FullOrderLogNativeRowPtr
+CgateSession::full_order_log_native_row(std::int64_t isin, std::int32_t sess_id,
+                                        const plaza2::private_state::SourceRowProvenance& source) const {
+    return impl_->bridge.native_row(isin, sess_id, source);
 }
 bool CgateSession::full_order_log_definition_layout_known() const noexcept {
     return impl_->bridge.full_order_log_definition_layout_known();

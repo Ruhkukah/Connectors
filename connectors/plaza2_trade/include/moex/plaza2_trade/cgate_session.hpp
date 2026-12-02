@@ -2,6 +2,7 @@
 
 #include "moex/plaza2/cgate/plaza2_aggr20_md.hpp"
 #include "moex/plaza2/cgate/plaza2_public_deals.hpp"
+#include "moex/plaza2/cgate/plaza2_full_order_log_refdata.hpp"
 #include "moex/plaza2/cgate/plaza2_credential_provider.hpp"
 #include "moex/plaza2/cgate/plaza2_private_state.hpp"
 #include "moex/plaza2/cgate/plaza2_runtime.hpp"
@@ -133,6 +134,7 @@ struct CgateSessionConfig {
     // Local conservative cap; configure from the provisioned login limit, not a claimed exchange default.
     std::uint32_t publisher_messages_per_second{30};
     PublisherRateOwner publisher_rate_owner{PublisherRateOwner::Session};
+    std::function<void(const plaza2::cgate::FullOrderLogNativeRow&, std::uint64_t)> full_order_log_committed_refdata;
     std::function<void(std::string_view, std::string_view)> event_log;
     std::function<void(const plaza2::cgate::Plaza2ListenerEvent&)> listener_event_log;
     std::function<std::uint64_t()> publisher_now_ms; // Empty uses steady_clock; injectable for offline boundary tests.
@@ -239,6 +241,9 @@ class CgateSession final {
     [[nodiscard]] plaza2::cgate::Plaza2PublicDealsSnapshot
     public_deals_snapshot(std::uint64_t after_sequence = 0) const;
     [[nodiscard]] std::optional<std::int8_t> full_order_log_matching_id() const noexcept;
+    [[nodiscard]] plaza2::cgate::FullOrderLogNativeRowPtr
+    full_order_log_native_row(std::int64_t isin, std::int32_t sess_id,
+                              const plaza2::private_state::SourceRowProvenance& source) const;
     [[nodiscard]] bool full_order_log_definition_layout_known() const noexcept;
     [[nodiscard]] std::uint64_t market_data_metadata_revision() const noexcept;
     [[nodiscard]] std::string full_order_log_auxiliary_status() const;

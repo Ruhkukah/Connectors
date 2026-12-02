@@ -43,6 +43,7 @@ class FullOrderLogCapture final : public Plaza2ListenerEventHandler {
     // Same owner thread, additional restricted public DEALS recorder tap.
     Plaza2Error record(const Plaza2ListenerEvent& event);
     void record_error(generated::StreamCode stream, const Plaza2Error& error) noexcept;
+    void record_native_refdata(const FullOrderLogNativeRow& row, std::uint64_t life) noexcept;
     void record_refdata(const FullOrderLogRefdataValue& value);
     void poll();
     // Call only after the host has stopped. A missing end record is an incomplete capture.

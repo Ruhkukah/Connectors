@@ -18,6 +18,67 @@ struct IgnoreRows final : Plaza2ListenerEventHandler {
     }
 };
 
+static void require_committed_native_refdata() {
+    using enum generated::TableCode;
+    constexpr auto table_code = kFortsRefdataReplFutSessContents;
+    constexpr auto stream = generated::StreamCode::kFortsRefdataRepl;
+    using K = Plaza2ListenerEventKind;
+    private_state::Plaza2PrivateStateProjector projector;
+    Plaza2PrivateStateBridge bridge(projector);
+    std::vector<std::int64_t> revisions;
+    bridge.require_full_order_log_refdata(true, std::array<std::int64_t, 1>{111}, [&](const auto& row, auto life) {
+        require(life == 12, "native row committed in its generation");
+        revisions.push_back(row.repl_rev);
+    });
+    require(!bridge.reset(std::array{stream}) && !bridge.begin_run(), "native row bridge");
+    const auto event = [&](K kind, std::uint64_t number = 0) {
+        require(!bridge.on_plaza2_listener_event({.kind = kind, .stream_code = stream, .unsigned_value = number}),
+                "native row control");
+    };
+    event(K::LifeNum, 12);
+    Plaza2RawTableBinding t{.name = "fut_sess_contents",
+                            .fields = {{"replID", "i8", 0, 8, 0},
+                                       {"replRev", "i8", 8, 8, 1},
+                                       {"replAct", "i8", 16, 8, 2},
+                                       {"sess_id", "i4", 24, 4, 3},
+                                       {"isin_id", "i4", 28, 4, 4},
+                                       {"sort_order", "i4", 32, 4, 5}},
+                            .row_size = 36};
+    const auto data = [&](std::int64_t rev, int isin) {
+        std::array<std::byte, 36> payload{};
+        const auto put = [&](auto value, auto at) { std::memcpy(payload.data() + at, &value, sizeof value); };
+        put(std::int64_t{13}, 0);
+        put(rev, 8);
+        put(std::int32_t{100}, 24);
+        put(std::int32_t{isin}, 28);
+        put(std::int32_t{31}, 32);
+        require(!bridge.on_plaza2_listener_event({.kind = K::StreamData,
+                                                  .stream_code = stream,
+                                                  .table_code = table_code,
+                                                  .raw_payload = payload,
+                                                  .signed_value = rev,
+                                                  .raw_table = &t}),
+                "admit selected REFDATA row");
+    };
+    const private_state::SourceRowProvenance source{stream, table_code, 2, 12, true};
+    event(K::TransactionBegin);
+    data(1, 111);
+    data(2, 111);
+    data(3, 222);
+    require(revisions.empty() && !bridge.native_row(111, 100, source), "uncommitted source bytes stay private");
+    event(K::TransactionCommit);
+    auto committed = bridge.native_row(111, 100, source);
+    require(revisions == std::vector<std::int64_t>{1, 2} && committed && !bridge.native_row(111, 101, source) &&
+                !bridge.native_row(222, 100, source),
+            "all selected rows emitted at commit and lookup bound to current source");
+    require(encode_full_order_log_native_row(*committed).find("sort_order:i4:0:1f000000") != std::string::npos,
+            "source bytes outlive the native callback");
+    event(K::TransactionBegin);
+    data(4, 111);
+    event(K::Close);
+    require(revisions.size() == 2 && !bridge.native_row(111, 100, source),
+            "close discards pending and current native proof");
+}
 static void require_full_order_log_layout_coverage() {
     using enum generated::TableCode;
     std::vector<Plaza2RawTableBinding> tables;
@@ -49,6 +110,19 @@ static void require_full_order_log_layout_coverage() {
     for (const auto& field : test::spectra912_future_session_schema())
         modern.fields.push_back({.name = std::string(field.field_name), .type_token = std::string(field.type_token)});
     require(full_order_log_definition_table_layout_known(modern), "reviewed full 9.12 future-session layout is known");
+    auto captured_session = modern;
+    captured_session.fields.push_back({.name = "old_step_price", .type_token = "d16.5"});
+    captured_session.fields.push_back({.name = "sort_order", .type_token = "i4"});
+    auto captured_instrument = *std::ranges::find(tables, "fut_instruments", &Plaza2RawTableBinding::name);
+    std::erase_if(captured_instrument.fields, [](const auto& field) { return field.name == "settlement_price_open"; });
+    captured_instrument.fields.push_back({.name = "xlot_volume", .type_token = "d16.8"});
+    require(captured_session.fields.size() == 50 && captured_instrument.fields.size() == 33 &&
+                full_order_log_definition_table_layout_known(captured_session) &&
+                full_order_log_definition_table_layout_known(captured_instrument),
+            "both negotiated 9.12 server variants");
+    captured_session.fields.back().type_token = "i8";
+    require(!full_order_log_definition_table_layout_known(captured_session),
+            "one changed unprojected 9.12 type stays unknown");
     private_state::Plaza2PrivateStateProjector projector;
     Plaza2PrivateStateBridge bridge(projector);
     const std::array streams{generated::StreamCode::kFortsRefdataRepl, generated::StreamCode::kFortsSessionstateRepl,
@@ -386,6 +460,7 @@ int main(int argc, char** argv) {
     try {
         require(argc == 2, "fake runtime path required");
         require_full_order_log_layout_coverage();
+        require_committed_native_refdata();
         const auto captured_fields = require_captured_schema_subset();
         const auto legacy = test::server_schema_fields(generated::TableCode::kFortsRefdataReplFutSessContents);
         const auto updated = test::spectra912_future_session_schema();

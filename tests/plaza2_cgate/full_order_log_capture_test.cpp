@@ -25,6 +25,63 @@ static auto bytes(const fs::path& p) {
     std::ifstream f(p, std::ios::binary);
     return std::vector<char>(std::istreambuf_iterator<char>(f), {});
 }
+// Synthetic server-only column and field padding; no generated field codes are supplied.
+static FullOrderLogNativeRowPtr native_fixture(int rev = 1, int order = 8, char padding = 'a', bool null_order = false,
+                                               int isin = 11, int limit = 5) {
+    using namespace moex::plaza2;
+    Plaza2RawTableBinding t{.name = "fut_sess_contents",
+                            .fields = {{"replID", "i8", 0, 8, 0},
+                                       {"replRev", "i8", 8, 8, 1},
+                                       {"replAct", "i8", 16, 8, 2},
+                                       {"sess_id", "i4", 24, 4, 3},
+                                       {"isin_id", "i4", 28, 4, 4},
+                                       {"name", "c4", 32, 5, 5},
+                                       {"sort_order", "i4", 40, 4, 6},
+                                       {"time", "t", 44, 10, 7},
+                                       {"limit_up", "i4", 56, 4, 8}},
+                            .row_size = 60};
+    std::array<std::byte, 60> bytes{};
+    auto put = [&](auto value, auto at) { std::memcpy(bytes.data() + at, &value, sizeof(value)); };
+    put(std::int64_t{34}, 0);
+    put(std::int64_t{rev}, 8);
+    put(std::int32_t{321}, 24);
+    put(std::int32_t{isin}, 28);
+    put('X', 32);
+    put(padding, 35);
+    put(padding, 38);
+    put(std::int32_t{order}, 40);
+    put(padding, 51);
+    put(std::int32_t{limit}, 56);
+    std::array<std::uint8_t, 9> nulls{};
+    nulls[6] = null_order;
+    const std::array<std::int64_t, 1> selected{11};
+    return full_order_log_native_row({.kind = Kind::StreamData,
+                                      .stream_code = generated::StreamCode::kFortsRefdataRepl,
+                                      .table_code = generated::TableCode::kFortsRefdataReplFutSessContents,
+                                      .raw_payload = bytes,
+                                      .raw_nulls = nulls,
+                                      .raw_table = &t},
+                                     selected);
+}
+static void test_native_refdata_digest() {
+    auto base = native_fixture(), republish = native_fixture(2, 8, 'b', false, 11, 6), changed = native_fixture(2, 9);
+    require(base && !native_fixture(1, 8, 'a', false, 12), "selected raw row only");
+    require(base->columns.size() == 9 && base->fixed_sha256 == republish->fixed_sha256 &&
+                encode_full_order_log_native_row(*base) != encode_full_order_log_native_row(*republish),
+            "replRev, limit, tail bytes, struct/alignment padding do not change fixed digest; raw fields stay exact");
+    require(changed->fixed_sha256 != base->fixed_sha256 &&
+                native_fixture(1, 8, 'a', true)->fixed_sha256 != base->fixed_sha256,
+            "unprojected sort_order and null flag are fixed proof");
+    auto text = encode_full_order_log_native_row(*base);
+    require(encode_full_order_log_native_row(
+                *decode_full_order_log_native_row(base->table, text, base->fixed_sha256)) == text,
+            "V3 native column bytes round trip");
+    require(refused([&] { (void)decode_full_order_log_native_row(base->table, text, changed->fixed_sha256); }),
+            "V3 reader recomputes fixed digest");
+    require(full_order_log_changed_columns({.future_sess_contents_row = base}, {.future_sess_contents_row = changed})
+                    .find("fut_sess_contents.sort_order=i4:08000000->i4:09000000") != std::string::npos,
+            "changed column log preserves name and exact values");
+}
 static void test_complete_refdata_terms() {
     namespace ps = moex::plaza2::private_state;
     namespace g = moex::plaza2::generated;
@@ -124,18 +181,22 @@ static void test_complete_refdata_terms() {
     const auto encoded = serialize_full_order_log_refdata_row(row);
     const auto decoded = parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeader) + encoded);
     require(decoded.size() == 1 && static_cast<const FullOrderLogRefdataValue&>(decoded[0]) == row,
-            "V2 preserves every projected instrument/session term, optional, source and exact raw string byte");
-    auto malformed = encoded;
-    malformed.erase(malformed.size() - 2, 1);
-    require(refused([&] { (void)parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeader) + malformed); }),
+            "V3 preserves every projected term, optional, source and exact raw string byte");
+    const auto v2 = encoded.substr(0, encoded.find("\t\t\t\t\tmetadata\n"));
+    require(v2 != encoded && parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeaderV2) + v2 + '\n')[0]
+                                     .definition_identity == identity,
+            "V2 remains readable without native proof");
+    auto malformed = v2.substr(0, v2.size() - 1);
+    require(refused([&] {
+                (void)parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeaderV2) + malformed + '\n');
+            }),
             "V2 refuses a truncated complete-terms payload");
-    const auto last = encoded.rfind('\t');
     const auto legacy =
-        parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeaderV1) + encoded.substr(0, last) + '\n');
+        parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeaderV1) + v2.substr(0, v2.rfind('\t')) + '\n');
     require(legacy.size() == 1 && legacy[0].available && !legacy[0].definition_identity.complete &&
                 !legacy[0].definition_identity.instrument && !legacy[0].definition_identity.session &&
                 legacy[0].session_source == row.session_source,
-            "V1 remains readable with original identity, but omitted complete terms are never invented");
+            "V1 remains readable without inferred omitted terms");
     auto unknown = row;
     unknown.definition_identity.complete = false;
     unknown.definition_identity.instrument->future_session_terms->lot_volume_units.reset();
@@ -145,7 +206,7 @@ static void test_complete_refdata_terms() {
                 !missing[0].definition_identity.instrument->future_session_terms->lot_volume_units,
             "unknown order-relevant terms survive the companion as unknown");
     auto false_claim = serialize_full_order_log_refdata_row(unknown);
-    false_claim[false_claim.size() - 2] = '1'; // Fixed payload's final complete marker: 00 -> 01.
+    false_claim[false_claim.find("\t\t\t\t\tmetadata\n") - 1] = '1'; // Fixed payload's final complete marker: 00 -> 01.
     require(refused([&] { (void)parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeader) + false_claim); }),
             "missing required terms cannot be relabelled complete in a V2 sidecar");
 }
@@ -374,6 +435,8 @@ static void test_refdata_join(const fs::path& root, FullOrderLogCaptureOptions o
                               true},
         .session_source = {g::StreamCode::kFortsRefdataRepl, g::TableCode::kFortsRefdataReplSession, 50, 7, true},
     };
+    capture.record_native_refdata(*native_fixture(1), 7);
+    capture.record_native_refdata(*native_fixture(2, 9), 7);
     capture.record_refdata(first);
     const auto emit = [&](Plaza2ListenerEvent event) {
         event.stream_code = kFullOrderLogStreamCode;
@@ -616,6 +679,7 @@ int main() {
     try {
         test_snapshot_admission_capture();
         test_complete_refdata_terms();
+        test_native_refdata_digest();
         const auto root = fs::temp_directory_path() / ("fol_capture_" + std::to_string(::getpid()));
         require(fs::create_directory(root), "unique capture test root");
         const auto schema = tables();

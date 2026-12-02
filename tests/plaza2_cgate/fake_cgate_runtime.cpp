@@ -1133,6 +1133,9 @@ std::vector<FakeMessageScript> script_for_stream(StreamCode stream_code) {
             if (row.table_code == TableCode::kFortsRefdataReplInstr2matchingMap) {
                 row.fields.push_back({.field_code = kFortsRefdataReplInstr2matchingMapReplId, .signed_value = 3});
                 row.fields.push_back({.field_code = kFortsRefdataReplInstr2matchingMapReplRev, .signed_value = 3});
+            } else if (row.table_code == TableCode::kFortsRefdataReplFutInstruments) {
+                row.fields.push_back({.field_code = kFortsRefdataReplFutInstrumentsReplId, .signed_value = 2001});
+                row.fields.push_back({.field_code = kFortsRefdataReplFutInstrumentsReplRev, .signed_value = row.rev});
             }
         script.push_back(
             {.table_code = TableCode::kFortsRefdataReplFutVcb,

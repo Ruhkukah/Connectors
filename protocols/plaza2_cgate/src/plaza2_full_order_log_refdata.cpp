@@ -229,6 +229,10 @@ template <typename T> T integer(std::string_view text) {
 
 std::string serialize_full_order_log_refdata_row(const FullOrderLogRefdataRow& row) {
     validate(row);
+    const auto columns = [](const FullOrderLogNativeRowPtr& row, std::string_view digest) {
+        require(row ? row->fixed_sha256 == digest : digest.empty());
+        return row ? encode_full_order_log_native_row(*row) + '\t' + row->fixed_sha256 : std::string("\t");
+    };
     return std::to_string(row.effective_after_sequence) + '\t' + std::to_string(row.effective_utc_ns) + '\t' +
            std::to_string(row.effective_monotonic_ns) + '\t' + std::to_string(row.isin_id) + '\t' +
            (row.available ? "1" : "0") + '\t' + row.isin + '\t' + row.short_code + '\t' + row.min_step + '\t' +
@@ -236,22 +240,35 @@ std::string serialize_full_order_log_refdata_row(const FullOrderLogRefdataRow& r
            std::to_string(static_cast<std::uint32_t>(row.instrument_source.table_code)) + '\t' +
            std::to_string(row.instrument_source.repl_rev) + '\t' + std::to_string(row.instrument_source.lifenum) +
            '\t' + std::to_string(row.session_source.repl_rev) + '\t' + std::to_string(row.session_source.lifenum) +
-           '\t' + full_terms(row) + '\n';
+           '\t' + full_terms(row) + '\t' +
+           columns(row.definition_identity.future_instruments_row,
+                   row.definition_identity.future_instruments_fixed_sha256) +
+           '\t' +
+           columns(row.definition_identity.future_sess_contents_row,
+                   row.definition_identity.future_sess_contents_fixed_sha256) +
+           "\tmetadata\n";
 }
 
-std::vector<FullOrderLogRefdataRow> parse_full_order_log_refdata(std::string_view contents) {
-    const bool v2 = contents.starts_with(kFullOrderLogRefdataHeader);
+std::vector<FullOrderLogRefdataRow> parse_full_order_log_refdata(std::string_view contents,
+                                                                 std::span<const std::int32_t> selected,
+                                                                 std::uint64_t end_sequence) {
+    const bool v3 = contents.starts_with(kFullOrderLogRefdataHeader);
+    const bool v2 = contents.starts_with(kFullOrderLogRefdataHeaderV2);
     require(contents.size() <= kFullOrderLogRefdataMaxBytes &&
-            (v2 || contents.starts_with(kFullOrderLogRefdataHeaderV1)));
-    contents.remove_prefix(v2 ? kFullOrderLogRefdataHeader.size() : kFullOrderLogRefdataHeaderV1.size());
+            (v3 || v2 || contents.starts_with(kFullOrderLogRefdataHeaderV1)));
+    contents.remove_prefix(v3   ? kFullOrderLogRefdataHeader.size()
+                           : v2 ? kFullOrderLogRefdataHeaderV2.size()
+                                : kFullOrderLogRefdataHeaderV1.size());
     std::vector<FullOrderLogRefdataRow> rows;
+    bool has_witness{};
+    std::uint64_t previous_sequence{}, previous_mono{};
     while (!contents.empty()) {
         const auto nl = contents.find('\n');
         require(nl != std::string_view::npos);
         auto line = contents.substr(0, nl);
         contents.remove_prefix(nl + 1);
-        std::array<std::string_view, 16> fields;
-        const auto count = v2 ? 16u : 15u;
+        std::array<std::string_view, 21> fields;
+        const auto count = v3 ? 21u : v2 ? 16u : 15u;
         for (std::size_t i = 0; i < count - 1; ++i) {
             const auto sep = line.find('\t');
             require(sep != std::string_view::npos);
@@ -265,6 +282,11 @@ std::vector<FullOrderLogRefdataRow> parse_full_order_log_refdata(std::string_vie
         row.effective_utc_ns = integer<std::uint64_t>(fields[1]);
         row.effective_monotonic_ns = integer<std::uint64_t>(fields[2]);
         row.isin_id = integer<std::int32_t>(fields[3]);
+        require(row.effective_after_sequence < end_sequence && row.effective_after_sequence >= previous_sequence &&
+                row.effective_monotonic_ns >= previous_mono &&
+                (selected.empty() || std::ranges::find(selected, row.isin_id) != selected.end()));
+        previous_sequence = row.effective_after_sequence;
+        previous_mono = row.effective_monotonic_ns;
         row.available = fields[4] == "1";
         row.isin = fields[5];
         row.short_code = fields[6];
@@ -277,20 +299,53 @@ std::vector<FullOrderLogRefdataRow> parse_full_order_log_refdata(std::string_vie
         const auto terms_life = integer<std::uint64_t>(fields[12]);
         const auto day_rev = integer<std::int64_t>(fields[13]);
         const auto day_life = integer<std::uint64_t>(fields[14]);
+        if (v3) {
+            auto& id = row.definition_identity;
+            id.future_instruments_row = decode_full_order_log_native_row("fut_instruments", fields[16], fields[17]);
+            id.future_sess_contents_row = decode_full_order_log_native_row("fut_sess_contents", fields[18], fields[19]);
+            id.future_instruments_fixed_sha256 = fields[17];
+            id.future_sess_contents_fixed_sha256 = fields[19];
+            if (fields[20] == "native") {
+                const auto& a = id.future_instruments_row;
+                const auto& b = id.future_sess_contents_row;
+                require(bool(a) != bool(b));
+                const auto& raw = a ? *a : *b;
+                require(row.effective_utc_ns && row.effective_monotonic_ns && row.isin_id == raw.isin_id &&
+                        !row.available && row.isin.empty() && row.short_code.empty() && row.min_step.empty() &&
+                        !row.decimals && row.sess_id == raw.sess_id && terms_rev == raw.repl_rev && !day_rev &&
+                        !day_life && fields[15].empty() &&
+                        table == (a ? TableCode::kFortsRefdataReplFutInstruments
+                                    : TableCode::kFortsRefdataReplFutSessContents));
+                has_witness = true;
+                continue; // An evidence row never creates, withdraws or extends a metadata interval.
+            }
+            require(fields[20] == "metadata");
+        }
         if (row.available) {
             row.instrument_source = {refdata, table, terms_rev, terms_life, true};
             row.session_source = {refdata, session, day_rev, day_life, true};
         } else {
             require(table == TableCode{} && !terms_rev && !terms_life && !day_rev && !day_life);
         }
-        if (v2)
+        if (v2 || v3)
             read_full_terms(row, fields[15]);
+        if (v3) {
+            const auto validate_native = [&](const FullOrderLogNativeRowPtr& raw, const auto& source, TableCode code) {
+                if (raw)
+                    require(row.available && raw->isin_id == row.isin_id && raw->repl_act == 0 && raw->repl_id > 0 &&
+                            raw->repl_rev == source.repl_rev && source.present && source.table_code == code &&
+                            source.stream_code == refdata && source.lifenum == day_life && day_life &&
+                            (code != TableCode::kFortsRefdataReplFutSessContents || raw->sess_id == row.sess_id));
+            };
+            validate_native(row.definition_identity.future_instruments_row, row.future_instruments_source,
+                            TableCode::kFortsRefdataReplFutInstruments);
+            validate_native(row.definition_identity.future_sess_contents_row, row.future_sess_contents_source,
+                            TableCode::kFortsRefdataReplFutSessContents);
+        }
         validate(row);
-        require(rows.empty() || (row.effective_after_sequence >= rows.back().effective_after_sequence &&
-                                 row.effective_monotonic_ns >= rows.back().effective_monotonic_ns));
         rows.push_back(std::move(row));
     }
-    require(!rows.empty());
+    require(!rows.empty() || has_witness);
     return rows;
 }
 

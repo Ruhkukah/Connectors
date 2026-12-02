@@ -318,6 +318,14 @@ ConnectorHostMarketDataSnapshot project_connector_market_data(const plaza2_trade
             identity.instrument = *target;
         if (const auto* session = data.find_session(out.target_session_id))
             identity.session = *session;
+        identity.future_instruments_row =
+            host.full_order_log_native_row(isin_id, out.target_session_id, out.future_instruments_provenance);
+        identity.future_sess_contents_row =
+            host.full_order_log_native_row(isin_id, out.target_session_id, out.future_sess_contents_provenance);
+        if (identity.future_instruments_row)
+            identity.future_instruments_fixed_sha256 = identity.future_instruments_row->fixed_sha256;
+        if (identity.future_sess_contents_row)
+            identity.future_sess_contents_fixed_sha256 = identity.future_sess_contents_row->fixed_sha256;
         identity.matching_id = host.full_order_log_matching_id().value_or(0);
         identity.session_status_lifenum = data.stream_lifenum(StreamCode::kFortsSessionstateRepl).value_or(0);
         identity.instrument_status_lifenum = data.stream_lifenum(StreamCode::kFortsInstrumentstateRepl).value_or(0);

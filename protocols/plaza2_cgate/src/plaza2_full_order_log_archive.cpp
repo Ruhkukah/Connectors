@@ -298,11 +298,8 @@ read_full_order_log_capture(const std::filesystem::path& directory,
         }
     }
     if (!result.refdata_sha256.empty()) {
-        const auto rows = parse_full_order_log_refdata(read_pinned_refdata(directory, result.refdata_sha256));
-        for (const auto& row : rows)
-            require(std::ranges::binary_search(result.isins, row.isin_id) && row.effective_after_sequence > 0 &&
-                        row.effective_after_sequence < result.last_good_sequence,
-                    "capture REFDATA sidecar references an invalid instrument or capture sequence");
+        (void)parse_full_order_log_refdata(read_pinned_refdata(directory, result.refdata_sha256), result.isins,
+                                           result.last_good_sequence);
     } else if (ended) {
         require(!std::filesystem::exists(std::filesystem::symlink_status(directory / kFullOrderLogRefdataFilename)),
                 "capture has an unpinned REFDATA sidecar");

@@ -204,6 +204,9 @@ inline int full_order_log_operator(int argc, char** argv,
         if (!capture_flags.options.directory.empty()) {
             capture = std::make_unique<cg::FullOrderLogCapture>(capture_flags.options, config.isin_ids, *book);
             refdata = std::make_unique<FullOrderLogRefdataTap>(book->instruments());
+            session.full_order_log_committed_refdata = [&](const auto& row, auto life) {
+                capture->record_native_refdata(row, life);
+            };
             const auto previous = session.listener_event_log;
             session.listener_event_log = [&, previous](const auto& event) {
                 if (previous)

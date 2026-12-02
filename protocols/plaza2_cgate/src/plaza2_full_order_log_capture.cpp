@@ -244,7 +244,7 @@ struct FullOrderLogCapture::Impl {
         worker.join();
     }
     void space() {
-        struct statvfs s {};
+        struct statvfs s{};
         if (::fstatvfs(directory_fd, &s) || static_cast<long double>(s.f_bavail) * s.f_frsize < options.min_free_bytes)
             throw std::runtime_error("FullOrderLog capture free-space limit");
     }
@@ -267,6 +267,15 @@ struct FullOrderLogCapture::Impl {
             stored.fetch_add(n, std::memory_order_relaxed);
             segment_size += n;
         }
+    }
+    void append_refdata(const std::string& line) {
+        const auto header_bytes = refdata.empty() ? kFullOrderLogRefdataHeader.size() : 0;
+        const auto bytes = header_bytes + line.size();
+        require(bytes <= kFullOrderLogRefdataMaxBytes - refdata.size(), "FullOrderLog REFDATA sidecar limit");
+        reserve_disk_bytes(bytes);
+        if (header_bytes)
+            refdata = kFullOrderLogRefdataHeader;
+        refdata += line;
     }
     std::string write_refdata() {
         if (refdata.empty())
@@ -483,6 +492,25 @@ void FullOrderLogCapture::poll() {
         }
     }
 }
+void FullOrderLogCapture::record_native_refdata(const FullOrderLogNativeRow& row, std::uint64_t life) noexcept {
+    auto& p = *impl_;
+    try {
+        p.check();
+        require(!p.finished && std::binary_search(p.isins.begin(), p.isins.end(), row.isin_id),
+                "native REFDATA outside selected FullOrderLog capture");
+        const bool session = row.table == "fut_sess_contents";
+        const auto code = session ? generated::TableCode::kFortsRefdataReplFutSessContents
+                                  : generated::TableCode::kFortsRefdataReplFutInstruments;
+        const auto columns = encode_full_order_log_native_row(row) + '\t' + row.fixed_sha256;
+        p.append_refdata(std::to_string(p.sequence) + '\t' + std::to_string(utc_ns()) + '\t' +
+                         std::to_string(mono_ns()) + '\t' + std::to_string(row.isin_id) + "\t0\t\t\t\t\t" +
+                         std::to_string(row.sess_id) + '\t' + std::to_string(static_cast<std::uint32_t>(code)) + '\t' +
+                         std::to_string(row.repl_rev) + '\t' + std::to_string(life) + "\t0\t0\t\t" +
+                         (session ? "\t\t" + columns : columns + "\t\t") + "\tnative\n");
+    } catch (const std::exception& e) {
+        p.fail(e.what()); // Existing owner poll handles the failed capture and writer drain.
+    }
+}
 void FullOrderLogCapture::record_refdata(const FullOrderLogRefdataValue& value) {
     auto& p = *impl_;
     try {
@@ -494,13 +522,7 @@ void FullOrderLogCapture::record_refdata(const FullOrderLogRefdataValue& value) 
             return;
         const FullOrderLogRefdataRow row{value, p.sequence, utc_ns(), mono_ns()};
         const auto line = serialize_full_order_log_refdata_row(row);
-        const auto header_bytes = p.refdata.empty() ? kFullOrderLogRefdataHeader.size() : 0;
-        const auto bytes = header_bytes + line.size();
-        require(bytes <= kFullOrderLogRefdataMaxBytes - p.refdata.size(), "FullOrderLog REFDATA sidecar limit");
-        p.reserve_disk_bytes(bytes);
-        if (header_bytes)
-            p.refdata = kFullOrderLogRefdataHeader;
-        p.refdata += line;
+        p.append_refdata(line);
         p.last_refdata.insert_or_assign(value.isin_id, value);
     } catch (const std::exception& e) {
         p.fail(e.what());

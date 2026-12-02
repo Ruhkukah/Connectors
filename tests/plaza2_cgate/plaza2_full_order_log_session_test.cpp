@@ -334,6 +334,7 @@ int main(int argc, char** argv) {
                       .table_code = generated::TableCode::kFortsRefdataReplFutSessContents,
                       .revision = 51,
                       .fields = {{.field_code = kFortsRefdataReplFutSessContentsReplId, .signed_value = 50003},
+                                 {.field_code = kFortsRefdataReplFutSessContentsReplRev, .signed_value = 51},
                                  {.field_code = kFortsRefdataReplFutSessContentsIsinId, .signed_value = 1001},
                                  {.field_code = kFortsRefdataReplFutSessContentsSessId, .signed_value = 322},
                                  {.field_code = kFortsRefdataReplFutSessContentsBaseContractCode,

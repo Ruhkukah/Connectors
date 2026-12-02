@@ -163,6 +163,10 @@ int main(int argc, char** argv) {
         transport.event_log = [](std::string_view event, std::string_view detail) {
             std::cerr << event << ' ' << detail << '\n';
         };
+        if (capture)
+            transport.full_order_log_committed_refdata = [&](const auto& row, auto life) {
+                capture->record_native_refdata(row, life);
+            };
         transport.listener_event_log = [&](const cg::Plaza2ListenerEvent& event) {
             if (event.stream_code == cg::kFullOrderLogStreamCode && book.should_log_listener_event(event))
                 moex::connector_host::log_full_order_log_listener_event(std::cerr, event);

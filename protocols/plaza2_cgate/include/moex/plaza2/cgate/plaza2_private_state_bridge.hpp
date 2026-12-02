@@ -5,6 +5,9 @@
 
 #include <cstdint>
 #include <array>
+#include <map>
+#include <functional>
+#include "moex/plaza2/cgate/plaza2_full_order_log_refdata.hpp"
 #include <memory>
 #include <span>
 #include <string>
@@ -25,7 +28,11 @@ class Plaza2PrivateStateBridge final : public Plaza2ListenerEventHandler {
     explicit Plaza2PrivateStateBridge(private_state::Plaza2PrivateStateProjector& projector);
 
     [[nodiscard]] Plaza2Error reset(std::span<const generated::StreamCode> streams);
-    void require_full_order_log_refdata(bool required);
+    using NativeRowSink = std::function<void(const FullOrderLogNativeRow&, std::uint64_t)>;
+    void require_full_order_log_refdata(bool required, std::span<const std::int64_t> selected = {},
+                                        NativeRowSink committed_row = {});
+    [[nodiscard]] FullOrderLogNativeRowPtr native_row(std::int64_t isin, std::int32_t sess_id,
+                                                      const private_state::SourceRowProvenance& source) const;
     [[nodiscard]] bool full_order_log_definition_layout_known() const noexcept;
     [[nodiscard]] Plaza2Error begin_run();
     [[nodiscard]] Plaza2Error end_run();
@@ -82,6 +89,11 @@ class Plaza2PrivateStateBridge final : public Plaza2ListenerEventHandler {
     std::vector<projection::FieldValueSpec> field_storage_;
     std::string last_resync_reason_;
     std::string callback_error_;
+    std::vector<std::int64_t> selected_;
+    NativeRowSink committed_row_;
+    std::vector<FullOrderLogNativeRowPtr> pending_native_rows_;
+    std::map<std::tuple<std::int64_t, generated::TableCode, std::int64_t>, FullOrderLogNativeRowPtr> native_rows_;
+    std::uint64_t native_life_{};
     bool require_matching_{};
     std::array<bool, 3> definition_layout_known_{};
 };
