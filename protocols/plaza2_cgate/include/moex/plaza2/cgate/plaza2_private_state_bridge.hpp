@@ -18,6 +18,7 @@ namespace moex::plaza2::cgate {
 
 // Exact reviewed 9.9/9.12 column inventory. Unknown columns disable only
 // the FOL provenance exception; they do not relax runtime validation.
+[[nodiscard]] std::string full_order_log_layout_sha256(const Plaza2RawTableBinding& table);
 [[nodiscard]] bool full_order_log_definition_table_layout_known(const Plaza2RawTableBinding& table);
 
 // Shared adapter from CGate listener callbacks to the private-state projector.
@@ -92,7 +93,8 @@ class Plaza2PrivateStateBridge final : public Plaza2ListenerEventHandler {
     std::vector<std::int64_t> selected_;
     NativeRowSink committed_row_;
     std::vector<FullOrderLogNativeRowPtr> pending_native_rows_;
-    std::map<std::tuple<std::int64_t, generated::TableCode, std::int64_t>, FullOrderLogNativeRowPtr> native_rows_;
+    FullOrderLogNativeRows native_rows_;
+    std::optional<FullOrderLogNativeRows> staged_native_rows_;
     std::uint64_t native_life_{};
     bool require_matching_{};
     std::array<bool, 3> definition_layout_known_{};

@@ -1,4 +1,5 @@
 #include "full_order_log_test_support.hpp"
+#include "fixtures/server_schema.hpp"
 #include "moex/plaza2/cgate/plaza2_full_order_log_backfill.hpp"
 #include "moex/plaza2/cgate/plaza2_full_order_log_capture.hpp"
 #include "moex/plaza2/cgate/plaza2_full_order_log_refdata.hpp"
@@ -73,6 +74,13 @@ static void test_native_refdata_digest() {
                 native_fixture(1, 8, 'a', true)->fixed_sha256 != base->fixed_sha256,
             "unprojected sort_order and null flag are fixed proof");
     auto text = encode_full_order_log_native_row(*base);
+    auto narrowed = text;
+    auto off = narrowed.find("limit_up:i4:0:05000000");
+    require(off != narrowed.npos, "mutable integer fixture");
+    narrowed.erase(off + std::string_view("limit_up:i4:0:").size(), 2);
+    require(refused([&] { (void)decode_full_order_log_native_row(base->table, narrowed, base->fixed_sha256); }),
+            "truncated mutable value cannot pass its unchanged inventory and fixed SHA");
+
     require(encode_full_order_log_native_row(
                 *decode_full_order_log_native_row(base->table, text, base->fixed_sha256)) == text,
             "V3 native column bytes round trip");
@@ -81,6 +89,44 @@ static void test_native_refdata_digest() {
     require(full_order_log_changed_columns({.future_sess_contents_row = base}, {.future_sess_contents_row = changed})
                     .find("fut_sess_contents.sort_order=i4:08000000->i4:09000000") != std::string::npos,
             "changed column log preserves name and exact values");
+}
+static FullOrderLogNativeRowPtr complete_native_fixture(bool session, int isin, int sess, std::int64_t rev,
+                                                        std::int64_t physical) {
+    using namespace moex::plaza2;
+    const auto table = session ? generated::TableCode::kFortsRefdataReplFutSessContents
+                               : generated::TableCode::kFortsRefdataReplFutInstruments;
+    Plaza2RawTableBinding t{.name = session ? "fut_sess_contents" : "fut_instruments"};
+    for (const auto& f : test::server_schema_fields(table)) {
+        t.fields.push_back({std::string(f.field_name), std::string(f.type_token), f.native_offset, f.storage_size_bytes,
+                            t.fields.size()});
+        t.row_size = std::max(t.row_size, f.native_offset + f.storage_size_bytes);
+    }
+    std::vector<std::byte> bytes(t.row_size);
+    const auto put = [&](std::string_view name, auto v) {
+        auto it = std::ranges::find(t.fields, name, &Plaza2RawFieldBinding::name);
+        std::memcpy(bytes.data() + it->offset, &v, sizeof(v));
+    };
+    put("isin_id", isin);
+    if (session)
+        put("sess_id", sess);
+    put("replID", physical);
+    put("replRev", rev);
+    return full_order_log_native_row({.kind = Kind::StreamData,
+                                      .stream_code = generated::StreamCode::kFortsRefdataRepl,
+                                      .table_code = table,
+                                      .raw_payload = bytes,
+                                      .raw_table = &t},
+                                     std::array<std::int64_t, 1>{isin});
+}
+static std::string native_witness(const FullOrderLogNativeRowPtr& row) {
+    using namespace moex::plaza2;
+    bool session = row->table == "fut_sess_contents";
+    const auto code = session ? generated::TableCode::kFortsRefdataReplFutSessContents
+                              : generated::TableCode::kFortsRefdataReplFutInstruments;
+    auto col = encode_full_order_log_native_row(*row) + "\t" + row->fixed_sha256;
+    return "1\t1\t1\t" + std::to_string(row->isin_id) + "\t0\t\t\t\t\t" + std::to_string(row->sess_id) + "\t" +
+           std::to_string(static_cast<std::uint32_t>(code)) + "\t" + std::to_string(row->repl_rev) + "\t7\t0\t0\t\t" +
+           (session ? "\t\t" + col : col + "\t\t") + "\tnative\n";
 }
 static void test_complete_refdata_terms() {
     namespace ps = moex::plaza2::private_state;
@@ -178,14 +224,89 @@ static void test_complete_refdata_terms() {
                                                   .settl_price_calc_time = 11,
                                                   .settl_sess_t1_begin = 12,
                                                   .margin_call_fix_schedule = 13};
-    const auto encoded = serialize_full_order_log_refdata_row(row);
-    const auto decoded = parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeader) + encoded);
-    require(decoded.size() == 1 && static_cast<const FullOrderLogRefdataValue&>(decoded[0]) == row,
-            "V3 preserves every projected term, optional, source and exact raw string byte");
-    const auto v2 = encoded.substr(0, encoded.find("\t\t\t\t\tmetadata\n"));
-    require(v2 != encoded && parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeaderV2) + v2 + '\n')[0]
-                                     .definition_identity == identity,
+    const auto projected = serialize_full_order_log_refdata_row(row);
+    const auto v2 = projected.substr(0, projected.find("\t\t\t\t\tmetadata\n"));
+    require(v2 != projected && parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeaderV2) + v2 + '\n')[0]
+                                       .definition_identity == identity,
             "V2 remains readable without native proof");
+    require(refused([&] { (void)parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeader) + projected); }),
+            "V3 cannot claim complete while both native proofs are absent");
+    identity.future_instruments_row = complete_native_fixture(false, 11, 0, 4, 12);
+    identity.future_sess_contents_row = complete_native_fixture(true, 11, 321, 2, 34);
+    identity.future_instruments_fixed_sha256 = identity.future_instruments_row->fixed_sha256;
+    identity.future_sess_contents_fixed_sha256 = identity.future_sess_contents_row->fixed_sha256;
+    const auto witnesses = std::string(kFullOrderLogRefdataHeader) + native_witness(identity.future_instruments_row) +
+                           native_witness(identity.future_sess_contents_row);
+    auto old = complete_native_fixture(true, 11, 321, 1, 7);
+    auto sparse = [&](const auto& owner, std::int64_t rev, bool null_keys) {
+        Plaza2RawTableBinding t{.name = "fut_sess_contents",
+                                .fields = {{"replID", "i8", 0, 8, 0},
+                                           {"replRev", "i8", 8, 8, 1},
+                                           {"replAct", "i8", 16, 8, 2},
+                                           {"sess_id", "i4", 24, 4, 3},
+                                           {"isin_id", "i4", 28, 4, 4}},
+                                .row_size = 32};
+        std::array<std::byte, 32> bytes{};
+        auto put = [&](auto v, std::size_t at) { std::memcpy(bytes.data() + at, &v, sizeof(v)); };
+        put(owner->repl_id, 0);
+        put(rev, 8);
+        put(std::int64_t{1}, 16);
+        if (!null_keys) {
+            put(std::int32_t{321}, 24);
+            put(std::int32_t{11}, 28);
+        }
+        std::array<std::uint8_t, 5> nulls{0, 0, 0, std::uint8_t(null_keys), std::uint8_t(null_keys)};
+        FullOrderLogNativeRows owners;
+        owners.apply(g::TableCode::kFortsRefdataReplFutSessContents, owner);
+        return full_order_log_native_row({.kind = Kind::StreamData,
+                                          .stream_code = g::StreamCode::kFortsRefdataRepl,
+                                          .table_code = g::TableCode::kFortsRefdataReplFutSessContents,
+                                          .raw_payload = bytes,
+                                          .raw_nulls = nulls,
+                                          .raw_table = &t},
+                                         std::array<std::int64_t, 1>{11}, &owners);
+    };
+    auto sparse_witness = native_witness(sparse(old, 3, true));
+    require(parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeader) + native_witness(old) + sparse_witness)
+                .empty(),
+            "strict reader verifies sparse tombstone attribution from earlier physical row");
+    require(refused([&] { (void)parse_full_order_log_refdata(witnesses + sparse_witness); }),
+            "retired or missing sparse owner refused");
+    auto explicit_old = native_witness(sparse(old, 3, false));
+    require(parse_full_order_log_refdata(witnesses + explicit_old + serialize_full_order_log_refdata_row(row)).size() ==
+                1,
+            "explicit tombstone cannot erase different physical replacement in archive");
+    const auto encoded = serialize_full_order_log_refdata_row(row);
+    auto decoded = parse_full_order_log_refdata(witnesses + encoded);
+    require(decoded.size() == 1 && static_cast<const FullOrderLogRefdataValue&>(decoded[0]) == row,
+            "V3 complete projected terms bind to both complete native witnesses");
+    for (const auto mutation : {0, 1, 2, 3}) {
+        auto wrong = row;
+        if (mutation == 0)
+            wrong.sess_id++;
+        if (mutation == 1)
+            wrong.future_sess_contents_source.repl_rev++;
+        if (mutation == 2)
+            wrong.definition_identity.instrument->future_session_terms->repl_id++;
+        if (mutation == 3)
+            wrong.future_instruments_source.lifenum++;
+        require(refused([&] {
+                    (void)parse_full_order_log_refdata(witnesses + serialize_full_order_log_refdata_row(wrong));
+                }),
+                "mismatched session, revision, physical source, or LifeNum refuses native metadata proof");
+    }
+    for (auto col : {"limit_up", "limit_down", "state", "settlement_price"}) {
+        auto raw = encode_full_order_log_native_row(*identity.future_sess_contents_row);
+        auto start = raw.find("," + std::string(col) + ":");
+        require(start != raw.npos, "mutable column fixture");
+        auto end = raw.find(',', start + 1);
+        raw.erase(start, (end == raw.npos ? raw.size() : end) - start);
+        require(refused([&] {
+                    (void)decode_full_order_log_native_row("fut_sess_contents", raw,
+                                                           identity.future_sess_contents_fixed_sha256);
+                }),
+                "deleting an excluded column with fixed SHA intact fails the negotiated inventory digest");
+    }
     auto malformed = v2.substr(0, v2.size() - 1);
     require(refused([&] {
                 (void)parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeaderV2) + malformed + '\n');
@@ -200,15 +321,14 @@ static void test_complete_refdata_terms() {
     auto unknown = row;
     unknown.definition_identity.complete = false;
     unknown.definition_identity.instrument->future_session_terms->lot_volume_units.reset();
-    const auto missing = parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeader) +
-                                                      serialize_full_order_log_refdata_row(unknown));
+    const auto missing = parse_full_order_log_refdata(witnesses + serialize_full_order_log_refdata_row(unknown));
     require(!missing[0].definition_identity.complete &&
                 !missing[0].definition_identity.instrument->future_session_terms->lot_volume_units,
             "unknown order-relevant terms survive the companion as unknown");
-    auto false_claim = serialize_full_order_log_refdata_row(unknown);
-    false_claim[false_claim.find("\t\t\t\t\tmetadata\n") - 1] = '1'; // Fixed payload's final complete marker: 00 -> 01.
-    require(refused([&] { (void)parse_full_order_log_refdata(std::string(kFullOrderLogRefdataHeader) + false_claim); }),
-            "missing required terms cannot be relabelled complete in a V2 sidecar");
+    unknown.definition_identity.complete = true;
+    require(
+        refused([&] { (void)parse_full_order_log_refdata(witnesses + serialize_full_order_log_refdata_row(unknown)); }),
+        "missing required fields cannot be relabelled complete");
 }
 static void test_cached_capture_identity(const fs::path& root, FullOrderLogCaptureOptions options) {
     const std::array<std::int32_t, 1> ids{11};

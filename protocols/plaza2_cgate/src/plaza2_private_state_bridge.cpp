@@ -38,7 +38,9 @@ int definition_stream_index(StreamCode stream) {
     return stream == StreamCode::kFortsInstrumentstateRepl ? 2 : -1;
 }
 
-std::string layout_sha256(const Plaza2RawTableBinding& table) {
+} // namespace
+
+std::string full_order_log_layout_sha256(const Plaza2RawTableBinding& table) {
     std::vector<std::string> fields;
     fields.reserve(table.fields.size());
     for (const auto& field : table.fields)
@@ -49,8 +51,6 @@ std::string layout_sha256(const Plaza2RawTableBinding& table) {
         canonical += field;
     return plaza2_sha256_hex(canonical);
 }
-
-} // namespace
 
 bool full_order_log_definition_table_layout_known(const Plaza2RawTableBinding& table) {
     // SHA-256 of sorted "name,type\n" lines from the pinned 9.9/9.12
@@ -76,7 +76,7 @@ bool full_order_log_definition_table_layout_known(const Plaza2RawTableBinding& t
     const auto known = std::ranges::find_if(inventories, [&](const auto& value) { return value.name == table.name; });
     if (known == inventories.end())
         return false;
-    const auto digest = layout_sha256(table);
+    const auto digest = full_order_log_layout_sha256(table);
     return digest == known->legacy || digest == known->modern || digest == known->captured ||
            digest == known->captured_modern;
 }
@@ -97,7 +97,8 @@ Plaza2Error Plaza2PrivateStateBridge::reset(std::span<const StreamCode> streams)
     operations_.assign(streams.size(), {});
     pending_clear_deleted_.assign(streams.size(), {});
     stream_lifenums_.clear();
-    native_rows_.clear();
+    native_rows_ = {};
+    staged_native_rows_.reset();
     native_life_ = 0;
     pending_native_rows_.clear();
     for (const auto stream_code : streams) {
@@ -174,13 +175,10 @@ FullOrderLogNativeRowPtr Plaza2PrivateStateBridge::native_row(std::int64_t isin,
     if (!source.present || source.stream_code != StreamCode::kFortsRefdataRepl || !native_life_ ||
         source.lifenum != native_life_)
         return {};
-    auto it =
-        native_rows_.find({isin, source.table_code,
-                           source.table_code == generated::TableCode::kFortsRefdataReplFutSessContents ? sess_id : 0});
-    return it != native_rows_.end() && it->second->repl_rev == source.repl_rev && it->second->repl_act == 0 &&
-                   it->second->repl_id > 0
-               ? it->second
-               : nullptr;
+    auto row =
+        native_rows_.current(isin, source.table_code,
+                             source.table_code == generated::TableCode::kFortsRefdataReplFutSessContents ? sess_id : 0);
+    return row && row->repl_rev == source.repl_rev && row->repl_id > 0 ? row : nullptr;
 }
 
 void Plaza2PrivateStateBridge::require_full_order_log_refdata(bool required, std::span<const std::int64_t> selected,
@@ -207,8 +205,8 @@ Plaza2Error Plaza2PrivateStateBridge::handle_event(const Plaza2ListenerEvent& ev
                     std::ranges::find_if(event.raw_tables, [&](const auto& t) { return t.name == name; });
                 if (table == event.raw_tables.end() || !full_order_log_definition_table_layout_known(*table)) {
                     known = false;
-                    std::cerr << "fol_definition_layout_unknown table=" << name
-                              << " sha256=" << (table == event.raw_tables.end() ? "missing" : layout_sha256(*table))
+                    std::cerr << "fol_definition_layout_unknown table=" << name << " sha256="
+                              << (table == event.raw_tables.end() ? "missing" : full_order_log_layout_sha256(*table))
                               << '\n';
                 }
             };
@@ -273,7 +271,8 @@ Plaza2Error Plaza2PrivateStateBridge::handle_close(StreamCode stream_code) {
         return ordering_error("PLAZA II private-state bridge received CLOSE for an undeclared stream");
     }
     if (stream_code == StreamCode::kFortsRefdataRepl) {
-        native_rows_.clear();
+        native_rows_ = {};
+        staged_native_rows_.reset();
         pending_native_rows_.clear();
     }
     transaction_open_[index] = false;
@@ -346,17 +345,13 @@ Plaza2Error Plaza2PrivateStateBridge::handle_transaction_commit(StreamCode strea
     projector_.on_event(scenario_, commit, state_);
     projector_.on_transaction_commit(scenario_, commit, state_);
     if (require_matching_ && stream_code == StreamCode::kFortsRefdataRepl) {
-        for (const auto& row : pending_native_rows_) {
-            const auto code = row->table == "fut_instruments" ? generated::TableCode::kFortsRefdataReplFutInstruments
-                                                              : generated::TableCode::kFortsRefdataReplFutSessContents;
-            const auto key = std::tuple{row->isin_id, code, row->sess_id};
-            if (row->repl_act == 0)
-                native_rows_.insert_or_assign(key, row);
-            else
-                native_rows_.erase(key);
-            if (committed_row_)
-                committed_row_(*row, native_life_);
+        if (staged_native_rows_) {
+            native_rows_ = std::move(*staged_native_rows_);
+            staged_native_rows_.reset();
         }
+        if (committed_row_)
+            for (const auto& row : pending_native_rows_)
+                committed_row_(*row, native_life_);
         pending_native_rows_.clear();
     }
     return {};
@@ -417,7 +412,8 @@ Plaza2Error Plaza2PrivateStateBridge::handle_stream_data(const Plaza2ListenerEve
         !definition_layout_known_[static_cast<std::size_t>(definition_stream)])
         std::cerr << "fol_definition_row_disabled table="
                   << (event.raw_table ? event.raw_table->name : event.message_name)
-                  << " sha256=" << (event.raw_table ? layout_sha256(*event.raw_table) : "missing") << '\n';
+                  << " sha256=" << (event.raw_table ? full_order_log_layout_sha256(*event.raw_table) : "missing")
+                  << '\n';
     // Own every callback value until its listener transaction commits. Text
     // views are bound only during commit, after the owning strings stop moving.
     Operation operation{.event = {.kind = EventKind::kStreamData,
@@ -433,9 +429,20 @@ Plaza2Error Plaza2PrivateStateBridge::handle_stream_data(const Plaza2ListenerEve
                 std::ranges::none_of(event.fields, [&](const auto& f) { return f.field_code == required.field_code; }))
                 return ordering_error("matching row missing/null field: " + std::string(required.field_name));
     }
-    if (require_matching_ && event.stream_code == StreamCode::kFortsRefdataRepl)
-        if (auto row = full_order_log_native_row(event, selected_))
-            pending_native_rows_.push_back(std::move(row));
+    if (require_matching_ && event.stream_code == StreamCode::kFortsRefdataRepl) {
+        const auto& owners = staged_native_rows_ ? *staged_native_rows_ : native_rows_;
+        std::int64_t displaced{};
+        auto row = full_order_log_native_row(event, selected_, &owners, &displaced);
+        if (row || displaced) {
+            if (!staged_native_rows_)
+                staged_native_rows_ = native_rows_;
+            if (row) {
+                staged_native_rows_->apply(event.table_code, row);
+                pending_native_rows_.push_back(std::move(row));
+            } else
+                staged_native_rows_->erase(event.table_code, displaced);
+        }
+    }
     operation.fields.reserve(event.fields.size());
     for (const auto& field : event.fields) {
         OwnedField owned{.value = {.field_code = field.field_code}};
@@ -510,7 +517,8 @@ Plaza2Error Plaza2PrivateStateBridge::handle_lifenum(StreamCode stream_code, std
         known_stream->second = life_number;
     }
     if (stream_code == StreamCode::kFortsRefdataRepl) {
-        native_rows_.clear();
+        native_rows_ = {};
+        staged_native_rows_.reset();
         native_life_ = life_number;
     }
     state_.has_lifenum = true;

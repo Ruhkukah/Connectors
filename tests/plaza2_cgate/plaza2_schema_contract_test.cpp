@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <iostream>
 
 using namespace moex::plaza2;
@@ -44,19 +45,24 @@ static void require_committed_native_refdata() {
                                        {"isin_id", "i4", 28, 4, 4},
                                        {"sort_order", "i4", 32, 4, 5}},
                             .row_size = 36};
-    const auto data = [&](std::int64_t rev, int isin) {
+    const auto data = [&](std::int64_t rev, int isin, std::int64_t physical = 13, std::int64_t act = 0,
+                          bool sparse = false) {
         std::array<std::byte, 36> payload{};
         const auto put = [&](auto value, auto at) { std::memcpy(payload.data() + at, &value, sizeof value); };
-        put(std::int64_t{13}, 0);
+        put(physical, 0);
+        put(act, 16);
         put(rev, 8);
-        put(std::int32_t{100}, 24);
+        put(std::int32_t{sparse ? 0 : 100}, 24);
         put(std::int32_t{isin}, 28);
         put(std::int32_t{31}, 32);
+        std::array<std::uint8_t, 6> nulls{};
+        nulls[3] = nulls[4] = sparse;
         require(!bridge.on_plaza2_listener_event({.kind = K::StreamData,
                                                   .stream_code = stream,
                                                   .table_code = table_code,
                                                   .raw_payload = payload,
                                                   .signed_value = rev,
+                                                  .raw_nulls = nulls,
                                                   .raw_table = &t}),
                 "admit selected REFDATA row");
     };
@@ -64,7 +70,7 @@ static void require_committed_native_refdata() {
     event(K::TransactionBegin);
     data(1, 111);
     data(2, 111);
-    data(3, 222);
+    data(3, 222, 113);
     require(revisions.empty() && !bridge.native_row(111, 100, source), "uncommitted source bytes stay private");
     event(K::TransactionCommit);
     auto committed = bridge.native_row(111, 100, source);
@@ -73,10 +79,25 @@ static void require_committed_native_refdata() {
             "all selected rows emitted at commit and lookup bound to current source");
     require(encode_full_order_log_native_row(*committed).find("sort_order:i4:0:1f000000") != std::string::npos,
             "source bytes outlive the native callback");
+    auto replacement = source;
+    replacement.repl_rev = 4;
+    event(K::TransactionBegin);
+    data(4, 111, 14);        // Replaces physical ID 13 for this natural key.
+    data(5, 111, 13, 1);     // Supplied ISIN identifies evidence, but the ID is already retired.
+    data(6, 0, 13, 1, true); // Unattributable sparse tombstone.
+    event(K::TransactionCommit);
+    require(bridge.native_row(111, 100, replacement) && revisions == std::vector<std::int64_t>{1, 2, 4, 5},
+            "old explicit/sparse tombstones preserve the replacement proof");
+    event(K::TransactionBegin);
+    data(7, 111, 15);
+    data(8, 0, 15, 1, true); // Physical owner is itself staged in this transaction.
+    event(K::TransactionCommit);
+    require(revisions == std::vector<std::int64_t>{1, 2, 4, 5, 7, 8} && !bridge.native_row(111, 100, replacement),
+            "current sparse tombstone delivered from its physical binding and retires only that owner");
     event(K::TransactionBegin);
     data(4, 111);
     event(K::Close);
-    require(revisions.size() == 2 && !bridge.native_row(111, 100, source),
+    require(revisions.size() == 6 && !bridge.native_row(111, 100, source),
             "close discards pending and current native proof");
 }
 static void require_full_order_log_layout_coverage() {
