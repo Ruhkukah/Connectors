@@ -104,8 +104,7 @@ void verify_bulk_reply(const fs::path& log, const fs::path& posts, int count) {
 void fol_mass_cancel_matrix(Process& owner, const fs::path& log, const fs::path& posts) {
     command_result(log, "cancel-all 0", "cancel-all requires an instrument id");
     command_result(log, "cancel-all 1001");
-    test::require(!fs::exists(posts) && contents(log).find("\"event\":\"cancel_all_empty\"") != std::string::npos,
-                  "zero working orders did not give the snapshot-confirmed local no-op");
+    test::require(!fs::exists(posts), "cancel-all with zero working orders reached the fake native publisher");
     unsigned next{};
     for (const auto size : {1, 2}) {
         std::vector<std::string> keys;
@@ -117,9 +116,13 @@ void fol_mass_cancel_matrix(Process& owner, const fs::path& log, const fs::path&
         command_result(log, "cancel-all 1001");
         for (const auto& key : keys)
             wait_order(owner, log, key, "Cancelled");
-        verify_bulk_reply(log, posts, size);
     }
     matrix_stop(owner, log);
+    // Cancelled order status can precede the journal writer's batch flush.
+    test::require(contents(log).find("\"event\":\"cancel_all_empty\"") != std::string::npos,
+                  "zero working orders did not give the snapshot-confirmed local no-op");
+    for (const auto size : {1, 2})
+        verify_bulk_reply(log, posts, size);
     const auto native = contents(posts);
     test::require(occurrences(native, "DelUserOrders wire_valid=1") == 2 &&
                       occurrences(native, "AddOrder wire_valid=1") == 3 && occurrences(native, "post_ns=") == 5,
@@ -146,8 +149,8 @@ void fol_mass_cancel_reconstructed_five(const std::string& executable, const tes
     command_result(log, "cancel-all 1001");
     for (const auto& key : keys)
         wait_order(owner, log, key, "Cancelled");
-    verify_bulk_reply(log, posts, 5);
     matrix_stop(owner, log);
+    verify_bulk_reply(log, posts, 5);
     const auto native = contents(posts);
     test::require(occurrences(native, "DelUserOrders wire_valid=1") == 1 && occurrences(native, "post_ns=") == 1,
                   "reconstructed five-order cancel emitted other native posts: " + native);
