@@ -261,6 +261,8 @@ std::vector<FullOrderLogRefdataRow> parse_full_order_log_refdata(std::string_vie
                                 : kFullOrderLogRefdataHeaderV1.size());
     std::vector<FullOrderLogRefdataRow> rows;
     bool has_witness{};
+    FullOrderLogNativeRows native;
+    std::uint64_t native_life{};
     std::uint64_t previous_sequence{}, previous_mono{};
     while (!contents.empty()) {
         const auto nl = contents.find('\n');
@@ -310,12 +312,22 @@ std::vector<FullOrderLogRefdataRow> parse_full_order_log_refdata(std::string_vie
                 const auto& b = id.future_sess_contents_row;
                 require(bool(a) != bool(b));
                 const auto& raw = a ? *a : *b;
-                require(row.effective_utc_ns && row.effective_monotonic_ns && row.isin_id == raw.isin_id &&
-                        !row.available && row.isin.empty() && row.short_code.empty() && row.min_step.empty() &&
-                        !row.decimals && row.sess_id == raw.sess_id && terms_rev == raw.repl_rev && !day_rev &&
-                        !day_life && fields[15].empty() &&
+                if (terms_life != native_life) {
+                    native = {};
+                    native_life = terms_life;
+                }
+                auto owner = raw.repl_act ? native.owner(table, raw.repl_id) : nullptr;
+                if (owner)
+                    require((!raw.isin_id || raw.isin_id == owner->isin_id) &&
+                            (!raw.sess_id || raw.sess_id == owner->sess_id));
+                require(row.effective_utc_ns && row.effective_monotonic_ns && row.isin_id > 0 &&
+                        row.isin_id == (owner ? owner->isin_id : raw.isin_id) && !row.available && row.isin.empty() &&
+                        row.short_code.empty() && row.min_step.empty() && !row.decimals &&
+                        row.sess_id == (owner ? owner->sess_id : raw.sess_id) && terms_rev == raw.repl_rev &&
+                        !day_rev && !day_life && fields[15].empty() &&
                         table == (a ? TableCode::kFortsRefdataReplFutInstruments
                                     : TableCode::kFortsRefdataReplFutSessContents));
+                native.apply(table, a ? a : b);
                 has_witness = true;
                 continue; // An evidence row never creates, withdraws or extends a metadata interval.
             }
@@ -331,16 +343,32 @@ std::vector<FullOrderLogRefdataRow> parse_full_order_log_refdata(std::string_vie
             read_full_terms(row, fields[15]);
         if (v3) {
             const auto validate_native = [&](const FullOrderLogNativeRowPtr& raw, const auto& source, TableCode code) {
-                if (raw)
-                    require(row.available && raw->isin_id == row.isin_id && raw->repl_act == 0 && raw->repl_id > 0 &&
-                            raw->repl_rev == source.repl_rev && source.present && source.table_code == code &&
-                            source.stream_code == refdata && source.lifenum == day_life && day_life &&
-                            (code != TableCode::kFortsRefdataReplFutSessContents || raw->sess_id == row.sess_id));
+                if (!raw)
+                    return;
+                const auto owned = native.owner(code, raw->repl_id);
+                require(owned && native_life == day_life && owned->repl_rev == raw->repl_rev &&
+                        encode_full_order_log_native_row(*owned) == encode_full_order_log_native_row(*raw) &&
+                        row.available && raw->isin_id == row.isin_id && raw->repl_act == 0 &&
+                        raw->repl_rev == source.repl_rev && source.present && source.table_code == code &&
+                        source.stream_code == refdata && source.lifenum == day_life && day_life &&
+                        (code != TableCode::kFortsRefdataReplFutSessContents || raw->sess_id == row.sess_id));
             };
             validate_native(row.definition_identity.future_instruments_row, row.future_instruments_source,
                             TableCode::kFortsRefdataReplFutInstruments);
             validate_native(row.definition_identity.future_sess_contents_row, row.future_sess_contents_source,
                             TableCode::kFortsRefdataReplFutSessContents);
+            const auto& id = row.definition_identity;
+            if (id.complete) {
+                require(id.future_instruments_row && id.future_sess_contents_row &&
+                        id.future_instruments_row->terms_proven && id.future_sess_contents_row->terms_proven &&
+                        id.instrument && id.instrument->future_session_terms);
+                const auto& terms = *id.instrument->future_session_terms;
+                require(terms.repl_id == id.future_sess_contents_row->repl_id &&
+                        terms.source == row.future_sess_contents_source &&
+                        row.instrument_source == id.instrument->definition_source_provenance &&
+                        (row.instrument_source == row.future_instruments_source ||
+                         row.instrument_source == row.future_sess_contents_source));
+            }
         }
         validate(row);
         rows.push_back(std::move(row));

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <memory>
+#include <map>
 #include <limits>
 #include <tuple>
 #include <string>
@@ -39,15 +40,32 @@ struct FullOrderLogNativeColumn {
     bool is_null{};
 };
 struct FullOrderLogNativeRow {
-    std::string table, fixed_sha256;
+    std::string table, fixed_sha256, layout_sha256;
+    bool terms_proven{};
     std::vector<FullOrderLogNativeColumn> columns; // sorted by name
     std::int64_t isin_id{}, repl_rev{}, repl_id{}, repl_act{}, sess_id{};
 };
 using FullOrderLogNativeRowPtr = std::shared_ptr<const FullOrderLogNativeRow>;
 
+// Key by both physical identity and current natural key. A sparse replAct row
+// names a physical row; an old ID cannot retire a replacement under the same ISIN.
+class FullOrderLogNativeRows {
+  public:
+    FullOrderLogNativeRowPtr owner(generated::TableCode table, std::int64_t repl_id) const;
+    FullOrderLogNativeRowPtr current(std::int64_t isin, generated::TableCode table, std::int32_t session) const;
+    void erase(generated::TableCode table, std::int64_t repl_id);
+    void apply(generated::TableCode table, FullOrderLogNativeRowPtr row);
+
+  private:
+    std::map<std::pair<generated::TableCode, std::int64_t>, FullOrderLogNativeRowPtr> physical_;
+    std::map<std::tuple<std::int64_t, generated::TableCode, std::int64_t>, FullOrderLogNativeRowPtr> natural_;
+};
+
 // Copy the negotiated columns inside the callback, only for selected instruments.
 [[nodiscard]] FullOrderLogNativeRowPtr full_order_log_native_row(const Plaza2ListenerEvent& event,
-                                                                 std::span<const std::int64_t> selected);
+                                                                 std::span<const std::int64_t> selected,
+                                                                 const FullOrderLogNativeRows* owners = nullptr,
+                                                                 std::int64_t* displaced = nullptr);
 [[nodiscard]] std::string encode_full_order_log_native_row(const FullOrderLogNativeRow& row);
 [[nodiscard]] FullOrderLogNativeRowPtr
 decode_full_order_log_native_row(std::string_view table, std::string_view columns, std::string_view digest);

@@ -336,6 +336,12 @@ ConnectorHostMarketDataSnapshot project_connector_market_data(const plaza2_trade
         // A default/partly projected row cannot authorize the revision-only
         // exception. Missing terms retain the existing strict disconnect rule.
         identity.complete =
+            identity.future_instruments_row && identity.future_sess_contents_row && terms &&
+            identity.future_instruments_row->terms_proven && identity.future_sess_contents_row->terms_proven &&
+            identity.future_sess_contents_row->repl_id == terms->repl_id &&
+            terms->source == out.future_sess_contents_provenance &&
+            (out.definition_source_provenance == out.future_sess_contents_provenance ||
+             out.definition_source_provenance == out.future_instruments_provenance) &&
             host.full_order_log_definition_layout_known() && target && identity.session && identity.matching_id > 0 &&
             identity.session_status_lifenum > 0 && identity.instrument_status_lifenum > 0 &&
             target->has_current_status && target->current_status_refdata_bound &&
