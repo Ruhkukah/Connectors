@@ -974,12 +974,15 @@ void manual_trading_reconnect(bool deferred) {
                   reconciled == reconciled_before_revision && cancelled == 2,
               "committed phases keep the trading connection and do not start a disconnect sweep");
     }
+    ++h.source.state.definition_revision;
+    ++h.source.state.session_provenance.repl_rev;
     h.source.state.crossed_only = h.source.state.crossed_book = true;
     h.source.state.market_data_display_allowed = h.source.state.book_snapshot_current = false;
     h.got.clear();
     h.server.publish_depth_commit();
     h.pump(4);
-    check(h.count(700) == 1 && h.count(145) == 0 && !h.eof && lost == 1, "trading depth withheld during crossing");
+    check(h.count(700) == 1 && h.count(701) == 1 && h.count(145) == 0 && !h.eof && lost == 1,
+          "one authority frame both acknowledges the revision and withdraws crossed depth");
     h.source.state.crossed_only = h.source.state.crossed_book = false;
     h.source.state.market_data_display_allowed = h.source.state.book_snapshot_current = true;
     h.pump(4);
@@ -1011,9 +1014,21 @@ void manual_trading_reconnect(bool deferred) {
           "new private generation permits reconnect and reports logged-on loss");
     h.connect();
     logon();
+    h.send(h.depth());
+    h.pump();
+    check(h.count(145) == 2, "reconnected trading client receives current depth");
+    h.source.state.crossed_only = h.source.state.crossed_book = true;
+    h.source.state.market_data_display_allowed = h.source.state.book_snapshot_current = false;
+    h.got.clear();
+    h.server.publish_depth_commit();
+    h.pump(4);
+    check(h.count(700) == 1 && h.count(145) == 0 && !h.eof && lost == 2,
+          "crossing alone leaves the trading loss callback idle");
     check(::shutdown(h.fd, SHUT_WR) == 0, "test client write-side EOF");
     await([&] { return h.eof; });
-    check(h.eof && lost == 3, "authenticated transport EOF arms loss notification");
+    check(h.eof && lost == 3, "real transport EOF during crossing arms authenticated loss notification");
+    h.source.state.crossed_only = h.source.state.crossed_book = false;
+    h.source.state.market_data_display_allowed = h.source.state.book_snapshot_current = true;
     h.connect();
     logon();
     h.send({2, 0, 1, 0});

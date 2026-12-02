@@ -553,7 +553,7 @@ struct DtcReadOnlyServer::Impl {
         integer(p, 2, 0);
         return queue(kDtcSourceAuthorityMessage, p);
     }
-    bool definition_matches(const DtcMarketDataSnapshot& s) {
+    bool definition_matches(const DtcMarketDataSnapshot& s, bool* authority_sent = nullptr) {
         const auto& current = definition_validation(s).definition;
         if (!accepted_definition || !current)
             return false;
@@ -595,17 +595,20 @@ struct DtcReadOnlyServer::Impl {
         str(provenance, 3, message);
         if (!queue(701, provenance))
             return false;
+        if (authority_sent)
+            *authority_sent = true;
         accepted_definition = *current;
         return true;
     }
     bool withhold_crossed(const DtcMarketDataSnapshot& s) {
         if (!s.full_order_log || !s.crossed_book)
             return false;
+        bool authority_sent = false;
         if (!s.crossed_only || !s.stream_epoch || !s.source_snapshot_version || !s.transport_active || !s.aggr_online ||
             !s.snapshot_complete || !s.refdata_metadata_current || s.symbol != symbol || s.isin_id != isin ||
-            s.underlying_board != underlying_board || s.min_step != tick || !definition_matches(s)) {
+            s.underlying_board != underlying_board || s.min_step != tick || !definition_matches(s, &authority_sent)) {
             reject("source authority or metadata changed during crossing; fresh session required", &s);
-        } else if (!crossed_wait && authority(s)) {
+        } else if (crossed_wait || authority_sent || authority(s)) {
             crossed_wait = true;
             market_resync_pending |= depth_subscribed;
         }

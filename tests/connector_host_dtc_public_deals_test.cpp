@@ -751,7 +751,7 @@ void test_overflow_epoch_and_invalid_deals() {
 }
 
 void test_trade_only_revalidates_definition_and_keeps_depth_independent() {
-    {
+    for (const bool subscribe_depth : {false, true}) {
         Harness h;
         h.source.state.full_order_log = true;
         h.logon();
@@ -764,9 +764,17 @@ void test_trade_only_revalidates_definition_and_keeps_depth_independent() {
         h.pump();
         require(!h.eof && h.count(107) == 0 && h.server.has_public_deals_subscription(),
                 "crossed trade-only subscription holds prints");
+        if (subscribe_depth) {
+            const auto prior_authority = h.count(700);
+            h.depth_request();
+            require(!h.eof && h.count(145) == 0 && h.count(107) == 0 && h.count(700) == prior_authority,
+                    "depth requested during crossing waits without repeating the authority withdrawal");
+        }
         h.source.state.crossed_only = h.source.state.crossed_book = false;
         h.source.state.market_data_display_allowed = h.source.state.book_snapshot_current = true;
         h.pump();
+        require(h.count(145) == (subscribe_depth ? 2U : 0U),
+                "depth subscribed during crossing receives its complete initial snapshot at uncross");
         std::vector<std::uint64_t> delivered;
         for (const auto& frame : h.received)
             if (frame.message_type == 107)
