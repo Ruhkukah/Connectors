@@ -4,12 +4,27 @@
 #include "moex/plaza2/cgate/plaza2_full_order_log_capture.hpp"
 #include "moex/plaza2/cgate/plaza2_full_order_log_refdata.hpp"
 #include "moex/plaza2/cgate/plaza2_text.hpp"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
 #include <filesystem>
-#include <latch>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <latch>
+#include <map>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
+#include <utility>
+#include <vector>
 #include <unistd.h>
 using namespace full_order_log_test;
 namespace fs = std::filesystem;
