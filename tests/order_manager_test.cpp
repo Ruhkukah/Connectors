@@ -70,7 +70,9 @@ struct Fixture {
         terms.bounds.interval_valid = true;
         return terms;
     }
-    OrderManager manager() {
+    OrderManager manager(std::function<std::optional<ps::FutureSessionTerms>(std::int32_t)> current_terms = {}) {
+        if (!current_terms)
+            current_terms = [this](auto isin) { return terms(isin); };
         return OrderManager(
             config,
             [this](const auto& command, auto id) {
@@ -80,8 +82,7 @@ struct Fixture {
                     .validation_error = validation_error,
                     .post_invoked = certainty != cg::Plaza2SubmissionCertainty::DefinitelyNotSent};
             },
-            [this](auto isin) { return ready && !unavailable_isins.contains(isin); },
-            [this](auto isin) { return terms(isin); },
+            [this](auto isin) { return ready && !unavailable_isins.contains(isin); }, std::move(current_terms),
             [this](auto kind, auto fields) {
                 if ((throw_result_log && kind == "command_result") || (throw_command_log && kind == "command"))
                     throw std::runtime_error("journal failure");
@@ -1428,6 +1429,45 @@ void ext_identity_and_relist() {
                          [](const auto& line) { return line.find("\"state\":\"Cancelled\"") != std::string::npos; }),
             "transactional relist published an intermediate terminal state");
 }
+void dtc_rate_limited_add_rechecks_session_band() {
+    Fixture f;
+    f.config.max_commands_per_second = 1;
+    f.config.ids_reserved = [](auto, auto) { return true; };
+    auto band = *f.terms(42);
+    band.settlement_price = ps::SessionDecimal{100 * ps::SessionDecimal::scale};
+    band.raw_limit_down = band.raw_limit_up = ps::SessionDecimal{10 * ps::SessionDecimal::scale};
+    band.bounds = ps::evaluate_future_price_bounds(band);
+    auto manager = f.manager([&](auto) { return band; });
+    require(manager.place(request("rate-slot")).empty(), "first rate slot refused");
+    f.poll(manager, 0);
+    auto add = request("dtc:old-band", 1);
+    add.dtc_origin = true;
+    const auto prepared = manager.prepare_dtc_add(add);
+    require(prepared.error.empty() && manager.finish_dtc_add(prepared.ext_id, true).empty(),
+            "old-band DTC Add did not queue after persistence");
+    f.poll(manager, 1);
+    require(f.sent.size() == 1 && manager.queued() == 1, "DTC Add did not wait for the next rate slot");
+    auto fresh = request("dtc:new-band", 1);
+    fresh.dtc_origin = true;
+    fresh.price = "116";
+    require(manager.prepare_dtc_add(fresh).error == "price outside exchange limits",
+            "price valid only in the new band passed before the change");
+
+    band.settlement_price = ps::SessionDecimal{111 * ps::SessionDecimal::scale};
+    band.bounds = ps::evaluate_future_price_bounds(band);
+    f.poll(manager, 1001);
+    const auto& stale = manager.orders().at(add.client_order_id);
+    require(stale.state == OrderState::Rejected && stale.last_error == "price outside exchange limits" &&
+                manager.queued() == 0 && f.sent.size() == 1,
+            "DTC Add admitted under the old band reached the venue after the limits changed");
+    const auto valid = manager.prepare_dtc_add(fresh);
+    require(valid.error.empty() && manager.finish_dtc_add(valid.ext_id, true).empty(),
+            "valid new-band DTC Add refused");
+    f.poll(manager, 1002);
+    require(f.sent.size() == 2 && f.sent.back().kind == tr::Plaza2TradeCommandKind::AddOrder &&
+                wire<official_cgate99::AddOrder>(f.sent.back()).ext_id == valid.ext_id,
+            "DTC Add at the new-band-only price was not posted");
+}
 void dtc_fence_preserves_cli_and_native_orders() {
     Fixture f;
     bool ids_reserved{};
@@ -2429,6 +2469,7 @@ int main() {
         ext_identity_and_relist();
         move_fill_accounting();
         dtc_fence_preserves_cli_and_native_orders();
+        dtc_rate_limited_add_rechecks_session_band();
         deferred_fill_identity();
         eligible_commands_and_logging();
         aggregate_risk();

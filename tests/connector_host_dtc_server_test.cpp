@@ -1465,6 +1465,7 @@ void complete_fol_identity(Replay& source) {
     auto& terms = instrument.future_session_terms.emplace();
     terms.isin_id = instrument.isin_id;
     terms.sess_id = s.session_id;
+    instrument.settlement_price = "10";
     terms.settlement_price = moex::plaza2::private_state::SessionDecimal{1000000};
     terms.raw_limit_up = terms.raw_limit_down = moex::plaza2::private_state::SessionDecimal{100000};
     terms.min_step = moex::plaza2::private_state::SessionDecimal{1000};
@@ -1552,6 +1553,30 @@ void full_order_log_provenance_policy() {
         acknowledge("revision only");
     }
 
+    for (const int which : {0, 1, 2}) {
+        republish(true);
+        auto& i = *edit_fol_identity(state).instrument;
+        auto& terms = *i.future_session_terms;
+        if (which == 0) {
+            i.settlement_price = "11";
+            terms.settlement_price = moex::plaza2::private_state::parse_session_decimal(i.settlement_price);
+        } else if (which == 1) {
+            ++terms.raw_limit_up->units;
+        } else {
+            ++terms.raw_limit_down->units;
+        }
+        terms.bounds = evaluate_future_price_bounds(terms);
+        acknowledge("limits");
+    }
+
+    republish(true);
+    auto& corrupt = *edit_fol_identity(state).instrument->future_session_terms;
+    ++corrupt.raw_limit_down->units; // Deliberately retain the old effective bound.
+    ++state.definition_revision;
+    h.got.clear();
+    h.pump(3);
+    check(h.eof && h.count(5) == 1, "new limit terms with stale effective bounds log off");
+
     using Change = std::function<void(DtcMarketDataSnapshot&)>;
     std::vector<Change> changes;
 #define FOL_CHANGE(expression) changes.emplace_back([](DtcMarketDataSnapshot& s) { expression; })
@@ -1617,6 +1642,8 @@ void full_order_log_provenance_policy() {
     INSTRUMENT_CHANGE(++i.trade_period_access);
     INSTRUMENT_CHANGE(i.legs.push_back({1, 1, 1}));
     INSTRUMENT_CHANGE(i.future_session_terms.reset());
+    INSTRUMENT_CHANGE(i.future_session_terms->raw_limit_down.reset());
+    INSTRUMENT_CHANGE(i.future_session_terms->settlement_price.reset());
     INSTRUMENT_CHANGE(++i.future_session_terms->isin_id);
     INSTRUMENT_CHANGE(++i.future_session_terms->sess_id);
     INSTRUMENT_CHANGE(++i.future_session_terms->settlement_price->units);

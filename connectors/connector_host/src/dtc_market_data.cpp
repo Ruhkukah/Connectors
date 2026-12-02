@@ -117,7 +117,9 @@ std::string_view full_order_log_definition_change(const DtcSecurityDefinitionSna
                instrument.kind == plaza2::private_state::InstrumentKind::kFuture && instrument.current_session_member &&
                instrument.has_current_status && instrument.current_status_refdata_bound &&
                id.session->has_current_status && terms.settlement_price && terms.raw_limit_up && terms.raw_limit_down &&
-               terms.min_step && terms.lot_volume_units &&
+               terms.min_step && terms.lot_volume_units && terms.bounds.interval_valid &&
+               terms.bounds == evaluate_future_price_bounds(terms) &&
+               plaza2::private_state::parse_session_decimal(instrument.settlement_price) == terms.settlement_price &&
                known(value.future_instruments_provenance, Table::kFortsRefdataReplFutInstruments) &&
                known(value.future_sess_contents_provenance, Table::kFortsRefdataReplFutSessContents) &&
                known(value.session_provenance, Table::kFortsRefdataReplSession) &&
@@ -165,12 +167,25 @@ std::string_view full_order_log_definition_change(const DtcSecurityDefinitionSna
     i.future_session_terms->source.repl_rev = old_i.future_session_terms->source.repl_rev;
     session.current_status = old_session.current_status;
     i.current_status = old_i.current_status;
+    auto& terms = *i.future_session_terms;
+    const auto& old_terms = *old_i.future_session_terms;
+    const bool limits =
+        i.settlement_price != old_i.settlement_price || terms.settlement_price != old_terms.settlement_price ||
+        terms.raw_limit_up != old_terms.raw_limit_up || terms.raw_limit_down != old_terms.raw_limit_down;
     if (contents) {
+        i.settlement_price = old_i.settlement_price;
+        terms.settlement_price = old_terms.settlement_price;
+        terms.raw_limit_up = old_terms.raw_limit_up;
+        terms.raw_limit_down = old_terms.raw_limit_down;
+        terms.bounds.lower = old_terms.bounds.lower;
+        terms.bounds.upper = old_terms.bounds.upper;
         i.state = old_i.state;
         i.current_session_state = old_i.current_session_state;
     }
     if (comparable != before)
         return {};
+    if (limits)
+        return status ? "status and limits" : "limits";
     return status ? "status" : "revision only";
 }
 
