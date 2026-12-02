@@ -274,7 +274,8 @@ struct DtcReadOnlyServer::Impl {
     std::size_t sent{};
     bool negotiated{}, logged_on{}, closing{}, definition{}, depth_subscribed{}, trade_subscribed{};
     bool definitions_capability_advertised{};
-    bool market_resync_pending{}, trades_resync_pending{}, market_unavailable_notified{};
+    bool market_resync_pending{}, trades_resync_pending{}, market_unavailable_notified{}, crossed_wait{},
+        crossed_snapshot_requested{};
     std::optional<std::uint64_t> orders_generation, positions_generation;
     std::set<std::string> delivered_fills;
     std::map<std::string, DtcOwnOrder> last_own_orders;
@@ -345,7 +346,8 @@ struct DtcReadOnlyServer::Impl {
         sent = 0;
         negotiated = logged_on = closing = definition = depth_subscribed = trade_subscribed = false;
         definitions_capability_advertised = false;
-        market_resync_pending = trades_resync_pending = market_unavailable_notified = false;
+        market_resync_pending = trades_resync_pending = market_unavailable_notified = crossed_wait =
+            crossed_snapshot_requested = false;
         pending_wire_logon_capabilities = {};
         pending_logon_response_end = 0;
         pending_logon_response = false;
@@ -561,7 +563,7 @@ struct DtcReadOnlyServer::Impl {
             return false;
         if (current == accepted_definition)
             return true;
-        if (!s.full_order_log || !s.definition_revision || !usable_flags(s))
+        if (!s.full_order_log || !s.definition_revision || (!usable_flags(s) && !s.crossed_only))
             return false;
         const auto change = full_order_log_definition_change(*accepted_definition, *current);
         const auto& previous = accepted_definition->full_order_log_definition_identity;
@@ -596,7 +598,22 @@ struct DtcReadOnlyServer::Impl {
         accepted_definition = *current;
         return true;
     }
+    bool withhold_crossed(const DtcMarketDataSnapshot& s) {
+        if (!s.full_order_log || !s.crossed_book)
+            return false;
+        if (!s.crossed_only || !s.stream_epoch || !s.source_snapshot_version || !s.transport_active || !s.aggr_online ||
+            !s.snapshot_complete || !s.refdata_metadata_current || s.symbol != symbol || s.isin_id != isin ||
+            s.underlying_board != underlying_board || s.min_step != tick || !definition_matches(s)) {
+            reject("source authority or metadata changed during crossing; fresh session required", &s);
+        } else if (!crossed_wait && authority(s)) {
+            crossed_wait = true;
+            market_resync_pending |= depth_subscribed;
+        }
+        return true;
+    }
     void snapshot(const DtcMarketDataSnapshot& s) {
+        if (withhold_crossed(s))
+            return;
         if (!usable(s)) {
             if (s.full_order_log)
                 reject("source authority or metadata changed; fresh session required", &s);
@@ -712,11 +729,19 @@ struct DtcReadOnlyServer::Impl {
     }
     void publish_depth_commit() {
         commit_to_queue_ns = 0;
-        if (client < 0 || !logged_on || closing || !depth_subscribed || !source.incremental_depth() ||
-            market_resync_pending)
+        if (client < 0 || !logged_on || closing || (!depth_subscribed && !trade_subscribed) ||
+            !source.incremental_depth())
             return;
         const StatusSnapshot status(source);
         const auto& s = status.get();
+        if (withhold_crossed(s))
+            return;
+        if (crossed_wait && (!usable(s) || !definition_matches(s))) {
+            reject("source lost during crossed-book recovery; fresh session required", &s);
+            return;
+        }
+        if (!depth_subscribed || market_resync_pending)
+            return;
         if (s.full_order_log && s.definition_revision && accepted_definition && usable_flags(s) &&
             s.source_snapshot_version == version && s.stream_epoch == epoch &&
             s.market_data_authority_epoch == authority_epoch &&
@@ -803,6 +828,28 @@ struct DtcReadOnlyServer::Impl {
     void poll_market_resync() {
         // Finish any partially written wire frame and preserve queued order replies.
         // A non-reading peer still hits the normal bounded socket timeout.
+        if (crossed_wait) {
+            const StatusSnapshot status(source);
+            const auto& s = status.get();
+            if (withhold_crossed(s))
+                return;
+            if (!usable(s) || !definition_matches(s)) {
+                reject("source lost during crossed-book recovery; fresh session required", &s);
+                return;
+            }
+            if (!output.empty())
+                return;
+            crossed_wait = false;
+            if (std::exchange(crossed_snapshot_requested, false) && !depth_subscribed) {
+                snapshot(source.snapshot());
+                return;
+            }
+            if (!depth_subscribed) {
+                market_resync_pending = false;
+                if (!authority(s))
+                    return;
+            }
+        }
         if (!output.empty())
             return;
         if (trades_resync_pending) {
@@ -826,6 +873,17 @@ struct DtcReadOnlyServer::Impl {
             retire_public_deals("public trade publisher became unavailable");
             return;
         }
+
+        std::optional<StatusSnapshot> current_status;
+        try {
+            current_status.emplace(source);
+        } catch (...) {
+            retire_public_deals("current target metadata unavailable; redefine the subscription");
+            return;
+        }
+        const auto& current = current_status->get();
+        if (withhold_crossed(current) || crossed_wait)
+            return; // Hold the cursor. The normal overflow check explicitly retires a lost backlog.
 
         plaza2::cgate::Plaza2PublicDealsSnapshot deals;
         try {
@@ -852,14 +910,6 @@ struct DtcReadOnlyServer::Impl {
             return;
         }
 
-        std::optional<StatusSnapshot> current_status;
-        try {
-            current_status.emplace(source);
-        } catch (...) {
-            retire_public_deals("current target metadata unavailable; redefine the subscription");
-            return;
-        }
-        const auto& current = current_status->get();
         if (!definition || !definition_matches(current) || current.symbol != symbol ||
             current.underlying_board != underlying_board || current.min_step != tick || current.isin_id != isin ||
             current.session_id != accepted_definition->session_id ||
@@ -1616,7 +1666,7 @@ struct DtcReadOnlyServer::Impl {
         if (f.message_type == 102) {
             const auto id = p.number(2), action = p.number(1), levels = p.number(5);
             if (action == 2 && id == symbol_id) {
-                depth_subscribed = false;
+                depth_subscribed = crossed_snapshot_requested = false;
                 return;
             }
             auto s = source.snapshot();
@@ -1635,6 +1685,8 @@ struct DtcReadOnlyServer::Impl {
             depth_subscribed = action == 1;
             source.configure_depth_limit(depth_limit);
             snapshot(source.snapshot());
+            if (!depth_subscribed && crossed_wait)
+                crossed_snapshot_requested = true;
             return;
         }
         reject(config.trading ? "unsupported DTC request"
@@ -1704,19 +1756,21 @@ struct DtcReadOnlyServer::Impl {
             }
             if (client < 0)
                 return;
-            if (logged_on && !closing && (market_resync_pending || trades_resync_pending))
+            if (logged_on && !closing && (market_resync_pending || trades_resync_pending || crossed_wait))
                 poll_market_resync();
             if (logged_on && !closing && depth_subscribed && !market_resync_pending) {
                 if (source.incremental_depth()) {
                     publish_depth_commit();
                 } else {
                     const auto s = source.status_snapshot();
-                    if (!usable(s) || s.symbol != symbol || s.underlying_board != underlying_board ||
-                        s.min_step != tick || s.isin_id != isin || !accepted_definition ||
-                        (s.full_order_log ? !definition_matches(s)
-                                          : definition_validation(s).definition != accepted_definition) ||
-                        s.market_data_authority_epoch != authority_epoch ||
-                        witness_number(s.session_ready_witness_kind) != witness) {
+                    if (withhold_crossed(s)) {
+                        // Recovery publishes a fresh snapshot after the uncrossed commit.
+                    } else if (!usable(s) || s.symbol != symbol || s.underlying_board != underlying_board ||
+                               s.min_step != tick || s.isin_id != isin || !accepted_definition ||
+                               (s.full_order_log ? !definition_matches(s)
+                                                 : definition_validation(s).definition != accepted_definition) ||
+                               s.market_data_authority_epoch != authority_epoch ||
+                               witness_number(s.session_ready_witness_kind) != witness) {
                         reject("source authority or metadata changed; fresh session required", &s);
                     } else if (s.source_snapshot_version != version || s.stream_epoch != epoch) {
                         snapshot(s);

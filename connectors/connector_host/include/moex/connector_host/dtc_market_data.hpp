@@ -133,7 +133,7 @@ struct DtcMarketDataSnapshot {
     // deep copy of instrument/session strings.
     std::shared_ptr<const plaza2::cgate::FullOrderLogDefinitionIdentity> full_order_log_definition_identity;
     bool full_order_log{false};
-    bool empty_book{false}, crossed_book{false};
+    bool empty_book{false}, crossed_book{false}, crossed_only{false};
     std::chrono::steady_clock::time_point committed_at{};
     std::uint64_t connector_generation{0};
     // Nonzero only for sources which advance this whenever definition metadata

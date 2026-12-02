@@ -753,6 +753,29 @@ void test_overflow_epoch_and_invalid_deals() {
 void test_trade_only_revalidates_definition_and_keeps_depth_independent() {
     {
         Harness h;
+        h.source.state.full_order_log = true;
+        h.logon();
+        h.definition();
+        h.trade_request();
+        h.source.state.crossed_only = h.source.state.crossed_book = true;
+        h.source.state.market_data_display_allowed = h.source.state.book_snapshot_current = false;
+        append_deal(h.source, make_deal(h.source, 1));
+        append_deal(h.source, make_deal(h.source, 2));
+        h.pump();
+        require(!h.eof && h.count(107) == 0 && h.server.has_public_deals_subscription(),
+                "crossed trade-only subscription holds prints");
+        h.source.state.crossed_only = h.source.state.crossed_book = false;
+        h.source.state.market_data_display_allowed = h.source.state.book_snapshot_current = true;
+        h.pump();
+        std::vector<std::uint64_t> delivered;
+        for (const auto& frame : h.received)
+            if (frame.message_type == 107)
+                delivered.push_back(WireMessage(frame.payload).number(7));
+        require(delivered == std::vector<std::uint64_t>{1, 2} && !h.eof,
+                "uncross releases held prints in order on the original connection");
+    }
+    {
+        Harness h;
         h.source.borrow_status = h.source.state.full_order_log = true;
         h.source.state.definition_revision = 1;
         h.logon();

@@ -97,14 +97,16 @@ const DtcMarketDataSnapshot* DtcFullOrderLogSource::status_snapshot_view() const
     out.empty_book = book_.levels(isin_, true).empty() && book_.levels(isin_, false).empty();
     out.source_online = out.aggr_online = out.snapshot_complete = book_.valid();
     out.book_snapshot_current = book_.valid() && !out.crossed_book;
-    out.market_data_display_allowed = out.transport_active && out.refdata_metadata_current && book_.valid() &&
-                                      !out.crossed_book && wire_prices_valid_;
+    bool display_authority =
+        out.transport_active && out.refdata_metadata_current && book_.valid() && wire_prices_valid_;
     // Kairos subscribes to prints when depth authority first becomes displayable.
     // For a combined feed, wait for the committed DEALS generation as well.
-    if (out.market_data_display_allowed && public_deals_reader_) {
+    if (display_authority && public_deals_reader_) {
         const auto deals = public_deals(UINT64_MAX);
-        out.market_data_display_allowed = deals.valid && deals.online && deals.lifenum && deals.stream_epoch;
+        display_authority = deals.valid && deals.online && deals.lifenum && deals.stream_epoch;
     }
+    out.crossed_only = display_authority && out.crossed_book;
+    out.market_data_display_allowed = display_authority && !out.crossed_book;
     out.source_consistent = out.target_authoritative = out.valid = out.market_data_display_allowed;
     out.source_snapshot_hash = 0;
     out.session_ready_witness_kind = SessionReadyWitnessKind::None;

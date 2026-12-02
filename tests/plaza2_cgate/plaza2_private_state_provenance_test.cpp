@@ -287,9 +287,9 @@ void test_fol_row_ownership() {
             publish(dictionary, rev);
             const auto* row = projector.find_instrument(1001);
             require(row && row->signs == (fol || !dictionary ? 562 : 50) &&
-                            row->settlement_price == (fol || !dictionary ? "123" : "101") &&
-                            row->name == (fol || dictionary ? "dictionary" : "session") &&
-                            row->step_price_curr == (fol || dictionary ? "9" : "1"),
+                        row->settlement_price == (fol || !dictionary ? "123" : "101") &&
+                        row->name == (fol || dictionary ? "dictionary" : "session") &&
+                        row->step_price_curr == (fol || dictionary ? "9" : "1"),
                     "FOL field authority and legacy last-writer projection");
         }
     }

@@ -494,7 +494,8 @@ tr::CgateSessionConfig CgateTradingHost::session_config() {
             // Observe each committed phase, including two transitions inside a
             // single cg_conn_process call before the order queue drains.
             const auto& data = session_.private_state();
-            const auto* instrument = config_.isin_ids.size() == 1 ? data.find_instrument(config_.isin_ids.front()) : nullptr;
+            const auto* instrument =
+                config_.isin_ids.size() == 1 ? data.find_instrument(config_.isin_ids.front()) : nullptr;
             const auto* session = instrument ? data.find_session(instrument->sess_id) : nullptr;
             const bool continuous = session && session->has_current_status && session->current_status == 1 &&
                                     instrument->has_current_status && instrument->current_status == 1;

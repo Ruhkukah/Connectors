@@ -2568,7 +2568,7 @@ struct Plaza2PrivateStateProjector::Impl {
                 .raw_limit_down = decimal(FieldCode::kFortsRefdataReplFutSessContentsLimitDown),
                 .min_step = decimal(FieldCode::kFortsRefdataReplFutSessContentsMinStep),
                 .lot_volume_units = lot_volume_units(row, FieldCode::kFortsRefdataReplFutSessContentsLotVolume,
-                                                      FieldCode::kFortsRefdataReplFutSessContentsXlotVolume),
+                                                     FieldCode::kFortsRefdataReplFutSessContentsXlotVolume),
                 .repl_id = row.i64(FieldCode::kFortsRefdataReplFutSessContentsReplId),
                 .source = {.stream_code = StreamCode::kFortsRefdataRepl,
                            .table_code = TableCode::kFortsRefdataReplFutSessContents,

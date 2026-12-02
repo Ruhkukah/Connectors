@@ -962,6 +962,29 @@ void manual_trading_reconnect(bool deferred) {
               h.count(5) == 0 && !h.eof,
           "coalesced committed versions also resnapshot without dropping trading");
     const auto reconciled_before_revision = reconciled;
+    for (const int phase : {6, 7, 1}) {
+        auto id = std::make_shared<moex::plaza2::cgate::FullOrderLogDefinitionIdentity>(
+            *h.source.state.full_order_log_definition_identity);
+        id->instrument->current_status = phase;
+        h.source.state.full_order_log_definition_identity = std::move(id);
+        ++h.source.state.definition_revision;
+        h.got.clear();
+        h.pump(4);
+        check(h.count(700) == 1 && h.count(701) == 1 && h.count(5) == 0 && !h.eof && lost == 1 &&
+                  reconciled == reconciled_before_revision && cancelled == 2,
+              "committed phases keep the trading connection and do not start a disconnect sweep");
+    }
+    h.source.state.crossed_only = h.source.state.crossed_book = true;
+    h.source.state.market_data_display_allowed = h.source.state.book_snapshot_current = false;
+    h.got.clear();
+    h.server.publish_depth_commit();
+    h.pump(4);
+    check(h.count(700) == 1 && h.count(145) == 0 && !h.eof && lost == 1, "trading depth withheld during crossing");
+    h.source.state.crossed_only = h.source.state.crossed_book = false;
+    h.source.state.market_data_display_allowed = h.source.state.book_snapshot_current = true;
+    h.pump(4);
+    check(h.count(145) == 2 && !h.eof && lost == 1 && reconciled == reconciled_before_revision && cancelled == 2,
+          "uncrossing restores trading display without a disconnect sweep");
     h.got.clear();
     ++h.source.state.session_provenance.repl_rev;
     ++h.source.state.definition_revision;
@@ -1939,19 +1962,27 @@ void full_order_log_committed_depth() {
         crossed.logon();
         crossed.subscribe();
         crossed.got.clear();
-        crossed.source.state.crossed_book = true;
+        crossed.source.state.crossed_only = crossed.source.state.crossed_book = true;
         crossed.source.state.market_data_display_allowed = crossed.source.state.book_snapshot_current = false;
         crossed.server.publish_depth_commit();
         crossed.pump(5);
-        check(crossed.eof && crossed.count(140) == 0 && Read(crossed.first(5).payload).n.at(2) == 0 &&
+        check(!crossed.eof && crossed.count(5) == 0 && crossed.count(700) == 1 && crossed.count(145) == 0 &&
+                  crossed.count(140) == 0 &&
                   Read(crossed.first(700).payload).s.at(1).find("\"book_state\":\"crossed\"") != std::string::npos,
               "crossed source withdraws authority without publishing invalid prices");
-        crossed.source.state.crossed_book = false;
+        crossed.source.state.crossed_only = crossed.source.state.crossed_book = false;
         crossed.source.state.market_data_display_allowed = crossed.source.state.book_snapshot_current = true;
-        crossed.connect();
-        crossed.logon();
-        crossed.subscribe();
-        check(crossed.count(145) == 2, "uncrossing permits a fresh valid snapshot");
+        ++crossed.source.state.source_snapshot_version;
+        crossed.pump();
+        check(!crossed.eof && crossed.count(5) == 0 && crossed.count(145) == 2 && crossed.count(140) == 0 &&
+                  crossed.count(700) == 2,
+              "uncrossing publishes one fresh snapshot on the same connection");
+        crossed.source.state.crossed_only = crossed.source.state.crossed_book = true;
+        crossed.source.state.market_data_display_allowed = crossed.source.state.book_snapshot_current = false;
+        crossed.server.publish_depth_commit();
+        ++crossed.source.state.stream_epoch;
+        crossed.pump();
+        check(crossed.eof, "crossing cannot mask a stream epoch change");
     }
     {
         Harness startup(c);
