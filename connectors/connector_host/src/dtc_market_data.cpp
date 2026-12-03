@@ -182,8 +182,26 @@ std::string_view full_order_log_definition_change(const DtcSecurityDefinitionSna
         i.state = old_i.state;
         i.current_session_state = old_i.current_session_state;
     }
+    bool clearing = false;
+    const auto accept_clearing = [&](bool advanced, const auto& prior, const auto& current, const auto& prior_source,
+                                     const auto& current_source, const auto& prior_digest, auto& digest) {
+        if (advanced && prior_digest != digest && prior && current && prior->repl_rev == prior_source.repl_rev &&
+            current->repl_rev == current_source.repl_rev && prior->fixed_sha256 == prior_digest &&
+            current->fixed_sha256 == digest && plaza2::cgate::full_order_log_clearing_republish(*prior, *current)) {
+            digest = prior_digest;
+            clearing = true;
+        }
+    };
+    accept_clearing(contents, old_id.future_sess_contents_row, id.future_sess_contents_row,
+                    before.future_sess_contents_provenance, after.future_sess_contents_provenance,
+                    old_id.future_sess_contents_fixed_sha256, id.future_sess_contents_fixed_sha256);
+    accept_clearing(instruments, old_id.future_instruments_row, id.future_instruments_row,
+                    before.future_instruments_provenance, after.future_instruments_provenance,
+                    old_id.future_instruments_fixed_sha256, id.future_instruments_fixed_sha256);
     if (comparable != before)
         return {};
+    if (clearing)
+        return "clearing";
     if (limits)
         return status ? "status and limits" : "limits";
     return status ? "status" : "revision only";

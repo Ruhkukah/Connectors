@@ -47,6 +47,9 @@ struct FullOrderLogNativeRow {
 };
 using FullOrderLogNativeRowPtr = std::shared_ptr<const FullOrderLogNativeRow>;
 
+[[nodiscard]] bool full_order_log_clearing_republish(const FullOrderLogNativeRow& before,
+                                                     const FullOrderLogNativeRow& after);
+
 // Key by both physical identity and current natural key. A sparse replAct row
 // names a physical row; an old ID cannot retire a replacement under the same ISIN.
 class FullOrderLogNativeRows {

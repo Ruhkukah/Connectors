@@ -120,6 +120,29 @@ void finish(FullOrderLogNativeRow& row) {
 }
 } // namespace
 
+bool full_order_log_clearing_republish(const FullOrderLogNativeRow& before, const FullOrderLogNativeRow& after) {
+    if (!before.terms_proven || !after.terms_proven || before.table != after.table ||
+        before.layout_sha256 != after.layout_sha256 || before.columns.size() != after.columns.size() ||
+        before.repl_rev >= after.repl_rev)
+        return false;
+    bool clearing_changed = false;
+    for (std::size_t n = 0; n < before.columns.size(); ++n) {
+        const auto& a = before.columns[n];
+        const auto& b = after.columns[n];
+        if (a.name != b.name || a.type != b.type || a.is_null != b.is_null)
+            return false;
+        if (a.raw_hex == b.raw_hex || effective_value(a) == effective_value(b))
+            continue;
+        if (a.name == "replRev")
+            continue;
+        if (a.is_null || (a.name != "settlement_price" && a.name != "settlement_price_clr" &&
+                          a.name != "step_price_clr" && a.name != "last_cl_quote"))
+            return false;
+        clearing_changed = true;
+    }
+    return clearing_changed;
+}
+
 FullOrderLogNativeRowPtr FullOrderLogNativeRows::owner(generated::TableCode table, std::int64_t id) const {
     auto it = physical_.find({table, id});
     return it == physical_.end() ? nullptr : it->second;
