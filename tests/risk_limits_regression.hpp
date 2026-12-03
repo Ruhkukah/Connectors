@@ -3,6 +3,10 @@
 #include <climits>
 #include <iostream>
 #include <stdexcept>
+#ifdef MOEX_COUNT_ADMISSION_EDGES
+std::uint64_t admission_edges();
+#endif
+
 namespace moex::connector_host::regression::risk_limits {
 using namespace moex::connector_host;
 namespace tr = moex::plaza2_trade;
@@ -155,12 +159,21 @@ inline void run() {
     std::int64_t slowest{};
     for (int i = 0; i < 8; ++i) {
         const auto start = OrderManager::Clock::now();
+#ifdef MOEX_COUNT_ADMISSION_EDGES
+        const auto prior_edges = admission_edges();
+#endif
         require(indexed.place(add("indexed-" + std::to_string(i), 42, "100")).empty(),
                 "indexed risk fixture rejected valid headroom");
+#ifdef MOEX_COUNT_ADMISSION_EDGES
+        const auto work = admission_edges() - prior_edges;
+        require(work > 0 && work < 15000, "admission work exceeded indexed lookup budget");
+#endif
         slowest = std::max(
             slowest, std::chrono::duration_cast<std::chrono::microseconds>(OrderManager::Clock::now() - start).count());
     }
+#ifndef MOEX_COUNT_ADMISSION_EDGES
     require(slowest < 1000, "position admission scanned 150k order history");
+#endif
     std::cout << "150k indexed admission max_us=" << slowest << "\n";
     Fixture extremes;
     extremes.config.risk.max_position_by_isin = {{42, INT64_MAX}};
