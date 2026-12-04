@@ -200,8 +200,11 @@ std::string_view full_order_log_definition_change(const DtcSecurityDefinitionSna
                     old_id.future_instruments_fixed_sha256, id.future_instruments_fixed_sha256);
     if (comparable != before)
         return {};
-    if (clearing)
-        return "clearing";
+    if (clearing) {
+        if (limits)
+            return status ? "status and limits and clearing" : "limits and clearing";
+        return status ? "status and clearing" : "clearing";
+    }
     if (limits)
         return status ? "status and limits" : "limits";
     return status ? "status" : "revision only";

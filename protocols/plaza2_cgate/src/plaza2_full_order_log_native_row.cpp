@@ -135,8 +135,11 @@ bool full_order_log_clearing_republish(const FullOrderLogNativeRow& before, cons
             continue;
         if (a.name == "replRev")
             continue;
-        if (a.is_null || (a.name != "settlement_price" && a.name != "settlement_price_clr" &&
-                          a.name != "step_price_clr" && a.name != "last_cl_quote"))
+        if (!a.is_null && before.table == "fut_sess_contents" &&
+            (a.name == "state" || a.name == "limit_up" || a.name == "limit_down"))
+            continue;
+        if (a.is_null ||
+            (a.name != "settlement_price" && a.name != "settlement_price_clr" && a.name != "step_price_clr"))
             return false;
         clearing_changed = true;
     }

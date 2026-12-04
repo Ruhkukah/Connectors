@@ -810,76 +810,8 @@ static void test_snapshot_admission_capture() {
     }
     fs::remove_all(root);
 }
-static void clearing_republication_fixtures() {
-    {
-        FullOrderLogNativeRow before{.table = "fut_sess_contents", .terms_proven = true, .repl_rev = 2292};
-        before.columns.push_back({"base_contract_code", "c25", "414c5253004e5900000000000000000000000000000000000000"});
-        before.columns.push_back({"name", "c75",
-                                  "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e3236003236000000000000000000"
-                                  "00000000000000000000000000000000000000000000000000000000000000000000"});
-        before.columns.push_back({"replRev", "i8", "f408000000000000"});
-        before.columns.push_back({"short_isin", "c25", "414c5a3600000000000000000000000000000000000000000000"});
-        before.columns.push_back({"step_price_clr", "d16.5", "0510000000000000000000"});
-        auto after = before;
-        after.repl_rev = 2651;
-        after.columns[0].raw_hex = "414c5253004e59004d0000000000000000000000000000000000";
-        after.columns[1].raw_hex = "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e323600323600e520e8ece5ededf"
-                                   "be50020cfe8ddebd1e800e5ededfbe500e2e5ededfbe520e8ece5ededfbe500000000";
-        after.columns[2].raw_hex = "5b0a000000000000";
-        after.columns[3].raw_hex = "414c5a3600004c54000000000000000000000000000000000000";
-        after.columns[4].raw_hex = "0510000000000001000000";
-        require(full_order_log_clearing_republish(before, after), "clearing plus native padding");
-        before.columns.push_back({"step_price", "i4", "01000000"});
-        after.columns.push_back({"step_price", "i4", "02000000"});
-        require(!full_order_log_clearing_republish(before, after), "mixed trading term and clearing change");
-    }
-    {
-        FullOrderLogNativeRow before{.table = "fut_instruments", .terms_proven = true, .repl_rev = 110};
-        before.columns.push_back({"base_contract_code", "c25", "414c525300000000000000000000000000000000000000000000"});
-        before.columns.push_back({"isin", "c25", "414c52532d31322e323600000000000000000000000000000000"});
-        before.columns.push_back({"name", "c75",
-                                  "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e3236000000000000000000000000"
-                                  "00000000000000000000000000000000000000000000000000000000000000000000"});
-        before.columns.push_back({"replRev", "i8", "6e00000000000000"});
-        before.columns.push_back({"short_isin", "c25", "414c5a3600000000000000000000000000000000000000000000"});
-        before.columns.push_back({"step_price_clr", "d16.5", "0510000000000000000000"});
-        auto after = before;
-        after.repl_rev = 490;
-        after.columns[0].raw_hex = "414c5253004e59004d0000000000000000000000000000000000";
-        after.columns[1].raw_hex = "414c52532d31322e323600323600000000000000000000000000";
-        after.columns[2].raw_hex = "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e323600323600e520e8ece5ededf"
-                                   "be50020cfe8ddebd1e800e5ededfbe500e2e5ededfbe520e8ece5ededfbe500000000";
-        after.columns[3].raw_hex = "ea01000000000000";
-        after.columns[4].raw_hex = "414c5a3600004c54000000000000000000000000000000000000";
-        after.columns[5].raw_hex = "0510000000000001000000";
-        require(full_order_log_clearing_republish(before, after), "clearing plus native padding");
-        before.columns.push_back({"step_price", "i4", "01000000"});
-        after.columns.push_back({"step_price", "i4", "02000000"});
-        require(!full_order_log_clearing_republish(before, after), "mixed trading term and clearing change");
-    }
-    {
-        FullOrderLogNativeRow before{.table = "fut_sess_contents", .terms_proven = true, .repl_rev = 2651};
-        before.columns.push_back({"name", "c75",
-                                  "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e323600323600e520e8ece5ededfb"
-                                  "e50020cfe8ddebd1e800e5ededfbe500e2e5ededfbe520e8ece5ededfbe500000000"});
-        before.columns.push_back({"replRev", "i8", "5b0a000000000000"});
-        before.columns.push_back({"settlement_price_clr", "d16.5", "051000000000345b000000"});
-        auto after = before;
-        after.repl_rev = 2958;
-        after.columns[0].raw_hex = "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e32360032360020e8ece5ededfbe"
-                                   "500e500e50000e8ece5ededfbe500edeee2e5ededfbe520e8ece5ededfbe500000000";
-        after.columns[1].raw_hex = "8e0b000000000000";
-        after.columns[2].raw_hex = "0510000000003462000000";
-        require(full_order_log_clearing_republish(before, after), "clearing plus native padding");
-        before.columns.push_back({"step_price", "i4", "01000000"});
-        after.columns.push_back({"step_price", "i4", "02000000"});
-        require(!full_order_log_clearing_republish(before, after), "mixed trading term and clearing change");
-    }
-}
-
 int main() {
     try {
-        clearing_republication_fixtures();
         test_snapshot_admission_capture();
         test_complete_refdata_terms();
         test_native_refdata_digest();

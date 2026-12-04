@@ -1514,6 +1514,136 @@ void complete_fol_identity(Replay& source) {
     identity.session->has_current_status = true;
     identity.session->current_status = 1;
 }
+
+using moex::plaza2::cgate::FullOrderLogNativeRow;
+void verify_clearing_session(FullOrderLogNativeRow before, FullOrderLogNativeRow after, std::string_view expected,
+                             std::string_view wire_value) {
+    auto cfg = config();
+    cfg.source_mode = DtcSourceMode::LiveTest;
+    Harness h(cfg);
+    complete_fol_identity(h.source);
+    const auto publish = [&](FullOrderLogNativeRow row) {
+        std::ranges::sort(row.columns, {}, &moex::plaza2::cgate::FullOrderLogNativeColumn::name);
+        const bool session = row.table == "fut_sess_contents";
+        auto& s = h.source.state;
+        auto& id = edit_fol_identity(s);
+        auto& i = *id.instrument;
+        auto& source = session ? s.future_sess_contents_provenance : s.future_instruments_provenance;
+        source.repl_rev = row.repl_rev;
+        s.definition_source_provenance = i.definition_source_provenance = source;
+        if (session)
+            i.future_session_terms->source = source;
+        for (const auto& c : row.columns) {
+            if (c.name == "state")
+                i.state = i.current_session_state = c.raw_hex == "01000000" ? 1 : 5;
+            if (c.name == "limit_up") {
+                auto& terms = *i.future_session_terms;
+                terms.raw_limit_up->units = c.raw_hex == "0510000000000001000000" ? 100000 : 200000;
+                terms.bounds = evaluate_future_price_bounds(terms);
+            }
+        }
+        // Reduced native witnesses stand in for two distinct validated fixed digests.
+        row.fixed_sha256.assign(64, row.repl_rev == before.repl_rev ? 'a' : 'b');
+        (session ? id.future_sess_contents_fixed_sha256 : id.future_instruments_fixed_sha256) = row.fixed_sha256;
+        (session ? id.future_sess_contents_row : id.future_instruments_row) =
+            std::make_shared<FullOrderLogNativeRow>(std::move(row));
+        ++s.definition_revision;
+    };
+    publish(before);
+    h.logon();
+    h.subscribe();
+    check(!h.eof && h.count(145) == 2, "subscribed before clearing");
+    h.got.clear();
+    publish(after);
+    h.pump(3);
+    if (expected.empty()) {
+        check(h.eof && h.count(5) == 1, "clearing with an unapproved field must log off");
+        return;
+    }
+    check(!h.eof && !h.count(5) && !h.count(145) && h.count(700) == 1 && h.count(701) == 1,
+          "clearing acknowledged once without logoff or depth resnapshot");
+    const auto text = Read(h.first(701).payload).s.at(3);
+    check(text.find("change=" + std::string(expected) + ";") != text.npos && text.find(wire_value) != text.npos,
+          "clearing acknowledgement includes categories and new native clearing value");
+}
+static void clearing_republication_fixtures() {
+    {
+        FullOrderLogNativeRow before{.table = "fut_sess_contents", .terms_proven = true, .repl_rev = 2292};
+        before.columns.push_back({"base_contract_code", "c25", "414c5253004e5900000000000000000000000000000000000000"});
+        before.columns.push_back({"name", "c75",
+                                  "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e3236003236000000000000000000"
+                                  "00000000000000000000000000000000000000000000000000000000000000000000"});
+        before.columns.push_back({"replRev", "i8", "f408000000000000"});
+        before.columns.push_back({"short_isin", "c25", "414c5a3600000000000000000000000000000000000000000000"});
+        before.columns.push_back({"step_price_clr", "d16.5", "0510000000000000000000"});
+        auto after = before;
+        after.repl_rev = 2651;
+        after.columns[0].raw_hex = "414c5253004e59004d0000000000000000000000000000000000";
+        after.columns[1].raw_hex = "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e323600323600e520e8ece5ededf"
+                                   "be50020cfe8ddebd1e800e5ededfbe500e2e5ededfbe520e8ece5ededfbe500000000";
+        after.columns[2].raw_hex = "5b0a000000000000";
+        after.columns[3].raw_hex = "414c5a3600004c54000000000000000000000000000000000000";
+        after.columns[4].raw_hex = "0510000000000001000000";
+        const auto value = "step_price_clr=d16.5:0510000000000000000000->d16.5:0510000000000001000000";
+        verify_clearing_session(before, after, "clearing", value);
+        auto deposit_before = before;
+        auto deposit_after = after;
+        deposit_before.columns.push_back({"buy_deposit", "d16.2", "02100000000000000100"});
+        deposit_after.columns.push_back({"buy_deposit", "d16.2", "02100000000000000200"});
+        verify_clearing_session(deposit_before, deposit_after, "", value);
+        before.columns.push_back({"limit_up", "d16.5", "0510000000000001000000"});
+        after.columns.push_back({"limit_up", "d16.5", "0510000000000002000000"});
+        verify_clearing_session(before, after, "limits and clearing", value);
+        before.columns.push_back({"state", "i4", "01000000"});
+        after.columns.push_back({"state", "i4", "05000000"});
+        verify_clearing_session(before, after, "status and limits and clearing", value);
+    }
+    {
+        FullOrderLogNativeRow before{.table = "fut_instruments", .terms_proven = true, .repl_rev = 110};
+        before.columns.push_back({"base_contract_code", "c25", "414c525300000000000000000000000000000000000000000000"});
+        before.columns.push_back({"isin", "c25", "414c52532d31322e323600000000000000000000000000000000"});
+        before.columns.push_back({"name", "c75",
+                                  "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e3236000000000000000000000000"
+                                  "00000000000000000000000000000000000000000000000000000000000000000000"});
+        before.columns.push_back({"replRev", "i8", "6e00000000000000"});
+        before.columns.push_back({"short_isin", "c25", "414c5a3600000000000000000000000000000000000000000000"});
+        before.columns.push_back({"step_price_clr", "d16.5", "0510000000000000000000"});
+        auto after = before;
+        after.repl_rev = 490;
+        after.columns[0].raw_hex = "414c5253004e59004d0000000000000000000000000000000000";
+        after.columns[1].raw_hex = "414c52532d31322e323600323600000000000000000000000000";
+        after.columns[2].raw_hex = "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e323600323600e520e8ece5ededf"
+                                   "be50020cfe8ddebd1e800e5ededfbe500e2e5ededfbe520e8ece5ededfbe500000000";
+        after.columns[3].raw_hex = "ea01000000000000";
+        after.columns[4].raw_hex = "414c5a3600004c54000000000000000000000000000000000000";
+        after.columns[5].raw_hex = "0510000000000001000000";
+        verify_clearing_session(before, after, "clearing",
+                                "step_price_clr=d16.5:0510000000000000000000->d16.5:0510000000000001000000");
+        before.columns.push_back({"step_price", "d16.5", "0510000000000001000000"});
+        after.columns.push_back({"step_price", "d16.5", "0510000000000002000000"});
+        verify_clearing_session(before, after, "", "");
+    }
+    {
+        FullOrderLogNativeRow before{.table = "fut_sess_contents", .terms_proven = true, .repl_rev = 2651};
+        before.columns.push_back({"name", "c75",
+                                  "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e323600323600e520e8ece5ededfb"
+                                  "e50020cfe8ddebd1e800e5ededfbe500e2e5ededfbe520e8ece5ededfbe500000000"});
+        before.columns.push_back({"replRev", "i8", "5b0a000000000000"});
+        before.columns.push_back({"settlement_price_clr", "d16.5", "051000000000345b000000"});
+        auto after = before;
+        after.repl_rev = 2958;
+        after.columns[0].raw_hex = "d4fcfef7e5f0f1edfbe920eaeeedf2f0e0eaf220414c52532d31322e32360032360020e8ece5ededfbe"
+                                   "500e500e50000e8ece5ededfbe500edeee2e5ededfbe520e8ece5ededfbe500000000";
+        after.columns[1].raw_hex = "8e0b000000000000";
+        after.columns[2].raw_hex = "0510000000003462000000";
+        const auto value = "settlement_price_clr=d16.5:051000000000345b000000->d16.5:0510000000003462000000";
+        verify_clearing_session(before, after, "clearing", value);
+        before.columns.push_back({"state", "i4", "01000000"});
+        after.columns.push_back({"state", "i4", "05000000"});
+        verify_clearing_session(before, after, "status and clearing", value);
+    }
+}
+
 void full_order_log_provenance_policy() {
     auto c = config();
     c.source_mode = DtcSourceMode::LiveTest;
@@ -2219,6 +2349,7 @@ int main(int argc, char** argv) {
     float32_wire_representability();
     bounds();
     full_order_log_borrowed_status();
+    clearing_republication_fixtures();
     full_order_log_provenance_policy();
     full_order_log_committed_depth();
     throwing_source();

@@ -156,6 +156,9 @@ inline void run() {
         rows[i].public_amount = rows[i].public_amount_rest = 1;
     }
     indexed.observe_orders(rows, true);
+#ifdef MOEX_COUNT_ADMISSION_EDGES
+    std::uint64_t max_edges{};
+#endif
     std::int64_t slowest{};
     for (int i = 0; i < 8; ++i) {
         const auto start = OrderManager::Clock::now();
@@ -166,12 +169,15 @@ inline void run() {
                 "indexed risk fixture rejected valid headroom");
 #ifdef MOEX_COUNT_ADMISSION_EDGES
         const auto work = admission_edges() - prior_edges;
+        max_edges = std::max(max_edges, work);
         require(work > 0 && work < 15000, "admission work exceeded indexed lookup budget");
 #endif
         slowest = std::max(
             slowest, std::chrono::duration_cast<std::chrono::microseconds>(OrderManager::Clock::now() - start).count());
     }
-#ifndef MOEX_COUNT_ADMISSION_EDGES
+#ifdef MOEX_COUNT_ADMISSION_EDGES
+    std::cout << "150k orders max_edges=" << max_edges << "\n";
+#else
     require(slowest < 1000, "position admission scanned 150k order history");
 #endif
     std::cout << "150k indexed admission max_us=" << slowest << "\n";
