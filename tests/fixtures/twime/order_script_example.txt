@@ -1,0 +1,6 @@
+# Example order script for scenario twime_live_test_order_script (validated by the CLI tests only).
+new A buy 101.5 day expect=accepted
+replace A 101 expect=replaced
+cancel A expect=cancelled
+new R sell 999 day expect=rejected
+mass-cancel expect=mass-cancelled:0

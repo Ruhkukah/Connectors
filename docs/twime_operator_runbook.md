@@ -82,6 +82,54 @@ one lot cannot fill in the second or so the order rests. The endpoint gate
 refuses hostnames that contain `moex` or `spectra`, so resolve the TEST name
 first and pass its address.
 
+## Order scripts on TEST
+
+Scenario `twime_live_test_order_script` runs a short script of order requests
+on one instrument and one account, with the same arms as the order check:
+
+```bash
+build/apps/moex_twime_cert_runner \
+  --profile-id twime_test_t1 \
+  --endpoint-host <TEST gateway address> --endpoint-port <TWIME port> \
+  --external-test-endpoint-enabled true \
+  --armed-test-network --armed-test-session --armed-test-order-send \
+  --credentials-source file --credentials-file <local login file> \
+  --scenario-id twime_live_test_order_script \
+  --order-script <script file> \
+  --order-security-id <SecurityID> --order-account <7-character client code> \
+  --output-dir <run folder>
+```
+
+One request per line; `#` starts a comment; every line states the result it
+expects:
+
+```text
+new A buy 5200 day expect=accepted
+replace A 5190 expect=replaced
+cancel A expect=cancelled
+new R sell 5600 day expect=rejected
+new S sell 5272 ioc expect=filled
+mass-cancel expect=mass-cancelled:2
+```
+
+- `new <label> buy|sell <price> day|ioc|fok [qty=N] [account=XXXXXXX]` with
+  `expect=accepted|rejected|filled|not-filled`. `qty` above 1 needs
+  `--order-max-quantity` (at most 10); `account=` exists to check a refusal.
+- `cancel <label>` and `replace <label> <price>` act on an earlier order; after
+  a replace the label names the new order.
+- `mass-cancel` covers only the script's instrument and account.
+
+The script sends one request at a time and stops at the first result that
+differs from the expected one, or at the first request with no answer within
+`--order-response-timeout-ms`, which it never repeats. Whenever it stops it
+sends one cancel for each of its own orders still resting, then ends the
+session. The summary has each step's outcome, the clean-up, the quantity bought
+and sold, and any order that may still rest. Only `passed` exits with 0.
+
+`--hold-ms N` keeps a `twime_live_test_session_heartbeat` session open for N
+milliseconds (at most one hour) and fails if it leaves `Active`; the summary
+counts the heartbeats each way.
+
 ## Prohibited in Phase 2F
 
 - production endpoints

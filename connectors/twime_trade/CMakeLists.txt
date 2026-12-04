@@ -2,6 +2,7 @@ add_library(moex_twime_trade STATIC
     src/twime_cert_scenario_runner.cpp
     src/twime_fake_transport.cpp
     src/twime_live_order_check.cpp
+    src/twime_live_order_script.cpp
     src/twime_live_session_runner.cpp
     src/twime_manual_operator_gate.cpp
     src/twime_order_flow.cpp

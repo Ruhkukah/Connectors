@@ -136,7 +136,7 @@ moex_add_twime_case_runner(twime_live_runner_tests tests/twime_trade
     twime_session_health_test twime_session_persistence_test twime_live_session_runner_test
     twime_live_session_reject_test twime_live_session_establish_timeout_test
     twime_live_session_reconnect_disabled_test twime_live_session_reconnect_enabled_test
-    twime_live_order_check_test)
+    twime_live_order_check_test twime_live_order_script_test)
 
 add_custom_target(twime_codegen_check
     COMMAND "${MOEX_TOOLS_BUILD_DIR}/twime_codegen"
@@ -364,6 +364,46 @@ add_test(
         --validate-only
         --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-flags-session")
 set_tests_properties(twime_cert_runner_order_flags_need_order_scenario PROPERTIES WILL_FAIL TRUE)
+set(MOEX_TWIME_ORDER_SCRIPT_ARGS
+    --profile-id twime_order_script_cli
+    --endpoint-host 127.0.0.1
+    --endpoint-port 9
+    --scenario-id twime_live_test_order_script
+    --order-script "${MOEX_SOURCE_ROOT}/tests/fixtures/twime/order_script_example.txt"
+    --order-security-id 347990
+    --order-account TST0001
+    --validate-only)
+add_test(
+    NAME twime_cert_runner_order_script_requires_order_arm
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_SCRIPT_ARGS}
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-script-unarmed")
+set_tests_properties(twime_cert_runner_order_script_requires_order_arm PROPERTIES WILL_FAIL TRUE)
+add_test(
+    NAME twime_cert_runner_order_script_validates
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_SCRIPT_ARGS}
+        --armed-test-order-send
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-script-armed")
+add_test(
+    NAME twime_cert_runner_order_script_refuses_single_order_flags
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_SCRIPT_ARGS}
+        --armed-test-order-send
+        --order-side buy
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-script-side")
+set_tests_properties(twime_cert_runner_order_script_refuses_single_order_flags PROPERTIES WILL_FAIL TRUE)
+add_test(
+    NAME twime_cert_runner_hold_needs_heartbeat_scenario
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        --profile-id twime_hold_cli
+        --endpoint-host 127.0.0.1
+        --endpoint-port 9
+        --scenario-id twime_live_test_session_establish
+        --hold-ms 1000
+        --validate-only
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-hold-establish")
+set_tests_properties(twime_cert_runner_hold_needs_heartbeat_scenario PROPERTIES WILL_FAIL TRUE)
 
 add_test(
     NAME spec_indexer_local_fixture

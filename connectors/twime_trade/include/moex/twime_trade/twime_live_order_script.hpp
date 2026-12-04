@@ -1,0 +1,216 @@
+#pragma once
+
+#include "moex/twime_trade/twime_live_session_runner.hpp"
+#include "moex/twime_trade/twime_order_flow.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace moex::twime_trade {
+
+// A scripted order check on a TEST session: a short list of order requests on one instrument and one account,
+// sent one at a time, each with the result the operator expects. It covers what the one-order check does not:
+// replace, mass cancel, rejections and trades.
+//
+// Rules:
+// - One request at a time; the next is sent only once the previous one is settled.
+// - A request whose outcome is unknown is never repeated, and the script stops there.
+// - The script stops at the first result that differs from the expected one.
+// - Whenever it stops, finished or not, it sends one cancel for each of its own orders still resting, then ends
+//   the session with Terminate. A mass cancel is limited to the script's instrument and account.
+
+enum class TwimeScriptAction {
+    New,
+    Cancel,
+    Replace,
+    MassCancel,
+};
+
+enum class TwimeScriptExpect {
+    // New: accepted and resting, nothing filled.
+    Accepted,
+    // Any request: the exchange refused it.
+    Rejected,
+    // New: the whole quantity traded.
+    Filled,
+    // New (IOC/FOK): accepted, nothing traded, nothing left resting.
+    NotFilled,
+    // Cancel: the exchange confirmed the cancel.
+    Cancelled,
+    // Replace: the exchange confirmed the replacement.
+    Replaced,
+    // MassCancel: accepted, with the given number of orders cancelled (when stated).
+    MassCancelled,
+};
+
+struct TwimeScriptStep {
+    TwimeScriptAction action{TwimeScriptAction::New};
+    // New: the name later steps use for the order. Cancel / Replace: the order they act on.
+    std::string label;
+    TwimeOrderSide side{TwimeOrderSide::Buy};
+    std::int64_t price_mantissa{0};
+    std::uint32_t quantity{1};
+    TwimeOrderTimeInForce time_in_force{TwimeOrderTimeInForce::Day};
+    // New only: another account, to check that the exchange refuses it. Empty: the script's account.
+    std::string account;
+    TwimeScriptExpect expect{TwimeScriptExpect::Accepted};
+    // MassCancel: the number of orders the exchange must report as cancelled; negative: not checked.
+    std::int32_t expect_affected{-1};
+    // The script line, for the logs.
+    std::string text;
+};
+
+struct TwimeOrderScriptParseResult {
+    std::vector<TwimeScriptStep> steps;
+    std::string error; // empty when the whole script parsed
+};
+
+// One step per line, '#' starts a comment. Prices are decimal (at most 5 decimals).
+//   new <label> buy|sell <price> day|ioc|fok [qty=N] [account=XXXXXXX] expect=accepted|rejected|filled|not-filled
+//   cancel <label> expect=cancelled|rejected
+//   replace <label> <price> expect=replaced|rejected
+//   mass-cancel expect=mass-cancelled[:N]|rejected
+[[nodiscard]] TwimeOrderScriptParseResult twime_parse_order_script(std::string_view text);
+[[nodiscard]] std::string_view twime_script_expect_name(TwimeScriptExpect expect) noexcept;
+
+struct TwimeLiveOrderScriptConfig {
+    std::int32_t security_id{0};
+    // The 7-character client code every request uses (a New step may name another one to test a refusal).
+    std::string account;
+    std::vector<TwimeScriptStep> steps;
+    // ClOrdID of the first request; each later request takes the next one. Must be above every ClOrdID this
+    // login has used.
+    std::uint64_t first_cl_ord_id{0};
+    // Largest quantity a New step may ask for.
+    std::uint32_t max_quantity{1};
+    std::size_t max_steps{30};
+    std::uint32_t session_active_timeout_ms{10000};
+    // For each request's answer.
+    std::uint32_t response_timeout_ms{5000};
+    // How long an accepted IOC/FOK order, or the orders hit by a mass cancel, may take to report their end.
+    std::uint32_t settle_timeout_ms{2000};
+    std::uint32_t close_timeout_ms{5000};
+};
+
+enum class TwimeScriptStepOutcome {
+    NotRun,
+    AsExpected,
+    Unexpected,
+    // No answer in time, or the session ended first; never repeated.
+    Unknown,
+    // The order flow refused to send it; nothing reached the exchange.
+    NotSent,
+};
+
+[[nodiscard]] std::string_view twime_script_step_outcome_name(TwimeScriptStepOutcome outcome) noexcept;
+
+struct TwimeScriptStepResult {
+    std::string text;
+    TwimeScriptStepOutcome outcome{TwimeScriptStepOutcome::NotRun};
+    // What the exchange did, in words.
+    std::string observed;
+    std::uint64_t cl_ord_id{0};
+    std::int64_t order_id{0};
+    std::int64_t reject_code{0};
+    std::uint64_t filled_qty{0};
+    std::uint64_t answer_ms{0};
+};
+
+struct TwimeLiveOrderScriptResult {
+    // Every step ran with the expected result, and the clean-up left nothing resting.
+    bool passed{false};
+    std::string detail;
+    std::vector<TwimeScriptStepResult> steps;
+    // Cancels sent by the clean-up, and how many were confirmed.
+    std::size_t cleanup_cancels_sent{0};
+    std::size_t cleanup_cancels_confirmed{0};
+    // Orders of this script that may still rest (outcome unknown, or the clean-up could not cancel them).
+    std::vector<std::int64_t> orders_possibly_resting;
+    bool outcome_unknown{false};
+    // Quantity bought less quantity sold across the script's trades.
+    std::int64_t net_position{0};
+    std::uint64_t bought_qty{0};
+    std::uint64_t sold_qty{0};
+    bool session_closed_cleanly{false};
+};
+
+class TwimeLiveOrderScript {
+  public:
+    // The runner must have order sending armed for TEST and must not be started yet; the script starts it.
+    TwimeLiveOrderScript(TwimeLiveOrderScriptConfig config, TwimeLiveSessionRunner& runner, TwimeSessionClock& clock);
+    ~TwimeLiveOrderScript();
+
+    TwimeLiveOrderScript(const TwimeLiveOrderScript&) = delete;
+    TwimeLiveOrderScript& operator=(const TwimeLiveOrderScript&) = delete;
+
+    // Checks the configuration and the arms, then starts the session. False if nothing will be sent.
+    bool start();
+    // One step: polls the session, reads the order events and sends what comes next. False once finished.
+    bool poll_once();
+
+    [[nodiscard]] bool finished() const noexcept;
+    [[nodiscard]] const TwimeLiveOrderScriptResult& result() const noexcept;
+    [[nodiscard]] const std::vector<std::string>& log_lines() const noexcept;
+    // Null until start() has attached it.
+    [[nodiscard]] const TwimeOrderFlow* order_flow() const noexcept;
+
+  private:
+    enum class Phase {
+        NotStarted,
+        WaitingForSession,
+        RunningStep,
+        Cleanup,
+        Closing,
+        Finished,
+    };
+
+    [[nodiscard]] std::optional<std::string> configuration_problem() const;
+    void read_order_events();
+    void advance();
+    void start_step();
+    void check_step();
+    void finish_step(TwimeScriptStepOutcome outcome, std::string observed);
+    void begin_cleanup(std::string reason);
+    void advance_cleanup();
+    void close();
+    void stop_without_session(std::string detail);
+    [[nodiscard]] const TwimeTrackedOrder* order_of(std::int64_t order_id) const;
+    [[nodiscard]] static bool resting(const TwimeTrackedOrder& order) noexcept;
+    void log(std::string line);
+
+    TwimeLiveOrderScriptConfig config_;
+    TwimeLiveSessionRunner& runner_;
+    TwimeSessionClock& clock_;
+    std::unique_ptr<TwimeOrderFlow> flow_;
+    Phase phase_{Phase::NotStarted};
+    std::uint64_t deadline_ms_{0};
+    std::size_t step_index_{0};
+    // The current request and what has been seen of it.
+    std::uint64_t pending_cl_ord_id_{0};
+    std::uint64_t sent_ms_{0};
+    bool answered_{false};
+    bool rejected_{false};
+    bool uncertain_{false};
+    bool not_sent_{false};
+    std::int64_t answer_order_id_{0};
+    std::int32_t affected_orders_{0};
+    std::uint64_t settle_deadline_ms_{0};
+    // label -> current OrderID (a replace moves the label to the new order).
+    std::unordered_map<std::string, std::int64_t> labels_;
+    // Every OrderID this script created, in order.
+    std::vector<std::int64_t> own_orders_;
+    // Clean-up: the cancel in flight and the orders still to go.
+    std::vector<std::int64_t> cleanup_queue_;
+    std::int64_t cleanup_order_id_{0};
+    bool stopped_early_{false};
+    std::string stop_reason_;
+    TwimeLiveOrderScriptResult result_{};
+    std::vector<std::string> log_lines_;
+};
+
+} // namespace moex::twime_trade

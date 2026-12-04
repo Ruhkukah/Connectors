@@ -1,0 +1,362 @@
+#include "moex/twime_trade/twime_live_order_script.hpp"
+
+#include "twime_live_session_test_support.hpp"
+#include "twime_order_flow_test_support.hpp"
+
+#include <chrono>
+#include <exception>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <thread>
+
+namespace {
+
+using namespace moex::twime_trade;
+using moex::twime_sbe::DecodedTwimeMessage;
+using moex::twime_sbe::TwimeFieldValue;
+using moex::twime_sbe::test::require;
+using moex::twime_trade::test::decode_bytes;
+using moex::twime_trade::test::encode_bytes;
+using moex::twime_trade::test::find_field;
+using moex::twime_trade::test::make_message;
+using moex::twime_trade::test::make_request;
+
+constexpr std::uint64_t kWallClockMs = 1'800'000'000'000ULL;
+constexpr std::uint64_t kFirstClOrdId = 1'796'400'000'000ULL;
+constexpr std::int32_t kSecurityId = 4519450;
+constexpr auto kServerTimeout = std::chrono::milliseconds(5000);
+
+struct Harness {
+    Harness() {
+        config = moex::twime_trade::test::make_live_session_config(server.port(), "order_script_test");
+        config.session.inbound_silence_timeout_intervals = 0;
+        config.tcp.runtime_arm_state.test_order_send_armed = true;
+        runner = std::make_unique<TwimeLiveSessionRunner>(config, persistence, clock);
+        runner->set_time_source([this] { return runner_clock(); });
+        runner->set_wall_clock_source([] { return kWallClockMs; });
+    }
+
+    moex::test::LocalTcpServer server;
+    moex::twime_trade::test::ScopedEnvVar credentials{"MOEX_TWIME_TEST_CREDENTIALS", "LOGIN"};
+    TwimeInMemorySessionPersistenceStore persistence;
+    TwimeSessionClock clock{0};
+    moex::twime_trade::test::ManualRunnerClock runner_clock;
+    TwimeLiveSessionConfig config;
+    std::unique_ptr<TwimeLiveSessionRunner> runner;
+};
+
+TwimeLiveOrderScriptConfig make_config(std::string_view script) {
+    const auto parsed = twime_parse_order_script(script);
+    require(parsed.error.empty(), "test script must parse: " + parsed.error);
+    TwimeLiveOrderScriptConfig config;
+    config.security_id = kSecurityId;
+    config.account = "TST0001";
+    config.steps = parsed.steps;
+    config.first_cl_ord_id = kFirstClOrdId;
+    config.session_active_timeout_ms = 60000;
+    config.response_timeout_ms = 60000;
+    config.close_timeout_ms = 60000;
+    return config;
+}
+
+DecodedTwimeMessage next_client_message(moex::test::LocalTcpServer& server) {
+    while (true) {
+        auto frame = server.receive_exact(8, kServerTimeout);
+        const auto block_length = static_cast<std::size_t>(std::to_integer<std::uint8_t>(frame[0])) |
+                                  (static_cast<std::size_t>(std::to_integer<std::uint8_t>(frame[1])) << 8U);
+        if (block_length > 0) {
+            const auto body = server.receive_exact(block_length, kServerTimeout);
+            frame.insert(frame.end(), body.begin(), body.end());
+        }
+        auto decoded = decode_bytes(frame);
+        if (decoded.metadata->name != "Sequence") {
+            return decoded;
+        }
+    }
+}
+
+DecodedTwimeMessage expect_message(moex::test::LocalTcpServer& server, std::string_view name) {
+    auto message = next_client_message(server);
+    require(message.metadata->name == name,
+            "expected " + std::string(name) + ", got " + std::string(message.metadata->name));
+    return message;
+}
+
+std::uint64_t cl_ord_id_of(const DecodedTwimeMessage& message) {
+    return find_field(message, "ClOrdID")->value.unsigned_value;
+}
+
+void establish(moex::test::LocalTcpServer& server) {
+    require(server.wait_for_client(kServerTimeout), "expected the script to connect");
+    static_cast<void>(expect_message(server, "Establish"));
+    server.send_bytes(
+        encode_bytes(make_message("EstablishmentAck", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(11)}})));
+}
+
+void answer_terminate(moex::test::LocalTcpServer& server) {
+    static_cast<void>(expect_message(server, "Terminate"));
+    server.send_bytes(encode_bytes(make_request("Terminate")));
+    server.close_client();
+}
+
+std::vector<std::byte> accept_new(const DecodedTwimeMessage& order, std::int64_t order_id) {
+    return encode_bytes(make_message(
+        "NewOrderSingleResponse",
+        {{"ClOrdID", TwimeFieldValue::unsigned_integer(cl_ord_id_of(order))},
+         {"OrderID", TwimeFieldValue::signed_integer(order_id)},
+         {"Price", TwimeFieldValue::decimal(find_field(order, "Price")->value.decimal5.mantissa)},
+         {"SecurityID", TwimeFieldValue::signed_integer(kSecurityId)},
+         {"OrderQty", TwimeFieldValue::unsigned_integer(find_field(order, "OrderQty")->value.unsigned_value)},
+         {"Side", TwimeFieldValue::unsigned_integer(find_field(order, "Side")->value.unsigned_value)}}));
+}
+
+std::vector<std::byte> fill(std::uint64_t cl_ord_id, std::int64_t order_id, std::int64_t price, std::int64_t trade_id) {
+    return encode_bytes(
+        make_message("ExecutionSingleReport", {{"ClOrdID", TwimeFieldValue::unsigned_integer(cl_ord_id)},
+                                               {"OrderID", TwimeFieldValue::signed_integer(order_id)},
+                                               {"SecurityID", TwimeFieldValue::signed_integer(kSecurityId)},
+                                               {"LastPx", TwimeFieldValue::decimal(price)},
+                                               {"LastQty", TwimeFieldValue::unsigned_integer(1)},
+                                               {"OrderQty", TwimeFieldValue::unsigned_integer(0)},
+                                               {"TrdMatchID", TwimeFieldValue::signed_integer(trade_id)}}));
+}
+
+std::vector<std::byte> cancelled(std::uint64_t cl_ord_id, std::int64_t order_id) {
+    return encode_bytes(make_message("OrderCancelResponse", {{"ClOrdID", TwimeFieldValue::unsigned_integer(cl_ord_id)},
+                                                             {"OrderID", TwimeFieldValue::signed_integer(order_id)},
+                                                             {"OrderQty", TwimeFieldValue::unsigned_integer(1)}}));
+}
+
+std::vector<std::byte> joined(std::vector<std::byte> first, const std::vector<std::byte>& second) {
+    first.insert(first.end(), second.begin(), second.end());
+    return first;
+}
+
+void run_case(Harness& harness, TwimeLiveOrderScript& script,
+              const std::function<void(moex::test::LocalTcpServer&)>& server_script) {
+    std::exception_ptr server_error;
+    std::exception_ptr client_error;
+    {
+        std::jthread server_thread([&] {
+            try {
+                server_script(harness.server);
+            } catch (...) {
+                server_error = std::current_exception();
+            }
+        });
+        try {
+            require(script.start(), "the script must start");
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            while (script.poll_once()) {
+                require(std::chrono::steady_clock::now() < deadline, "the script did not finish");
+                harness.runner_clock.advance(1);
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        } catch (...) {
+            client_error = std::current_exception();
+        }
+    }
+    if (server_error) {
+        std::rethrow_exception(server_error);
+    }
+    if (client_error) {
+        std::rethrow_exception(client_error);
+    }
+}
+
+void scripts_parse_and_refuse_mistakes() {
+    const auto good = twime_parse_order_script("# comment\n"
+                                               "new A buy 5200 day expect=accepted\n"
+                                               "replace A 5190.5 expect=replaced\n"
+                                               "cancel A expect=cancelled\n"
+                                               "new R sell 5600 day account=ZZ99999 expect=rejected  # refusal\n"
+                                               "mass-cancel expect=mass-cancelled:2\n"
+                                               "new S sell 5272 ioc qty=1 expect=filled\n");
+    require(good.error.empty() && good.steps.size() == 6, "a valid script must parse: " + good.error);
+    require(good.steps[1].price_mantissa == 519'050'000, "replace price mismatch");
+    require(good.steps[3].account == "ZZ99999", "account override mismatch");
+    require(good.steps[4].expect_affected == 2, "mass cancel count mismatch");
+    require(good.steps[5].time_in_force == TwimeOrderTimeInForce::IOC, "ioc mismatch");
+
+    const char* bad[] = {
+        "cancel A expect=cancelled\n",                                              // unknown label
+        "new A buy 5200 day\n",                                                     // no expect
+        "new A buy 5200 ioc expect=accepted\n",                                     // an IOC cannot rest
+        "new A buy 5200 day expect=cancelled\n",                                    // does not fit a new order
+        "new A buy 5200.123456 day expect=accepted\n",                              // six decimals
+        "new A buy 5200 day account=ZZ9 expect=rejected\n",                         // short account
+        "mass-cancel FZ00%%% expect=mass-cancelled\n",                              // no values for mass cancel
+        "new A buy 5200 day expect=accepted\nnew A buy 5100 day expect=accepted\n", // label reused
+        "",                                                                         // empty
+    };
+    for (const auto* text : bad) {
+        require(!twime_parse_order_script(text).error.empty(), std::string("must refuse: ") + text);
+    }
+}
+
+void replace_moves_the_label_to_the_new_order() {
+    Harness harness;
+    TwimeLiveOrderScript script(make_config("new A buy 5200 day expect=accepted\n"
+                                            "replace A 5190 expect=replaced\n"
+                                            "cancel A expect=cancelled\n"),
+                                *harness.runner, harness.clock);
+    run_case(harness, script, [](moex::test::LocalTcpServer& server) {
+        establish(server);
+        const auto order = expect_message(server, "NewOrderSingle");
+        require(cl_ord_id_of(order) == kFirstClOrdId, "first ClOrdID mismatch");
+        server.send_bytes(accept_new(order, 9001));
+        const auto replace = expect_message(server, "OrderReplaceRequest");
+        require(find_field(replace, "OrderID")->value.signed_value == 9001, "replace must name the order");
+        require(find_field(replace, "Price")->value.decimal5.mantissa == 519'000'000, "replace price mismatch");
+        server.send_bytes(encode_bytes(
+            make_message("OrderReplaceResponse", {{"ClOrdID", TwimeFieldValue::unsigned_integer(cl_ord_id_of(replace))},
+                                                  {"OrderID", TwimeFieldValue::signed_integer(9002)},
+                                                  {"PrevOrderID", TwimeFieldValue::signed_integer(9001)},
+                                                  {"Price", TwimeFieldValue::decimal(519'000'000)},
+                                                  {"OrderQty", TwimeFieldValue::unsigned_integer(1)}})));
+        const auto cancel = expect_message(server, "OrderCancelRequest");
+        require(find_field(cancel, "OrderID")->value.signed_value == 9002, "the cancel must name the new order");
+        server.send_bytes(cancelled(cl_ord_id_of(cancel), 9002));
+        answer_terminate(server);
+    });
+    const auto& result = script.result();
+    require(result.passed, "replace script must pass: " + result.detail);
+    require(result.cleanup_cancels_sent == 0 && result.orders_possibly_resting.empty(), "nothing left to clean up");
+    require(script.order_flow()->counters().requests_sent == 3, "exactly three requests");
+    require(result.session_closed_cleanly, "clean close");
+}
+
+void mass_cancel_covers_both_orders() {
+    Harness harness;
+    TwimeLiveOrderScript script(make_config("new A buy 5200 day expect=accepted\n"
+                                            "new B buy 5195 day expect=accepted\n"
+                                            "mass-cancel expect=mass-cancelled:2\n"),
+                                *harness.runner, harness.clock);
+    run_case(harness, script, [](moex::test::LocalTcpServer& server) {
+        establish(server);
+        server.send_bytes(accept_new(expect_message(server, "NewOrderSingle"), 9001));
+        server.send_bytes(accept_new(expect_message(server, "NewOrderSingle"), 9002));
+        const auto mass = expect_message(server, "OrderMassCancelRequest");
+        require(find_field(mass, "SecurityID")->value.signed_value == kSecurityId,
+                "mass cancel must name the instrument");
+        require(find_field(mass, "Account")->value.string_view() == "TST0001", "mass cancel must name the account");
+        const auto id = cl_ord_id_of(mass);
+        auto bytes = joined(cancelled(id, 9001), cancelled(id, 9002));
+        bytes =
+            joined(bytes, encode_bytes(make_message("OrderMassCancelResponse",
+                                                    {{"ClOrdID", TwimeFieldValue::unsigned_integer(id)},
+                                                     {"TotalAffectedOrders", TwimeFieldValue::signed_integer(2)}})));
+        server.send_bytes(bytes);
+        answer_terminate(server);
+    });
+    const auto& result = script.result();
+    require(result.passed, "mass cancel script must pass: " + result.detail);
+    require(result.cleanup_cancels_sent == 0, "no clean-up after a full mass cancel");
+}
+
+void ioc_round_trip_ends_flat() {
+    Harness harness;
+    auto config = make_config("new S sell 5272 ioc expect=filled\n"
+                              "new B buy 5277 ioc expect=filled\n"
+                              "new N buy 5100 ioc expect=not-filled\n");
+    TwimeLiveOrderScript script(config, *harness.runner, harness.clock);
+    run_case(harness, script, [](moex::test::LocalTcpServer& server) {
+        establish(server);
+        const auto sell = expect_message(server, "NewOrderSingle");
+        require(find_field(sell, "TimeInForce")->value.unsigned_value != 0, "the trade must not be a day order");
+        server.send_bytes(joined(accept_new(sell, 9001), fill(cl_ord_id_of(sell), 9001, 527'200'000, 501)));
+        const auto buy = expect_message(server, "NewOrderSingle");
+        server.send_bytes(joined(accept_new(buy, 9002), fill(cl_ord_id_of(buy), 9002, 527'700'000, 502)));
+        const auto miss = expect_message(server, "NewOrderSingle");
+        server.send_bytes(joined(accept_new(miss, 9003), cancelled(cl_ord_id_of(miss), 9003)));
+        answer_terminate(server);
+    });
+    const auto& result = script.result();
+    require(result.passed, "round trip must pass: " + result.detail);
+    require(result.sold_qty == 1 && result.bought_qty == 1 && result.net_position == 0, "the position must be flat");
+}
+
+void surprise_stops_the_script_and_cleans_up() {
+    Harness harness;
+    TwimeLiveOrderScript script(make_config("new R sell 5600 day expect=rejected\n"
+                                            "new A buy 5200 day expect=accepted\n"),
+                                *harness.runner, harness.clock);
+    run_case(harness, script, [](moex::test::LocalTcpServer& server) {
+        establish(server);
+        // The exchange accepts what the script expected it to refuse.
+        server.send_bytes(accept_new(expect_message(server, "NewOrderSingle"), 9001));
+        const auto cancel = expect_message(server, "OrderCancelRequest");
+        require(find_field(cancel, "OrderID")->value.signed_value == 9001, "the clean-up must cancel the order");
+        server.send_bytes(cancelled(cl_ord_id_of(cancel), 9001));
+        answer_terminate(server);
+    });
+    const auto& result = script.result();
+    require(!result.passed, "an unexpected acceptance must fail the script");
+    require(result.steps[0].outcome == TwimeScriptStepOutcome::Unexpected, "step 1 unexpected");
+    require(result.steps[1].outcome == TwimeScriptStepOutcome::NotRun, "step 2 must not run");
+    require(result.cleanup_cancels_sent == 1 && result.cleanup_cancels_confirmed == 1, "one clean-up cancel");
+    require(result.orders_possibly_resting.empty(), "nothing rests after the clean-up");
+}
+
+void expected_rejection_passes() {
+    Harness harness;
+    TwimeLiveOrderScript script(make_config("new R buy 5200 day account=ZZ99999 expect=rejected\n"), *harness.runner,
+                                harness.clock);
+    run_case(harness, script, [](moex::test::LocalTcpServer& server) {
+        establish(server);
+        const auto order = expect_message(server, "NewOrderSingle");
+        require(find_field(order, "Account")->value.string_view() == "ZZ99999", "the override account must be sent");
+        server.send_bytes(encode_bytes(
+            make_message("BusinessMessageReject", {{"ClOrdID", TwimeFieldValue::unsigned_integer(cl_ord_id_of(order))},
+                                                   {"OrdRejReason", TwimeFieldValue::signed_integer(31)}})));
+        answer_terminate(server);
+    });
+    const auto& result = script.result();
+    require(result.passed, "an expected rejection must pass: " + result.detail);
+    require(result.steps[0].observed.find("31") != std::string::npos, "the reason must be reported");
+}
+
+void unanswered_request_is_not_repeated() {
+    Harness harness;
+    auto config = make_config("new A buy 5200 day expect=accepted\nnew B buy 5190 day expect=accepted\n");
+    config.response_timeout_ms = 200;
+    TwimeLiveOrderScript script(config, *harness.runner, harness.clock);
+    run_case(harness, script, [](moex::test::LocalTcpServer& server) {
+        establish(server);
+        static_cast<void>(expect_message(server, "NewOrderSingle"));
+        // No answer: the script must neither repeat it nor go on to the next order.
+        answer_terminate(server);
+    });
+    const auto& result = script.result();
+    require(!result.passed && result.outcome_unknown, "an unanswered order leaves the outcome unknown");
+    require(result.steps[0].outcome == TwimeScriptStepOutcome::Unknown, "step 1 unknown");
+    require(script.order_flow()->counters().requests_sent == 1, "nothing else is sent");
+}
+
+void quantity_above_limit_is_refused() {
+    Harness harness;
+    TwimeLiveOrderScript script(make_config("new A buy 5200 day qty=2 expect=accepted\n"), *harness.runner,
+                                harness.clock);
+    require(!script.start(), "two lots must be refused when the limit is one");
+    require(script.result().detail.find("quantity") != std::string::npos, "the refusal must say why");
+}
+
+} // namespace
+
+int main() {
+    try {
+        scripts_parse_and_refuse_mistakes();
+        quantity_above_limit_is_refused();
+        replace_moves_the_label_to_the_new_order();
+        mass_cancel_covers_both_orders();
+        ioc_round_trip_ends_flat();
+        surprise_stops_the_script_and_cleans_up();
+        expected_rejection_passes();
+        unanswered_request_is_not_repeated();
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

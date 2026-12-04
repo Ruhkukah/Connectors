@@ -285,17 +285,36 @@ this change.
 
 ## Live order check
 
-`TwimeLiveOrderCheck` (`twime_live_order_check.hpp`) is the one path from the
-order flow to a live session. On a TEST session it places one day order for
-one lot, cancels it once the exchange accepts it, and ends the session.
-`TwimeLiveSessionRunner::order_entry_session` hands out the session only when
+`TwimeLiveOrderCheck` (`twime_live_order_check.hpp`) and
+`TwimeLiveOrderScript` (`twime_live_order_script.hpp`) are the only paths from
+the order flow to a live session. The check places one day order for one lot
+on a TEST session, cancels it once the exchange accepts it, and ends the
+session. The script sends a short list of requests on one instrument and one
+account (new, cancel, replace, mass cancel), one at a time, each with the
+result the operator expects; it stops at the first surprise or unanswered
+request, never repeats one, and cancels whatever of its own still rests before
+it ends the session. `TwimeLiveSessionRunner::order_entry_session` hands out
+the session only when
 `TwimeManualOperatorGate::validate_test_order_send` passes:
 
 - the environment is TEST and nothing is armed for production
 - an external endpoint has the network and session arms
 - `test_order_send_armed` is set, which a loopback endpoint needs as well
 
-The operator runbook has the command and the list of outcomes.
+The operator runbook has the commands, the script format and the outcomes.
+
+What the TEST system showed on 4 December 2026 (T+1, futures):
+
+- A price outside the day's limits is refused with `BusinessMessageReject`,
+  `OrdRejReason` 32, and an account outside the firm with 4170.
+- A replace answers with a new `OrderID` and the old one as `PrevOrderID`; a
+  cancel must then name the new `OrderID`.
+- A mass cancel answers each cancelled order with an `OrderCancelResponse`
+  that carries that order's own `ClOrdID` and the `MassCancel` flag, then one
+  `OrderMassCancelResponse` with the count.
+- A trade answers `NewOrderSingleResponse` and then `ExecutionSingleReport`
+  with the same timestamp; the response to an IOC that finds nothing to trade
+  against is not yet seen.
 
 ## Assumptions still to confirm on the TEST system
 
@@ -407,6 +426,9 @@ per review finding.
 `twime_live_order_check_test` runs the live order check over TCP against a
 local fake exchange. It covers acceptance and cancel, a rejected order, an
 unanswered order, a complete fill, a lost connection, and the refusals (no
-arm, more than one lot, not a day order, no `ClOrdID`). The
+arm, more than one lot, not a day order, no `ClOrdID`). `twime_live_order_script_test` does the same for order scripts: parsing and
+its refusals, replace, mass cancel, an IOC round trip that ends flat, an
+expected rejection, an unexpected acceptance that stops the script and is
+cancelled by the clean-up, and an unanswered request that is not repeated. The
 `twime_cert_runner_order_*` tests check the runner's arms and order fields
 with `--validate-only`.
