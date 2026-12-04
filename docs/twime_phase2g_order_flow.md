@@ -327,6 +327,10 @@ What the TEST system showed on 4 December 2026 (T+1, futures):
   expected, so nothing needed retransmission.
 - 30 place-and-cancel pairs sent one after another (about 60 requests a second)
   were all answered, median 15 ms, slowest 45 ms; flood control did not start.
+- A calendar spread order (one sell, then a cancel) is answered like an outright
+  one, with the `MultiLeg` flag on the acceptance and the cancel, and an
+  `OrderID` from a different number range. An option order behaves like a
+  futures order.
 
 ## Assumptions still to confirm on the TEST system
 
