@@ -331,6 +331,9 @@ What the TEST system showed on 4 December 2026 (T+1, futures):
   one, with the `MultiLeg` flag on the acceptance and the cancel, and an
   `OrderID` from a different number range. An option order behaves like a
   futures order.
+- An order on an option series that the FAST definitions show in trading
+  status 122 (the open ones show 17) is refused with `BusinessMessageReject`,
+  `OrdRejReason` 3.
 
 ## Assumptions still to confirm on the TEST system
 
