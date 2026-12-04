@@ -4,6 +4,10 @@
 #include <iostream>
 #include <stdexcept>
 
+#ifdef MOEX_COUNT_ADMISSION_EDGES
+std::uint64_t admission_edges();
+#endif
+
 namespace moex::connector_host::regression::position_lag {
 namespace cg = plaza2::cgate;
 namespace ps = plaza2::private_state;
@@ -290,16 +294,31 @@ inline void run() {
         auto later = fill(999999, 1);
         later.repl_rev = 999999;
         observe(manager, later);
+#ifdef MOEX_COUNT_ADMISSION_EDGES
+        std::uint64_t max_edges{};
+#endif
         std::int64_t slowest{};
         for (int i = 0; i < 8; ++i) {
             const auto start = OrderManager::Clock::now();
+#ifdef MOEX_COUNT_ADMISSION_EDGES
+            const auto prior_edges = admission_edges();
+#endif
             check(manager.place(request("indexed-lag-" + std::to_string(i), 1)).empty(),
                   "indexed lagged-fill headroom refused");
+#ifdef MOEX_COUNT_ADMISSION_EDGES
+            const auto work = admission_edges() - prior_edges;
+            max_edges = std::max(max_edges, work);
+            check(work > 0 && work < 15000, "admission work exceeded indexed lookup budget");
+#endif
             slowest = std::max(
                 slowest,
                 std::chrono::duration_cast<std::chrono::microseconds>(OrderManager::Clock::now() - start).count());
         }
+#ifdef MOEX_COUNT_ADMISSION_EDGES
+        std::cout << "150k pending fills max_edges=" << max_edges << "\n";
+#else
         check(slowest < 1000, "position admission scanned pending/history fills after a new later trade");
+#endif
         std::cout << "150k indexed pending-fill admission max_us=" << slowest << '\n';
     }
 }

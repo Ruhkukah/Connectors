@@ -1,9 +1,9 @@
 #include "moex/connector_host/dtc_market_data.hpp"
+#include "moex/plaza2/cgate/plaza2_fixed_point.hpp"
 #include "moex/plaza2/cgate/plaza2_text.hpp"
 
 #include <algorithm>
 #include <bit>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -97,6 +97,118 @@ std::uint64_t definition_fingerprint(const DtcSecurityDefinitionSnapshot& defini
 }
 
 } // namespace
+
+std::string_view full_order_log_definition_change(const DtcSecurityDefinitionSnapshot& before,
+                                                  const DtcSecurityDefinitionSnapshot& after) {
+    const auto complete = [](const auto& value) {
+        const auto& id = value.full_order_log_definition_identity;
+        using Table = plaza2::generated::TableCode;
+        const auto known = [&](const auto& p, Table table) {
+            return p.present && p.lifenum > 0 && p.repl_rev > 0 &&
+                   p.stream_code == plaza2::generated::StreamCode::kFortsRefdataRepl && p.table_code == table &&
+                   p.lifenum == value.session_provenance.lifenum;
+        };
+        if (!id.complete || !id.instrument || !id.session || !id.instrument->future_session_terms)
+            return false;
+        const auto& instrument = *id.instrument;
+        const auto& terms = *instrument.future_session_terms;
+        return id.matching_id > 0 && id.session_status_lifenum > 0 && id.instrument_status_lifenum > 0 &&
+               id.future_instruments_fixed_sha256.size() == 64 && id.future_sess_contents_fixed_sha256.size() == 64 &&
+               instrument.kind == plaza2::private_state::InstrumentKind::kFuture && instrument.current_session_member &&
+               instrument.has_current_status && instrument.current_status_refdata_bound &&
+               id.session->has_current_status && terms.settlement_price && terms.raw_limit_up && terms.raw_limit_down &&
+               terms.min_step && terms.lot_volume_units && terms.bounds.interval_valid &&
+               terms.bounds == evaluate_future_price_bounds(terms) &&
+               plaza2::private_state::parse_session_decimal(instrument.settlement_price) == terms.settlement_price &&
+               known(value.future_instruments_provenance, Table::kFortsRefdataReplFutInstruments) &&
+               known(value.future_sess_contents_provenance, Table::kFortsRefdataReplFutSessContents) &&
+               known(value.session_provenance, Table::kFortsRefdataReplSession) &&
+               known(value.future_vcb_provenance, Table::kFortsRefdataReplFutVcb) &&
+               instrument.future_vcb_provenance == value.future_vcb_provenance &&
+               terms.source == value.future_sess_contents_provenance &&
+               instrument.definition_source_provenance == value.definition_source_provenance &&
+               (value.definition_source_provenance == value.future_instruments_provenance ||
+                value.definition_source_provenance == value.future_sess_contents_provenance);
+    };
+    if (!complete(before) || !complete(after))
+        return {};
+    const auto& old_id = before.full_order_log_definition_identity;
+    const auto& old_i = *old_id.instrument;
+    const auto& old_session = *old_id.session;
+    if (after.session_provenance.repl_rev < before.session_provenance.repl_rev ||
+        after.future_sess_contents_provenance.repl_rev < before.future_sess_contents_provenance.repl_rev ||
+        after.future_instruments_provenance.repl_rev < before.future_instruments_provenance.repl_rev)
+        return {};
+    const bool contents =
+        after.future_sess_contents_provenance.repl_rev > before.future_sess_contents_provenance.repl_rev;
+    const bool instruments =
+        after.future_instruments_provenance.repl_rev > before.future_instruments_provenance.repl_rev;
+    if (contents != instruments &&
+        after.definition_source_provenance !=
+            (contents ? after.future_sess_contents_provenance : after.future_instruments_provenance))
+        return {};
+    if (!contents && !instruments && before.definition_source_provenance != after.definition_source_provenance)
+        return {};
+
+    auto comparable = after;
+    auto& id = comparable.full_order_log_definition_identity;
+    auto& i = *id.instrument;
+    auto& session = *id.session;
+    const bool status = i.current_status != old_i.current_status || i.state != old_i.state ||
+                        i.current_session_state != old_i.current_session_state || session.state != old_session.state ||
+                        session.current_status != old_session.current_status;
+    comparable.definition_version = before.definition_version;
+    // The status stream may also initialize session.state before the session row changes.
+    session.state = old_session.state;
+    comparable.session_provenance.repl_rev = before.session_provenance.repl_rev;
+    comparable.future_sess_contents_provenance.repl_rev = before.future_sess_contents_provenance.repl_rev;
+    comparable.future_instruments_provenance.repl_rev = before.future_instruments_provenance.repl_rev;
+    comparable.definition_source_provenance = i.definition_source_provenance = before.definition_source_provenance;
+    i.future_session_terms->source.repl_rev = old_i.future_session_terms->source.repl_rev;
+    session.current_status = old_session.current_status;
+    i.current_status = old_i.current_status;
+    auto& terms = *i.future_session_terms;
+    const auto& old_terms = *old_i.future_session_terms;
+    const bool limits =
+        i.settlement_price != old_i.settlement_price || terms.settlement_price != old_terms.settlement_price ||
+        terms.raw_limit_up != old_terms.raw_limit_up || terms.raw_limit_down != old_terms.raw_limit_down;
+    if (contents) {
+        i.settlement_price = old_i.settlement_price;
+        terms.settlement_price = old_terms.settlement_price;
+        terms.raw_limit_up = old_terms.raw_limit_up;
+        terms.raw_limit_down = old_terms.raw_limit_down;
+        terms.bounds.lower = old_terms.bounds.lower;
+        terms.bounds.upper = old_terms.bounds.upper;
+        i.state = old_i.state;
+        i.current_session_state = old_i.current_session_state;
+    }
+    bool clearing = false;
+    const auto accept_clearing = [&](bool advanced, const auto& prior, const auto& current, const auto& prior_source,
+                                     const auto& current_source, const auto& prior_digest, auto& digest) {
+        if (advanced && prior_digest != digest && prior && current && prior->repl_rev == prior_source.repl_rev &&
+            current->repl_rev == current_source.repl_rev && prior->fixed_sha256 == prior_digest &&
+            current->fixed_sha256 == digest && plaza2::cgate::full_order_log_clearing_republish(*prior, *current)) {
+            digest = prior_digest;
+            clearing = true;
+        }
+    };
+    accept_clearing(contents, old_id.future_sess_contents_row, id.future_sess_contents_row,
+                    before.future_sess_contents_provenance, after.future_sess_contents_provenance,
+                    old_id.future_sess_contents_fixed_sha256, id.future_sess_contents_fixed_sha256);
+    accept_clearing(instruments, old_id.future_instruments_row, id.future_instruments_row,
+                    before.future_instruments_provenance, after.future_instruments_provenance,
+                    old_id.future_instruments_fixed_sha256, id.future_instruments_fixed_sha256);
+    if (comparable != before)
+        return {};
+    if (clearing) {
+        if (limits)
+            return status ? "status and limits and clearing" : "limits and clearing";
+        return status ? "status and clearing" : "clearing";
+    }
+    if (limits)
+        return status ? "status and limits" : "limits";
+    return status ? "status" : "revision only";
+}
 
 DtcFrameDecoder::DtcFrameDecoder(std::size_t max_frame_size)
     : max_frame_size_(std::clamp(max_frame_size, kDtcFrameHeaderSize, kDtcMaxFrameSize)) {
@@ -205,6 +317,10 @@ ConnectorHostDtcMarketDataSource::public_deals(std::uint64_t after_sequence) con
 
 DtcMarketDataSnapshot make_dtc_market_data_snapshot(const ConnectorHostMarketDataSnapshot& market_data) {
     DtcMarketDataSnapshot out;
+    if (market_data.full_order_log_definition_identity.instrument ||
+        market_data.full_order_log_definition_identity.session)
+        out.full_order_log_definition_identity = std::make_shared<const plaza2::cgate::FullOrderLogDefinitionIdentity>(
+            market_data.full_order_log_definition_identity);
     out.connector_generation = market_data.connector_generation;
     out.market_data_authority_epoch = market_data.market_data_authority_epoch;
     out.stream_epoch = market_data.stream_epoch;
@@ -319,6 +435,8 @@ DtcSecurityDefinitionValidation validate_dtc_security_definition(const DtcMarket
         return unavailable("raw underlying ASTS SECBOARD metadata is empty, oversized, or invalid UTF-8");
 
     DtcSecurityDefinitionSnapshot definition;
+    if (snapshot.full_order_log && snapshot.full_order_log_definition_identity)
+        definition.full_order_log_definition_identity = *snapshot.full_order_log_definition_identity;
     definition.symbol = snapshot.symbol;
     definition.exchange = std::string(kDtcMoexSpectraExchange);
     definition.underlying_board = snapshot.underlying_board;
@@ -405,19 +523,18 @@ DtcSecurityDefinitionValidation validate_dtc_security_definition(const DtcMarket
             return unavailable("current futures description is missing, oversized, or invalid UTF-8");
         definition.description = snapshot.description;
         definition.currency = snapshot.currency;
-        if (!positive_float(snapshot.contract_size, definition.contract_size))
-            return unavailable("current fut_instruments.lot_volume is missing or invalid");
-        std::uint32_t lot_units{};
-        const auto lot_parse = std::from_chars(
-            snapshot.contract_size.data(), snapshot.contract_size.data() + snapshot.contract_size.size(), lot_units);
-        if (lot_parse.ec != std::errc{} ||
-            lot_parse.ptr != snapshot.contract_size.data() + snapshot.contract_size.size() || lot_units == 0)
-            return unavailable("current fut_instruments.lot_volume is not a positive whole contract-unit count");
-        const auto exact_contract_size = static_cast<float>(lot_units);
-        if (static_cast<double>(exact_contract_size) != static_cast<double>(lot_units))
+        constexpr auto scale = plaza2::cgate::kPlaza2LotVolumeScale;
+        const auto lot = plaza2::cgate::parse_fixed_point(snapshot.contract_size,
+                                                          plaza2::cgate::kPlaza2LotVolumeFractionalDigits, false);
+        if (!lot || *lot <= 0 || *lot / scale > std::numeric_limits<std::uint32_t>::max())
+            return unavailable("current futures lot volume is missing or invalid");
+        const auto display_size = static_cast<double>(*lot) / scale;
+        definition.contract_size = static_cast<float>(display_size);
+        // Keep the legacy whole-number exactness check. DTC float32 is only
+        // a display projection for fractions; the definition retains exact text.
+        if (*lot % scale == 0 && definition.contract_size != display_size)
             return unavailable(
                 "current fut_instruments.lot_volume cannot be represented exactly by DTC float32 ContractSize");
-        definition.contract_size = exact_contract_size;
         definition.contract_size_source = snapshot.contract_size;
         if (!positive_float(snapshot.currency_value_per_increment, definition.currency_value_per_increment))
             return unavailable("current fut_instruments.step_price_curr is missing or not positive finite DTC float32");
