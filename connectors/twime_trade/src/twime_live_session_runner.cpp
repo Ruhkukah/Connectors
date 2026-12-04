@@ -154,6 +154,15 @@ TwimeLiveSessionRunResult TwimeLiveSessionRunner::request_stop() {
     return {.ok = true, .message = "stop requested"};
 }
 
+TwimeLiveSessionRunResult TwimeLiveSessionRunner::abort_connection() {
+    stop_requested_ = true;
+    transport_.close();
+    append_operator_log("connection closed without Terminate on operator request");
+    refresh_health();
+    persist_snapshot();
+    return {.ok = true, .message = "connection closed without Terminate"};
+}
+
 TwimeLiveSessionRunResult TwimeLiveSessionRunner::stop_if_needed() {
     if (!stop_requested_) {
         return {.ok = true, .message = "no stop requested"};
@@ -262,6 +271,15 @@ void TwimeLiveSessionRunner::persist_snapshot() {
     if (!session_.recovery_state_saved()) {
         return;
     }
+    // Most polls change none of the figures the runner adds; skip the load, copies and comparison then.
+    const auto current = make_twime_session_persistence_snapshot(health_, {});
+    if (last_persisted_health_.has_value() && last_persisted_health_->reject_seen == current.reject_seen &&
+        last_persisted_health_->last_reject_code == current.last_reject_code &&
+        last_persisted_health_->active_keepalive_interval_ms == current.active_keepalive_interval_ms &&
+        last_persisted_health_->reconnect_attempt_count == current.reconnect_attempt_count &&
+        last_persisted_health_->last_transition_time_ms == current.last_transition_time_ms) {
+        return;
+    }
     auto snapshot = persistence_store_.load(config_.session.session_id);
     if (!snapshot.has_value() || snapshot->recovery_state.untrusted) {
         return;
@@ -274,7 +292,9 @@ void TwimeLiveSessionRunner::persist_snapshot() {
     snapshot->last_transition_time_ms = health.last_transition_time_ms;
     if (!persistence_store_.save(config_.session.session_id, *snapshot)) {
         append_operator_log("session snapshot could not be saved");
+        return;
     }
+    last_persisted_health_ = current;
 }
 
 TwimeLiveSessionRunResult TwimeLiveSessionRunner::fail(std::string message) {

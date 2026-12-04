@@ -1225,6 +1225,13 @@ void TwimeSession::append_cert_log(const std::string& direction, const std::stri
     if (!config_.cert_log_enabled) {
         return;
     }
+    if (config_.cert_log_sink) {
+        std::string line;
+        line.reserve(direction.size() + 1 + formatted_message.size());
+        line.append(direction).append(1, ' ').append(formatted_message);
+        config_.cert_log_sink(line);
+        return;
+    }
     if (config_.max_cert_log_lines != 0 && cert_log_lines_.size() >= config_.max_cert_log_lines * 2) {
         cert_log_lines_.erase(cert_log_lines_.begin(),
                               cert_log_lines_.begin() + static_cast<std::ptrdiff_t>(config_.max_cert_log_lines));

@@ -35,7 +35,7 @@ std::vector<TwimeJournalEntry> TwimeBoundedJournal::last_n(std::size_t count) co
     return std::vector<TwimeJournalEntry>(entries_.end() - static_cast<std::ptrdiff_t>(count), entries_.end());
 }
 
-std::span<const TwimeJournalEntry> TwimeBoundedJournal::entries() const noexcept {
+std::span<const TwimeJournalEntry> TwimeBoundedJournal::entries() const {
     scratch_.assign(entries_.begin(), entries_.end());
     return scratch_;
 }

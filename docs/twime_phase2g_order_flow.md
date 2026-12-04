@@ -31,7 +31,7 @@ Section numbers below refer to the TWIME specification of 3 April 2026
 - iceberg orders, `OrderMassCancelByBFLimitRequest`
 - the full recovery service connection (section 3.2.6); `FullRecoveryService`
   only raises the per-request limit
-- durable order or `ClOrdID` persistence
+- durable order persistence (`ClOrdID` persistence is `TwimeClOrdIdStore`)
 - reconciliation against PLAZA II (the Phase 4A reconciler is unchanged)
 
 ## Fail-closed rules
@@ -317,6 +317,16 @@ What the TEST system showed on 4 December 2026 (T+1, futures):
 - An IOC that finds nothing to trade against answers `NewOrderSingleResponse`
   and then, with the same timestamp, an `OrderCancelResponse` that carries the
   order's own `ClOrdID`, the `IOC` flag and the whole quantity.
+- An order that would trade against a resting order of the same account is
+  refused with `BusinessMessageReject`, `OrdRejReason` 31; the resting order
+  is untouched. A partial fill cannot be produced with one account alone.
+- A GTD order is accepted with its `ExpireDate` echoed and the `Day` flag.
+- A dropped connection (no `Terminate`) leaves the login's orders resting: an
+  order was still there 15 s later and was cancelled by `OrderID` from a new
+  connection. The new `EstablishmentAck` gave the next number the saved state
+  expected, so nothing needed retransmission.
+- 30 place-and-cancel pairs sent one after another (about 60 requests a second)
+  were all answered, median 15 ms, slowest 45 ms; flood control did not start.
 
 ## Assumptions still to confirm on the TEST system
 
@@ -402,13 +412,17 @@ correctness:
 
 ## Known limits
 
-- `ClOrdID` allocation is monotonic from `first_cl_ord_id` and is not
-  persisted. The caller must supply a start value above every `ClOrdID` the
-  login has used in the trading session, and for the lifetime of any
-  multi-day order (section 4.2.10).
-- Request and order records, and the trade ids kept per order to spot
-  repeats, are kept for the life of the object and lost when the process
-  ends. A retention policy waits for supported lifetime limits.
+- `ClOrdID` allocation is monotonic from `first_cl_ord_id`. It is durable
+  only when the caller sets `cl_ord_id_store`: every id is then reserved on
+  disk, a block of 1000 per write, before it is sent, and an id that cannot be
+  reserved is not sent (`ClOrdIdNotReserved`). The cert runner always uses it.
+- Settled requests and finished orders are kept up to `max_retained_records`
+  each; at twice that, the oldest are dropped. Requests awaiting an answer and
+  open or busy orders are never dropped. A repeated execution report for a
+  dropped order would no longer be recognised as a repeat.
+- The certification log is kept in memory up to `max_cert_log_lines` (oldest
+  half dropped at twice that) unless `cert_log_sink` sends each line elsewhere.
+- Records are lost when the process ends.
 - An open order whose trading session is unknown is not removed by `EmptyBook`.
   Every order response carries `TradingSessionID`, so this needs a response
   without one.

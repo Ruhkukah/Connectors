@@ -30,6 +30,8 @@ struct TwimeLiveOrderCheckConfig {
     std::uint32_t response_timeout_ms{5000};
     // From the Terminate request until the check gives up on a clean close.
     std::uint32_t close_timeout_ms{5000};
+    // Optional, not owned: keeps the login's ClOrdIDs durable across runs (see TwimeOrderFlowConfig).
+    TwimeClOrdIdStore* cl_ord_id_store{nullptr};
 };
 
 enum class TwimeLiveOrderCheckOutcome {

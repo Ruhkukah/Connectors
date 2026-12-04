@@ -99,7 +99,7 @@ moex_add_twime_case_runner(twime_session_tests tests/twime_trade
 moex_add_twime_case_runner(twime_order_flow_tests tests/twime_trade
     twime_order_flow_new_order_test twime_order_flow_cancel_replace_test
     twime_order_flow_reject_test twime_order_flow_uncertain_test twime_inbound_silence_timeout_test
-    twime_order_flow_review_test twime_review_session_test)
+    twime_order_flow_review_test twime_review_session_test twime_order_flow_limits_test)
 
 moex_add_twime_case_runner(twime_byte_transport_tests tests/twime_trade
     twime_loopback_transport_test=tests/twime_trade/transport/twime_loopback_transport_test.cpp
@@ -324,6 +324,7 @@ set_tests_properties(twime_cert_runner_requires_credentials_for_live_external_en
 
 # The live order check: validate-only runs on a loopback endpoint, so nothing is sent anywhere.
 set(MOEX_TWIME_ORDER_CHECK_ARGS
+    --cl-ord-id-file "${MOEX_TEST_OUTPUT_DIR}/twime-cl-ord-id-moex_twime_order_check_args.mark"
     --profile-id twime_order_check_cli
     --endpoint-host 127.0.0.1
     --endpoint-port 9
@@ -365,6 +366,7 @@ add_test(
         --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-flags-session")
 set_tests_properties(twime_cert_runner_order_flags_need_order_scenario PROPERTIES WILL_FAIL TRUE)
 set(MOEX_TWIME_ORDER_SCRIPT_ARGS
+    --cl-ord-id-file "${MOEX_TEST_OUTPUT_DIR}/twime-cl-ord-id-moex_twime_order_script_args.mark"
     --profile-id twime_order_script_cli
     --endpoint-host 127.0.0.1
     --endpoint-port 9

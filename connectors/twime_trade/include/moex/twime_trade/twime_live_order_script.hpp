@@ -4,6 +4,7 @@
 #include "moex/twime_trade/twime_order_flow.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,6 +30,10 @@ enum class TwimeScriptAction {
     Cancel,
     Replace,
     MassCancel,
+    // Cancel an order by its exchange OrderID, such as one an earlier run left resting.
+    CancelId,
+    // Close the TCP connection at once, with no Terminate and no clean-up, as a lost link would. Last step only.
+    Disconnect,
 };
 
 enum class TwimeScriptExpect {
@@ -58,6 +63,10 @@ struct TwimeScriptStep {
     TwimeOrderTimeInForce time_in_force{TwimeOrderTimeInForce::Day};
     // New only: another account, to check that the exchange refuses it. Empty: the script's account.
     std::string account;
+    // New with GTD: the expiry date as UTC nanoseconds at 00:00 UTC of that date.
+    std::uint64_t expire_date_ns{0};
+    // CancelId: the exchange OrderID.
+    std::int64_t order_id{0};
     TwimeScriptExpect expect{TwimeScriptExpect::Accepted};
     // MassCancel: the number of orders the exchange must report as cancelled; negative: not checked.
     std::int32_t expect_affected{-1};
@@ -71,8 +80,11 @@ struct TwimeOrderScriptParseResult {
 };
 
 // One step per line, '#' starts a comment. Prices are decimal (at most 5 decimals).
-//   new <label> buy|sell <price> day|ioc|fok [qty=N] [account=XXXXXXX] expect=accepted|rejected|filled|not-filled
+//   new <label> buy|sell <price> day|ioc|fok|gtd:YYYY-MM-DD [qty=N] [account=XXXXXXX]
+//       expect=accepted|rejected|filled|not-filled
 //   cancel <label> expect=cancelled|rejected
+//   cancel-id <OrderID> expect=cancelled|rejected
+//   disconnect                      (last step only; leaves the script's orders as they are)
 //   replace <label> <price> expect=replaced|rejected
 //   mass-cancel expect=mass-cancelled[:N]|rejected
 [[nodiscard]] TwimeOrderScriptParseResult twime_parse_order_script(std::string_view text);
@@ -95,6 +107,8 @@ struct TwimeLiveOrderScriptConfig {
     // How long an accepted IOC/FOK order, or the orders hit by a mass cancel, may take to report their end.
     std::uint32_t settle_timeout_ms{2000};
     std::uint32_t close_timeout_ms{5000};
+    // Optional, not owned: keeps the login's ClOrdIDs durable across runs (see TwimeOrderFlowConfig).
+    TwimeClOrdIdStore* cl_ord_id_store{nullptr};
 };
 
 enum class TwimeScriptStepOutcome {
@@ -132,6 +146,8 @@ struct TwimeLiveOrderScriptResult {
     // Orders of this script that may still rest (outcome unknown, or the clean-up could not cancel them).
     std::vector<std::int64_t> orders_possibly_resting;
     bool outcome_unknown{false};
+    // The script ended with a disconnect step: its orders were left as they were, on purpose.
+    bool disconnected{false};
     // Quantity bought less quantity sold across the script's trades.
     std::int64_t net_position{0};
     std::uint64_t bought_qty{0};
@@ -178,6 +194,9 @@ class TwimeLiveOrderScript {
     void begin_cleanup(std::string reason);
     void advance_cleanup();
     void close();
+    void summarize();
+    // A request the order flow held back for flood control was never sent; it is sent again once allowed.
+    [[nodiscard]] bool held_back(const TwimeOrderSubmitResult& submitted);
     void stop_without_session(std::string detail);
     [[nodiscard]] const TwimeTrackedOrder* order_of(std::int64_t order_id) const;
     [[nodiscard]] static bool resting(const TwimeTrackedOrder& order) noexcept;
@@ -205,9 +224,12 @@ class TwimeLiveOrderScript {
     // Every OrderID this script created, in order.
     std::vector<std::int64_t> own_orders_;
     // Clean-up: the cancel in flight and the orders still to go.
-    std::vector<std::int64_t> cleanup_queue_;
+    std::deque<std::int64_t> cleanup_queue_;
     std::int64_t cleanup_order_id_{0};
     bool stopped_early_{false};
+    // Waiting to send the current request (or clean-up cancel) again after a flood-control hold.
+    std::uint64_t resend_at_ms_{0};
+    std::uint64_t resend_give_up_ms_{0};
     std::string stop_reason_;
     TwimeLiveOrderScriptResult result_{};
     std::vector<std::string> log_lines_;

@@ -97,6 +97,8 @@ std::string_view twime_order_submit_status_name(TwimeOrderSubmitStatus status) n
         return "UncertainOutcomeBlocksNewOrders";
     case TwimeOrderSubmitStatus::ClOrdIdExhausted:
         return "ClOrdIdExhausted";
+    case TwimeOrderSubmitStatus::ClOrdIdNotReserved:
+        return "ClOrdIdNotReserved";
     case TwimeOrderSubmitStatus::RateLimited:
         return "RateLimited";
     case TwimeOrderSubmitStatus::EncodeFailed:
@@ -228,6 +230,7 @@ bool TwimeLiveOrderCheck::start() {
     TwimeOrderFlowConfig flow_config;
     flow_config.first_cl_ord_id = config_.first_cl_ord_id;
     flow_config.max_pending_requests = 1;
+    flow_config.cl_ord_id_store = config_.cl_ord_id_store;
     flow_ = std::make_unique<TwimeOrderFlow>(std::move(flow_config), *session, clock_);
 
     const auto started = runner_.start();
@@ -551,6 +554,13 @@ void TwimeLiveOrderCheck::refuse(TwimeLiveOrderCheckOutcome outcome, std::string
 }
 
 void TwimeLiveOrderCheck::log(std::string line) {
+    // Bounded: an all-day run must not grow without limit. The oldest half goes once the cap is reached.
+    constexpr std::size_t kMaxLogLines = 20000;
+    if (log_lines_.size() >= kMaxLogLines) {
+        const auto dropped = log_lines_.size() / 2;
+        log_lines_.erase(log_lines_.begin(), log_lines_.begin() + static_cast<std::ptrdiff_t>(dropped));
+        log_lines_.push_back("order-check: (" + std::to_string(dropped) + " earlier lines dropped)");
+    }
     log_lines_.push_back("order-check: " + std::move(line));
 }
 

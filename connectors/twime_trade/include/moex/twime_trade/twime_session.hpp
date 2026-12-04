@@ -12,9 +12,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace moex::twime_trade {
@@ -131,6 +133,9 @@ struct TwimeSessionConfig {
     bool cert_log_enabled{true};
     // Oldest lines are dropped once the log holds twice this many.
     std::size_t max_cert_log_lines{65536};
+    // Optional: each line goes here (for example to a file) and is not kept in memory, so cert_log_lines() stays
+    // empty. Use it for long sessions.
+    std::function<void(std::string_view)> cert_log_sink;
     std::uint32_t rate_limit_window_ms{1000};
     std::uint32_t max_total_messages_per_window{1024};
     std::uint32_t max_trading_messages_per_window{1024};

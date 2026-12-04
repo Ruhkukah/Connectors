@@ -55,6 +55,9 @@ class TwimeLiveSessionRunner {
     [[nodiscard]] TwimeLiveSessionRunResult poll_once();
     [[nodiscard]] TwimeLiveSessionRunResult request_stop();
     [[nodiscard]] TwimeLiveSessionRunResult stop_if_needed();
+    // Closes the TCP connection at once, with no Terminate, as a lost link would, and saves the session's
+    // position. For tests of what the exchange does when a client drops; the runner does nothing more after it.
+    [[nodiscard]] TwimeLiveSessionRunResult abort_connection();
 
     [[nodiscard]] bool reconnect_due() const noexcept;
     [[nodiscard]] const TwimeSessionHealthSnapshot& health_snapshot() const noexcept;
@@ -94,6 +97,8 @@ class TwimeLiveSessionRunner {
     TimeSource time_source_{};
     WallClockSource wall_clock_source_{};
     TimePoint last_time_point_{};
+    // The health figures last written by persist_snapshot; an unchanged set is not written again.
+    std::optional<TwimeSessionPersistenceSnapshot> last_persisted_health_;
     bool has_last_time_point_{false};
     TwimeSessionHealthSnapshot health_{};
     TwimeSessionMetrics metrics_{};

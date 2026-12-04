@@ -12,6 +12,8 @@
 
 namespace moex::twime_trade {
 
+class TwimeClOrdIdStore;
+
 // Phase 2G: offline application-layer order flow on top of TwimeSession.
 //
 // The layer builds NewOrderSingle / OrderCancelRequest / OrderReplaceRequest / OrderMassCancelRequest messages,
@@ -107,6 +109,8 @@ enum class TwimeOrderSubmitStatus {
     FloodPenaltyActive,
     UncertainOutcomeBlocksNewOrders,
     ClOrdIdExhausted,
+    // The ClOrdID store could not make the next ClOrdID durable; nothing was sent.
+    ClOrdIdNotReserved,
     RateLimited,
     EncodeFailed,
     // The session failed while sending; the exchange cannot have received the request. Nothing is kept.
@@ -248,8 +252,16 @@ struct TwimeOrderFlowConfig {
     // First ClOrdID to allocate. The caller must supply a value above every ClOrdID already used by this login.
     std::uint64_t first_cl_ord_id{1};
     std::size_t max_pending_requests{256};
+    // Settled requests and finished orders kept for lookup. Once either map holds twice this many, the oldest
+    // settled ones are dropped down to this many, so memory stays bounded over a long day. A repeated execution
+    // report for an order dropped this way would no longer be recognised as a repeat; keep the value well above
+    // the number of orders a session can still hear about.
+    std::size_t max_retained_records{100000};
     bool block_new_orders_while_uncertain{true};
     std::string compliance_id{"Algorithm"};
+    // Optional, not owned: when set, every ClOrdID is reserved in it before it is sent, so that no later process
+    // repeats it. It must have started at or below first_cl_ord_id.
+    TwimeClOrdIdStore* cl_ord_id_store{nullptr};
 };
 
 struct TwimeOrderFlowCounters {
@@ -296,10 +308,15 @@ class TwimeOrderFlow final : public TwimeApplicationListener {
 
     void on_twime_inbound_message(const moex::twime_sbe::DecodedTwimeMessage& message, std::uint64_t sequence_number,
                                   bool retransmitted) override;
+    [[nodiscard]] std::size_t retained_request_count() const noexcept;
+    [[nodiscard]] std::size_t retained_order_count() const noexcept;
     void on_twime_session_state_changed(TwimeSessionState state) override;
     void on_twime_application_messages_not_sent(std::span<const std::uint64_t> outbound_sequence_numbers) override;
 
   private:
+    void handle_inbound(const moex::twime_sbe::DecodedTwimeMessage& message, std::uint64_t sequence_number,
+                        bool retransmitted);
+    void prune_if_needed();
     [[nodiscard]] std::optional<TwimeOrderSubmitStatus> precheck(TwimeOrderRequestKind kind) const;
     [[nodiscard]] bool target_busy_with_pending_request(std::int64_t order_id) const;
     TwimeOrderSubmitResult send(TwimeOrderRequestRecord record, const moex::twime_sbe::TwimeEncodeRequest& request);

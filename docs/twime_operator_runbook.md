@@ -41,6 +41,7 @@ build/apps/moex_twime_cert_runner \
   --scenario-id twime_live_test_order_place_cancel \
   --order-security-id <SecurityID> --order-side buy --order-price <price> \
   --order-account <7-character client code> \
+  --cl-ord-id-file <ClOrdID mark file for this login> \
   --output-dir <run folder>
 ```
 
@@ -50,8 +51,9 @@ The check:
 
 1. establishes the session and waits until it is `Active`
 2. sends one `NewOrderSingle` for one lot, time in force Day; its `ClOrdID` is
-   the wall clock in milliseconds unless `--order-cl-ord-id` is given, because
-   the exchange refuses a repeated one
+   the larger of the mark in `--cl-ord-id-file` and the wall clock in
+   milliseconds (or `--order-cl-ord-id`), because the exchange refuses a
+   repeated one
 3. sends one `OrderCancelRequest` once the exchange accepts the order
 4. ends the session with `Terminate`
 
@@ -97,6 +99,7 @@ build/apps/moex_twime_cert_runner \
   --scenario-id twime_live_test_order_script \
   --order-script <script file> \
   --order-security-id <SecurityID> --order-account <7-character client code> \
+  --cl-ord-id-file <ClOrdID mark file for this login> \
   --output-dir <run folder>
 ```
 
@@ -112,12 +115,28 @@ new S sell 5272 ioc expect=filled
 mass-cancel expect=mass-cancelled:2
 ```
 
-- `new <label> buy|sell <price> day|ioc|fok [qty=N] [account=XXXXXXX]` with
-  `expect=accepted|rejected|filled|not-filled`. `qty` above 1 needs
-  `--order-max-quantity` (at most 10); `account=` exists to check a refusal.
+- `new <label> buy|sell <price> day|ioc|fok|gtd:YYYY-MM-DD [qty=N]
+  [account=XXXXXXX]` with `expect=accepted|rejected|filled|not-filled`. `qty`
+  above 1 needs `--order-max-quantity` (at most 10); `account=` exists to
+  check a refusal.
 - `cancel <label>` and `replace <label> <price>` act on an earlier order; after
   a replace the label names the new order.
+- `cancel-id <OrderID> expect=cancelled|rejected` cancels an order by its
+  exchange id, such as one an earlier run left resting.
+- `disconnect`, last step only, closes the connection with no `Terminate` and
+  no clean-up, as a lost link would. Its orders stay as they are; the summary
+  says so. Pass the run folder's `state` to the next run to reconnect with the
+  same numbering.
 - `mass-cancel` covers only the script's instrument and account.
+- A script has at most 200 steps. A request held back by flood control is sent
+  again once allowed, and given up after `--order-response-timeout-ms`.
+
+`--cl-ord-id-file` is required for both order scenarios. The file keeps the
+login's highest reserved `ClOrdID`, so a later run, or a run after a crash,
+never repeats one; keep one file per login and never delete it. The first
+`ClOrdID` is the larger of the saved mark and the clock in milliseconds. Only
+one process at a time may use the file. `--validate-only` reads it and writes
+nothing.
 
 The script sends one request at a time and stops at the first result that
 differs from the expected one, or at the first request with no answer within

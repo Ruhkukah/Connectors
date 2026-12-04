@@ -334,6 +334,79 @@ void unanswered_request_is_not_repeated() {
     require(script.order_flow()->counters().requests_sent == 1, "nothing else is sent");
 }
 
+void new_verbs_parse() {
+    const auto good = twime_parse_order_script("new G buy 5200 gtd:2026-12-10 expect=accepted\n"
+                                               "cancel-id 1234567 expect=cancelled\n"
+                                               "disconnect\n");
+    require(good.error.empty() && good.steps.size() == 3, "new verbs must parse: " + good.error);
+    require(good.steps[0].time_in_force == TwimeOrderTimeInForce::GTD, "gtd mismatch");
+    // 2026-12-10 00:00 UTC
+    require(good.steps[0].expire_date_ns == 1'796'860'800ULL * 1'000'000'000ULL, "expiry mismatch");
+    require(good.steps[1].action == TwimeScriptAction::CancelId && good.steps[1].order_id == 1234567,
+            "cancel-id mismatch");
+    require(good.steps[2].action == TwimeScriptAction::Disconnect, "disconnect mismatch");
+
+    const char* bad[] = {
+        "disconnect\nnew A buy 5200 day expect=accepted\n", // disconnect not last
+        "disconnect expect=cancelled\n",                    // disconnect takes nothing
+        "new G buy 5200 gtd:2026-13-01 expect=accepted\n",  // no such month
+        "new G buy 5200 gtd:2026-02-30 expect=accepted\n",  // no such day
+        "new G buy 5200 gtd:20261210 expect=accepted\n",    // wrong form
+        "cancel-id 0 expect=cancelled\n",                   // no order id
+        "cancel-id 12x expect=cancelled\n",                 // not a number
+        "cancel-id 5 expect=accepted\n",                    // does not fit a cancel
+    };
+    for (const auto* text : bad) {
+        require(!twime_parse_order_script(text).error.empty(), std::string("must refuse: ") + text);
+    }
+}
+
+void cancel_by_order_id_then_disconnect() {
+    Harness harness;
+    TwimeLiveOrderScript script(make_config("cancel-id 7001 expect=cancelled\n"
+                                            "new K buy 5200 gtd:2026-12-10 expect=accepted\n"
+                                            "disconnect\n"),
+                                *harness.runner, harness.clock);
+    run_case(harness, script, [](moex::test::LocalTcpServer& server) {
+        establish(server);
+        const auto cancel = expect_message(server, "OrderCancelRequest");
+        require(find_field(cancel, "OrderID")->value.signed_value == 7001, "cancel-id must name the order");
+        server.send_bytes(cancelled(cl_ord_id_of(cancel), 7001));
+        const auto order = expect_message(server, "NewOrderSingle");
+        require(find_field(order, "TimeInForce")->value.unsigned_value == 6, "a GTD order must say so");
+        require(find_field(order, "ExpireDate")->value.unsigned_value == 1'796'860'800ULL * 1'000'000'000ULL,
+                "the expiry must be sent");
+        server.send_bytes(accept_new(order, 9001));
+        // The script closes the connection: no Terminate, no clean-up cancel, only heartbeats before the close.
+        std::vector<std::byte> rest;
+        const auto deadline = std::chrono::steady_clock::now() + kServerTimeout;
+        while (true) {
+            require(std::chrono::steady_clock::now() < deadline, "the script must drop the connection");
+            const auto asked = std::chrono::steady_clock::now();
+            const auto chunk = server.receive_up_to(4096, std::chrono::milliseconds(200));
+            if (chunk.empty() && std::chrono::steady_clock::now() - asked < std::chrono::milliseconds(150)) {
+                break; // end of stream
+            }
+            rest.insert(rest.end(), chunk.begin(), chunk.end());
+        }
+        std::size_t offset = 0;
+        while (offset + 8 <= rest.size()) {
+            const auto block_length = static_cast<std::size_t>(std::to_integer<std::uint8_t>(rest[offset])) |
+                                      (static_cast<std::size_t>(std::to_integer<std::uint8_t>(rest[offset + 1])) << 8U);
+            const std::vector<std::byte> frame(rest.begin() + static_cast<std::ptrdiff_t>(offset),
+                                               rest.begin() + static_cast<std::ptrdiff_t>(offset + 8 + block_length));
+            const auto decoded = decode_bytes(frame);
+            require(decoded.metadata->name == "Sequence",
+                    "nothing but heartbeats before the drop, got " + std::string(decoded.metadata->name));
+            offset += 8 + block_length;
+        }
+    });
+    const auto& result = script.result();
+    require(result.passed && result.disconnected, "the disconnect script must pass: " + result.detail);
+    require(result.cleanup_cancels_sent == 0, "a disconnect leaves the orders as they are");
+    require(script.order_flow()->counters().requests_sent == 2, "two requests only");
+}
+
 void quantity_above_limit_is_refused() {
     Harness harness;
     TwimeLiveOrderScript script(make_config("new A buy 5200 day qty=2 expect=accepted\n"), *harness.runner,
@@ -347,6 +420,8 @@ void quantity_above_limit_is_refused() {
 int main() {
     try {
         scripts_parse_and_refuse_mistakes();
+        new_verbs_parse();
+        cancel_by_order_id_then_disconnect();
         quantity_above_limit_is_refused();
         replace_moves_the_label_to_the_new_order();
         mass_cancel_covers_both_orders();

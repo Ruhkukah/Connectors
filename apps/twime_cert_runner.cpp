@@ -1,4 +1,5 @@
 #include "moex/twime_trade/twime_cert_scenario_runner.hpp"
+#include "moex/twime_trade/twime_cl_ord_id_store.hpp"
 #include "moex/twime_trade/twime_live_order_check.hpp"
 #include "moex/twime_trade/twime_live_order_script.hpp"
 #include "moex/twime_trade/twime_live_session_runner.hpp"
@@ -16,6 +17,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <optional>
 #include <stdexcept>
@@ -60,6 +62,8 @@ struct RunnerArgs {
     std::string order_account;
     std::string order_cl_ord_id;
     std::uint32_t order_response_timeout_ms{5000};
+    // Both order scenarios: the login's durable ClOrdID mark (TwimeClOrdIdStore). Required.
+    std::string cl_ord_id_file;
     // twime_live_test_order_script only.
     std::string order_script;
     std::uint32_t order_max_quantity{1};
@@ -168,7 +172,7 @@ bool is_live_session_scenario(std::string_view scenario_id) {
 bool order_flags_given(const RunnerArgs& args) {
     return args.armed_test_order_send || !args.order_security_id.empty() || !args.order_side.empty() ||
            !args.order_price.empty() || !args.order_account.empty() || !args.order_cl_ord_id.empty() ||
-           !args.order_script.empty() || args.order_max_quantity != 1;
+           !args.order_script.empty() || args.order_max_quantity != 1 || !args.cl_ord_id_file.empty();
 }
 
 struct OrderCheckPlan {
@@ -391,6 +395,10 @@ std::optional<RunnerArgs> parse_args(int argc, char** argv) {
             args.order_cl_ord_id = argv[++index];
             continue;
         }
+        if (argument == "--cl-ord-id-file" && index + 1 < argc) {
+            args.cl_ord_id_file = argv[++index];
+            continue;
+        }
         if (argument == "--order-script" && index + 1 < argc) {
             args.order_script = argv[++index];
             continue;
@@ -493,6 +501,23 @@ int run_scenario_mode(const RunnerArgs& args) {
     return 0;
 }
 
+// Moves the first ClOrdID above every one the login's mark file says may have been used. Validation only reads
+// the file; a live run locks it and reserves the first block.
+std::optional<std::uint64_t> durable_first_cl_ord_id(const RunnerArgs& args, std::uint64_t floor,
+                                                     std::unique_ptr<moex::twime_trade::TwimeClOrdIdStore>& store,
+                                                     std::string& error) {
+    if (args.cl_ord_id_file.empty()) {
+        error = "--cl-ord-id-file is required: it keeps the login's ClOrdIDs from repeating across runs";
+        return std::nullopt;
+    }
+    store = std::make_unique<moex::twime_trade::TwimeClOrdIdStore>(args.cl_ord_id_file);
+    const auto first = args.validate_only ? store->peek(floor) : store->start(floor);
+    if (!first.has_value()) {
+        error = "ClOrdID file: " + store->error();
+    }
+    return first;
+}
+
 int run_order_check(const RunnerArgs& args, const moex::twime_trade::transport::TwimeTcpConfig& tcp_config,
                     const moex::twime_trade::transport::TwimeCredentialConfig& credential_config,
                     const std::string& credentials, std::vector<std::string> log_lines, const fs::path& log_path,
@@ -519,10 +544,16 @@ int run_order_check(const RunnerArgs& args, const moex::twime_trade::transport::
         return blocked(gate.reason);
     }
     std::string plan_error;
-    const auto plan = make_order_check_plan(args, plan_error);
+    auto plan = make_order_check_plan(args, plan_error);
     if (!plan.has_value()) {
         return blocked(plan_error);
     }
+    std::unique_ptr<twime::TwimeClOrdIdStore> cl_ord_id_store;
+    const auto first_cl_ord_id = durable_first_cl_ord_id(args, plan->cl_ord_id, cl_ord_id_store, plan_error);
+    if (!first_cl_ord_id.has_value()) {
+        return blocked(plan_error);
+    }
+    plan->cl_ord_id = *first_cl_ord_id;
 
     log_lines.push_back("[TEST-ORDER-SEND-ARMED]");
     std::string plan_line = "order_plan";
@@ -569,6 +600,7 @@ int run_order_check(const RunnerArgs& args, const moex::twime_trade::transport::
             .session_active_timeout_ms = args.connect_timeout_ms,
             .response_timeout_ms = args.order_response_timeout_ms,
             .close_timeout_ms = args.terminate_timeout_ms,
+            .cl_ord_id_store = cl_ord_id_store.get(),
         },
         runner, clock);
 
@@ -689,16 +721,23 @@ int run_order_script(const RunnerArgs& args, const moex::twime_trade::transport:
     if (!plan.has_value()) {
         return blocked(plan_error);
     }
+    std::unique_ptr<twime::TwimeClOrdIdStore> cl_ord_id_store;
+    const auto first_cl_ord_id = durable_first_cl_ord_id(args, plan->cl_ord_id, cl_ord_id_store, plan_error);
+    if (!first_cl_ord_id.has_value()) {
+        return blocked(plan_error);
+    }
 
     twime::TwimeLiveOrderScriptConfig config{
         .security_id = plan->order.security_id,
         .account = plan->order.account,
         .steps = parsed.steps,
-        .first_cl_ord_id = plan->cl_ord_id,
+        .first_cl_ord_id = *first_cl_ord_id,
         .max_quantity = args.order_max_quantity,
+        .max_steps = 200,
         .session_active_timeout_ms = args.connect_timeout_ms,
         .response_timeout_ms = args.order_response_timeout_ms,
         .close_timeout_ms = args.terminate_timeout_ms,
+        .cl_ord_id_store = cl_ord_id_store.get(),
     };
     for (const auto& step : config.steps) {
         if (step.action == twime::TwimeScriptAction::New && step.quantity > config.max_quantity) {

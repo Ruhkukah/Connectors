@@ -1,5 +1,7 @@
 #include "moex/twime_trade/twime_order_flow.hpp"
 
+#include "moex/twime_trade/twime_cl_ord_id_store.hpp"
+
 #include "moex/twime_sbe/twime_schema.hpp"
 #include "twime_generated_messages.hpp"
 
@@ -224,6 +226,9 @@ bool TwimeOrderFlow::target_busy_with_pending_request(std::int64_t order_id) con
 
 TwimeOrderSubmitResult TwimeOrderFlow::send(TwimeOrderRequestRecord record, const TwimeEncodeRequest& request) {
     const auto cl_ord_id = record.cl_ord_id;
+    if (config_.cl_ord_id_store != nullptr && !config_.cl_ord_id_store->reserve(cl_ord_id)) {
+        return TwimeOrderSubmitResult{.status = TwimeOrderSubmitStatus::ClOrdIdNotReserved};
+    }
     const auto target_order_id = record.target_order_id;
     record.state = TwimeOrderRequestState::PendingAck;
     record.sent_at_ms = clock_.now_ms();
@@ -653,6 +658,59 @@ void TwimeOrderFlow::reject_request(const DecodedTwimeMessage& message, TwimeOrd
 
 void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message, std::uint64_t sequence_number,
                                               bool retransmitted) {
+    handle_inbound(message, sequence_number, retransmitted);
+    prune_if_needed();
+}
+
+std::size_t TwimeOrderFlow::retained_request_count() const noexcept {
+    return requests_.size();
+}
+
+std::size_t TwimeOrderFlow::retained_order_count() const noexcept {
+    return orders_.size();
+}
+
+void TwimeOrderFlow::prune_if_needed() {
+    const auto cap = std::max<std::size_t>(config_.max_retained_records, 1);
+    if (requests_.size() > 2 * cap) {
+        std::vector<std::uint64_t> settled;
+        settled.reserve(requests_.size());
+        for (const auto& [cl_ord_id, record] : requests_) {
+            if (!awaits_outcome(record.state)) {
+                settled.push_back(cl_ord_id);
+            }
+        }
+        const auto excess = requests_.size() - cap;
+        const auto drop = std::min(excess, settled.size());
+        std::nth_element(settled.begin(), settled.begin() + static_cast<std::ptrdiff_t>(drop), settled.end());
+        for (std::size_t i = 0; i < drop; ++i) {
+            requests_.erase(settled[i]);
+        }
+    }
+    if (orders_.size() > 2 * cap) {
+        std::vector<std::pair<std::uint64_t, std::int64_t>> finished; // last sequence number, OrderID
+        finished.reserve(orders_.size());
+        for (const auto& [order_id, order] : orders_) {
+            if (!is_open(order.state) && order.busy_cl_ord_id == 0 && !busy_targets_.contains(order_id)) {
+                finished.emplace_back(order.last_inbound_sequence_number, order_id);
+            }
+        }
+        const auto excess = orders_.size() - cap;
+        const auto drop = std::min(excess, finished.size());
+        std::nth_element(finished.begin(), finished.begin() + static_cast<std::ptrdiff_t>(drop), finished.end());
+        for (std::size_t i = 0; i < drop; ++i) {
+            orders_.erase(finished[i].second);
+            leg_trade_ids_.erase(finished[i].second);
+        }
+    }
+    if (leg_trade_ids_.size() > 2 * cap) {
+        // Leg reports for orders this instance never tracked.
+        std::erase_if(leg_trade_ids_, [this](const auto& entry) { return !orders_.contains(entry.first); });
+    }
+}
+
+void TwimeOrderFlow::handle_inbound(const DecodedTwimeMessage& message, std::uint64_t sequence_number,
+                                    bool retransmitted) {
     const auto template_id = message.header.template_id;
     const auto cl_ord_id = unsigned_or_zero(message, "ClOrdID");
     const auto trading_session_id = static_cast<std::int32_t>(signed_or_zero(message, "TradingSessionID"));
@@ -1018,7 +1076,9 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
             order.cl_ord_id = cl_ord_id;
             order.security_id = static_cast<std::int32_t>(signed_or_zero(message, "SecurityID"));
             order.side = side_from_wire(unsigned_or_zero(message, "Side"));
-            order.order_qty = last_qty + leaves_qty;
+            // Saturates: two wire values near the UInt32 limit must not wrap to a small quantity.
+            order.order_qty = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(last_qty) + leaves_qty, std::numeric_limits<std::uint32_t>::max()));
         }
         if (order.trading_session_id == 0) {
             order.trading_session_id = trading_session_id;

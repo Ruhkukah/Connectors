@@ -69,7 +69,9 @@ class TwimeBoundedJournal {
 
     void append(TwimeJournalEntry entry);
     [[nodiscard]] std::vector<TwimeJournalEntry> last_n(std::size_t count) const;
-    [[nodiscard]] std::span<const TwimeJournalEntry> entries() const noexcept;
+    // Copies the entries into a buffer the span points into; the next call replaces it. It allocates, so it is
+    // not noexcept.
+    [[nodiscard]] std::span<const TwimeJournalEntry> entries() const;
     [[nodiscard]] std::size_t size() const noexcept;
     [[nodiscard]] std::size_t capacity() const noexcept;
 
