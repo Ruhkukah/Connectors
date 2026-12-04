@@ -37,7 +37,7 @@ int main() {
             const auto third = fx.flow.submit_new_order(fx.buy());
             fx.inject_unsequenced(
                 make_message("FloodReject", {{"ClOrdID", TwimeFieldValue::unsigned_integer(third.cl_ord_id)},
-                                             {"PenaltyRemain", TwimeFieldValue::unsigned_integer(1500)}}));
+                                             {"PenaltyRemain", TwimeFieldValue::unsigned_integer(1'500'000)}}));
             require(fx.flow.find_request(third.cl_ord_id)->state == TwimeOrderRequestState::RejectedFlood,
                     "flood reject must close the request");
             require(fx.flow.flood_penalty_until_ms() == fx.clock.now_ms() + 1500, "flood penalty deadline mismatch");
@@ -86,7 +86,7 @@ int main() {
             require(fx.flow.submit_new_order(fx.buy()).sent(), "order within the cap must be sent");
             require(fx.flow.submit_new_order(fx.buy()).status == TwimeOrderSubmitStatus::TooManyPendingRequests,
                     "order beyond the cap must be refused");
-            require(fx.flow.submit_cancel({.order_id = 9001, .security_id = 347990, .account = "A001"}).sent(),
+            require(fx.flow.submit_cancel({.order_id = 9001, .security_id = 347990, .account = "TST0001"}).sent(),
                     "cancel must not be blocked by the pending-request cap");
         }
         {

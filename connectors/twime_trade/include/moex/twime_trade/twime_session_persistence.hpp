@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace moex::twime_trade {
 
@@ -26,37 +27,51 @@ class TwimeSessionPersistenceStore {
   public:
     virtual ~TwimeSessionPersistenceStore() = default;
     [[nodiscard]] virtual std::optional<TwimeSessionPersistenceSnapshot> load(std::string_view session_id) const = 0;
-    virtual void save(std::string_view session_id, const TwimeSessionPersistenceSnapshot& snapshot) = 0;
+    // Returns false when the snapshot could not be stored.
+    virtual bool save(std::string_view session_id, const TwimeSessionPersistenceSnapshot& snapshot) = 0;
 };
 
 class TwimeInMemorySessionPersistenceStore final : public TwimeSessionPersistenceStore {
   public:
     [[nodiscard]] std::optional<TwimeSessionPersistenceSnapshot> load(std::string_view session_id) const override;
-    void save(std::string_view session_id, const TwimeSessionPersistenceSnapshot& snapshot) override;
+    bool save(std::string_view session_id, const TwimeSessionPersistenceSnapshot& snapshot) override;
 
   private:
     std::unordered_map<std::string, TwimeSessionPersistenceSnapshot> snapshots_;
 };
 
-// One snapshot file per session id. The store assumes it is the only writer of its directory: it keeps the last
-// snapshot it read or wrote in memory, serves load() from that copy, and skips a save() that changes nothing.
-// Writes go to a temporary file that is renamed over the snapshot, so a crash of this process cannot leave a
-// truncated file. A snapshot that cannot be parsed loads as a dirty shutdown, never as a clean first start.
+// One snapshot file per session id.
+//
+// - Only one store may write a folder: the first save takes an exclusive lock on a lock file there, and a
+//   second store, in this process or another, gets false from every save.
+// - The store keeps the last snapshot it read or wrote in memory, serves load() from it, and skips a save
+//   that changes nothing.
+// - Writes go to a temporary file that is renamed over the snapshot, so a crash of this process cannot leave
+//   a truncated file. There is no fsync, so a power loss can.
+// - A file that exists but cannot be read exactly (missing or unknown keys, duplicated keys, a value that is
+//   not a whole number or 0/1) loads with recovery_state.untrusted set, and the store then refuses to
+//   overwrite it: a person has to look at it and remove it.
 class TwimeFileSessionPersistenceStore final : public TwimeSessionPersistenceStore {
   public:
     explicit TwimeFileSessionPersistenceStore(std::filesystem::path root_dir);
+    ~TwimeFileSessionPersistenceStore() override;
+
+    TwimeFileSessionPersistenceStore(const TwimeFileSessionPersistenceStore&) = delete;
+    TwimeFileSessionPersistenceStore& operator=(const TwimeFileSessionPersistenceStore&) = delete;
 
     [[nodiscard]] std::optional<TwimeSessionPersistenceSnapshot> load(std::string_view session_id) const override;
-    void save(std::string_view session_id, const TwimeSessionPersistenceSnapshot& snapshot) override;
+    bool save(std::string_view session_id, const TwimeSessionPersistenceSnapshot& snapshot) override;
 
   private:
     [[nodiscard]] std::filesystem::path snapshot_path(std::string_view session_id) const;
-
     [[nodiscard]] std::optional<TwimeSessionPersistenceSnapshot> read_file(std::string_view session_id) const;
+    bool acquire_writer_lock();
 
     std::filesystem::path root_dir_;
-    bool root_dir_created_{false};
+    int writer_lock_fd_{-1};
+    bool writer_lock_failed_{false};
     mutable std::unordered_map<std::string, TwimeSessionPersistenceSnapshot> cache_;
+    mutable std::unordered_set<std::string> untrusted_keys_;
 };
 
 class TwimePersistentRecoveryStateStore final : public TwimeRecoveryStateStore {
@@ -64,7 +79,7 @@ class TwimePersistentRecoveryStateStore final : public TwimeRecoveryStateStore {
     explicit TwimePersistentRecoveryStateStore(TwimeSessionPersistenceStore& store);
 
     [[nodiscard]] std::optional<TwimeRecoveryState> load(std::string_view session_id) const override;
-    void save(std::string_view session_id, const TwimeRecoveryState& state) override;
+    bool save(std::string_view session_id, const TwimeRecoveryState& state) override;
 
   private:
     TwimeSessionPersistenceStore& store_;

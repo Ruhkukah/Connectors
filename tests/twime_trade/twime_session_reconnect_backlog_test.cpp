@@ -83,7 +83,7 @@ int main() {
             require(session.send_application_message(order).status == TwimeApplicationSendStatus::Sent,
                     "first message must queue within the backlog cap");
             transport.queue_write_would_block();
-            require(session.send_application_message(order).status == TwimeApplicationSendStatus::TransportFailed,
+            require(session.send_application_message(order).status == TwimeApplicationSendStatus::NotSentSessionFaulted,
                     "a message beyond the backlog cap must fail");
             require_state(session.state(), TwimeSessionState::Faulted, "backlog overflow must fault the session");
         }

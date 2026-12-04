@@ -25,8 +25,11 @@ int main() {
         OrderFlowFixture fx;
         fx.accept_new_order(9001);
         const auto in_flight = fx.flow.submit_new_order(fx.buy());
-        const auto in_flight_replace = fx.flow.submit_replace(
-            {.order_id = 9001, .security_id = 347990, .price_mantissa = 10'100'000, .quantity = 5, .account = "A001"});
+        const auto in_flight_replace = fx.flow.submit_replace({.order_id = 9001,
+                                                               .security_id = 347990,
+                                                               .price_mantissa = 10'100'000,
+                                                               .quantity = 5,
+                                                               .account = "TST0001"});
         require(in_flight.sent() && in_flight_replace.sent(), "requests must be sent before the session ends");
 
         // Clean termination before the replies arrive.
@@ -45,12 +48,12 @@ int main() {
                                         .security_id = 347990,
                                         .price_mantissa = 10'100'000,
                                         .quantity = 5,
-                                        .account = "A001"})
+                                        .account = "TST0001"})
                         .status == TwimeOrderSubmitStatus::UncertainOutcomeBlocksNewOrders,
                 "replaces must be blocked while an outcome is unknown");
 
         // A cancel is still allowed, and may supersede the replace whose outcome is unknown.
-        const auto cancel = fx.flow.submit_cancel({.order_id = 9001, .security_id = 347990, .account = "A001"});
+        const auto cancel = fx.flow.submit_cancel({.order_id = 9001, .security_id = 347990, .account = "TST0001"});
         require(cancel.sent(), "cancel must be allowed while outcomes are unknown");
         require(fx.flow.find_order(9001)->busy_cl_ord_id == cancel.cl_ord_id, "cancel must own the order now");
 

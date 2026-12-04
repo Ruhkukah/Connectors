@@ -4,6 +4,7 @@
 #include "twime_trade_test_support.hpp"
 
 #include <iostream>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -52,20 +53,30 @@ struct Recorder final : moex::twime_trade::TwimeApplicationListener {
 };
 
 // Decodes what the session wrote and returns the single RetransmitRequest as (FromSeqNo, Count).
+// The last RetransmitRequest taken off the wire; the exchange's reply echoes its Timestamp.
+std::optional<moex::twime_sbe::DecodedTwimeMessage> last_retransmit_request;
+
 std::pair<std::uint64_t, std::uint64_t> take_retransmit_request(TwimeScriptedTransport& transport) {
     const auto frames = moex::twime_trade::test::decode_streamed_frames(transport.drain_written_bytes());
     require(frames.size() == 1 && frames.front().metadata->name == "RetransmitRequest",
             "expected exactly one RetransmitRequest on the wire");
+    last_retransmit_request = frames.front();
     return {moex::twime_trade::test::find_field(frames.front(), "FromSeqNo")->value.unsigned_value,
             moex::twime_trade::test::find_field(frames.front(), "Count")->value.unsigned_value};
 }
 
-// Feeds one retransmission batch: the metadata message, then `count` responses whose ClOrdID is their number.
+// Feeds one retransmission batch as specification 3.1.6 describes it: the header naming the first message,
+// then `count` responses whose ClOrdID is their number.
 void feed_retransmission(TwimeSession& session, TwimeScriptedTransport& transport, std::uint64_t from,
                          std::uint64_t count) {
-    transport.queue_read_bytes(
-        encode_bytes(message("Retransmission", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(from + count)},
-                                                {"Count", TwimeFieldValue::unsigned_integer(count)}})));
+    require(last_retransmit_request.has_value(), "no RetransmitRequest to answer");
+    const auto reply = moex::twime_trade::test::make_retransmission_reply(*last_retransmit_request);
+    for (const auto& field : reply.fields) {
+        if (field.name == "NextSeqNo") {
+            require(field.value.unsigned_value == from, "the reply must answer the request taken last");
+        }
+    }
+    transport.queue_read_bytes(encode_bytes(reply));
     for (std::uint64_t number = from; number < from + count; ++number) {
         transport.queue_read_bytes(
             encode_bytes(message("NewOrderSingleResponse", {{"ClOrdID", TwimeFieldValue::unsigned_integer(number)}})));
@@ -181,7 +192,9 @@ int main() {
             config.max_recovery_backlog_messages = 100;
             TwimeScriptedTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            recovery_store.save(config.session_id, {.next_outbound_seq = 1, .next_expected_inbound_seq = 11});
+            recovery_store.save(
+                config.session_id,
+                {.next_outbound_seq = 1, .next_expected_inbound_seq = 11, .last_activity_ms = 1'715'000'000});
             moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             TwimeSession session(config, transport, recovery_store, clock);
 
@@ -191,7 +204,9 @@ int main() {
 
             TwimeScriptedTransport other_transport;
             config.session_id = "recovery_backlog_over_bound_test";
-            recovery_store.save(config.session_id, {.next_outbound_seq = 1, .next_expected_inbound_seq = 11});
+            recovery_store.save(
+                config.session_id,
+                {.next_outbound_seq = 1, .next_expected_inbound_seq = 11, .last_activity_ms = 1'715'000'000});
             TwimeSession over(config, other_transport, recovery_store, clock);
             establish(over, other_transport, 112);
             require_state(over.state(), TwimeSessionState::Faulted, "a range beyond the bound must fault");
@@ -218,9 +233,8 @@ int main() {
                         std::string::npos,
                     "first chunk must request 11..20");
 
-            moex::twime_trade::test::script_message(
-                transport, message("Retransmission", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(21)},
-                                                      {"Count", TwimeFieldValue::unsigned_integer(10)}}));
+            moex::twime_trade::test::script_message(transport,
+                                                    moex::twime_trade::test::make_retransmission_reply(session));
             for (std::uint64_t number = 11; number <= 20; ++number) {
                 moex::twime_trade::test::script_message(transport, message("NewOrderSingleResponse", {}));
             }

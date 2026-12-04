@@ -14,8 +14,9 @@ std::optional<TwimeRecoveryState> TwimeInMemoryRecoveryStateStore::load(std::str
     return found->second;
 }
 
-void TwimeInMemoryRecoveryStateStore::save(std::string_view session_id, const TwimeRecoveryState& state) {
+bool TwimeInMemoryRecoveryStateStore::save(std::string_view session_id, const TwimeRecoveryState& state) {
     states_[std::string(session_id)] = state;
+    return true;
 }
 
 TwimeBoundedJournal::TwimeBoundedJournal(std::size_t capacity) : capacity_(capacity == 0 ? 1 : capacity) {}

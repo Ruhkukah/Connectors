@@ -44,7 +44,7 @@ int main() {
         require(find_field(wire, "TimeInForce")->value.unsigned_value == 0, "TimeInForce on the wire mismatch");
         require(find_field(wire, "ExpireDate")->value.unsigned_value == moex::twime_sbe::kTwimeTimestampNull,
                 "a Day order must carry a null ExpireDate");
-        require(find_field(wire, "Account")->value.string_view() == "A001", "Account on the wire mismatch");
+        require(find_field(wire, "Account")->value.string_view() == "TST0001", "Account on the wire mismatch");
 
         const auto* request = fx.flow.find_request(1);
         require(request != nullptr && request->state == TwimeOrderRequestState::PendingAck,
@@ -65,6 +65,7 @@ int main() {
 
         fx.inject(make_message("ExecutionSingleReport", {{"ClOrdID", TwimeFieldValue::unsigned_integer(1)},
                                                          {"OrderID", TwimeFieldValue::signed_integer(9001)},
+                                                         {"TrdMatchID", TwimeFieldValue::signed_integer(70001)},
                                                          {"LastQty", TwimeFieldValue::unsigned_integer(2)},
                                                          {"OrderQty", TwimeFieldValue::unsigned_integer(3)}}));
         require(order->state == TwimeTrackedOrderState::PartiallyFilled && order->filled_qty == 2 &&
@@ -73,6 +74,7 @@ int main() {
 
         fx.inject(make_message("ExecutionSingleReport", {{"ClOrdID", TwimeFieldValue::unsigned_integer(1)},
                                                          {"OrderID", TwimeFieldValue::signed_integer(9001)},
+                                                         {"TrdMatchID", TwimeFieldValue::signed_integer(70002)},
                                                          {"LastQty", TwimeFieldValue::unsigned_integer(3)},
                                                          {"OrderQty", TwimeFieldValue::unsigned_integer(0)}}));
         require(order->state == TwimeTrackedOrderState::Filled && order->filled_qty == 5 && order->leaves_qty == 0,
@@ -87,7 +89,7 @@ int main() {
         require(fx.flow.drain_events().empty(), "drain_events must clear the queue");
 
         // A filled order cannot be cancelled or replaced locally.
-        require(fx.flow.submit_cancel({.order_id = 9001, .security_id = 347990, .account = "A001"}).status ==
+        require(fx.flow.submit_cancel({.order_id = 9001, .security_id = 347990, .account = "TST0001"}).status ==
                     TwimeOrderSubmitStatus::OrderNotActive,
                 "cancel of a filled order must be refused");
 

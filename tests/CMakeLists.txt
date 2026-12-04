@@ -98,7 +98,8 @@ moex_add_twime_case_runner(twime_session_tests tests/twime_trade
 
 moex_add_twime_case_runner(twime_order_flow_tests tests/twime_trade
     twime_order_flow_new_order_test twime_order_flow_cancel_replace_test
-    twime_order_flow_reject_test twime_order_flow_uncertain_test twime_inbound_silence_timeout_test)
+    twime_order_flow_reject_test twime_order_flow_uncertain_test twime_inbound_silence_timeout_test
+    twime_order_flow_review_test twime_review_session_test)
 
 moex_add_twime_case_runner(twime_byte_transport_tests tests/twime_trade
     twime_loopback_transport_test=tests/twime_trade/transport/twime_loopback_transport_test.cpp

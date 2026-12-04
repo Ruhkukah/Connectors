@@ -61,6 +61,7 @@ int main() {
                                                        .last_establishment_id = 1'715'000'000'000'000'001ULL,
                                                        .recovery_epoch = 3,
                                                        .last_clean_shutdown = false,
+                                                       .last_activity_ms = 1'715'000'000,
                                                    });
             moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);

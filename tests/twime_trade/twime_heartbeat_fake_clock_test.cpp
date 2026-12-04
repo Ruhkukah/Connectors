@@ -28,15 +28,28 @@ int main() {
         session.poll_transport();
         static_cast<void>(session.drain_events());
 
-        clock.advance(1499);
+        // The exchange acknowledged 1500 ms for its own heartbeats; the client still owes one every 1000 ms,
+        // the interval it promised in Establish (TWIME FAQ 4.4).
+        moex::twime_sbe::test::require(session.active_keepalive_interval_ms() == 1500,
+                                       "the exchange's interval must be recorded");
+        clock.advance(999);
         session.on_timer_tick();
         moex::twime_sbe::test::require(session.outbound_journal().size() == 1,
-                                       "heartbeat sent before acknowledged keepalive deadline");
+                                       "heartbeat sent before the client's own keepalive deadline");
 
         clock.advance(1);
         session.on_timer_tick();
         moex::twime_sbe::test::require(session.outbound_journal().size() == 2,
-                                       "heartbeat not sent after acknowledged keepalive deadline");
+                                       "heartbeat not sent at the client's own keepalive deadline");
+
+        clock.advance(999);
+        session.on_timer_tick();
+        moex::twime_sbe::test::require(session.outbound_journal().size() == 2,
+                                       "the next heartbeat must wait a full client interval");
+        clock.advance(1);
+        session.on_timer_tick();
+        moex::twime_sbe::test::require(session.outbound_journal().size() == 3,
+                                       "heartbeats must continue at the client's interval");
 
         const auto heartbeat =
             moex::twime_trade::test::decode_bytes(session.outbound_journal().last_n(1).front().bytes);

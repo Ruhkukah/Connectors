@@ -46,6 +46,38 @@ inline const moex::twime_sbe::DecodedTwimeField* find_field(const moex::twime_sb
     return nullptr;
 }
 
+// The exchange's reply header to a RetransmitRequest, as specification 3.1.6 defines it: NextSeqNo is the number
+// of the first retransmitted message, Count the number of messages, RequestTimestamp the request's Timestamp.
+inline moex::twime_sbe::TwimeEncodeRequest
+make_retransmission_reply(const moex::twime_sbe::DecodedTwimeMessage& retransmit_request) {
+    auto reply = make_request("Retransmission");
+    for (auto& field : reply.fields) {
+        if (field.name == "NextSeqNo") {
+            field.value = moex::twime_sbe::TwimeFieldValue::unsigned_integer(
+                find_field(retransmit_request, "FromSeqNo")->value.unsigned_value);
+        } else if (field.name == "Count") {
+            field.value = moex::twime_sbe::TwimeFieldValue::unsigned_integer(
+                find_field(retransmit_request, "Count")->value.unsigned_value);
+        } else if (field.name == "RequestTimestamp") {
+            field.value = moex::twime_sbe::TwimeFieldValue::timestamp(
+                find_field(retransmit_request, "Timestamp")->value.unsigned_value);
+        }
+    }
+    return reply;
+}
+
+// The reply to the last RetransmitRequest the session sent.
+inline moex::twime_sbe::TwimeEncodeRequest make_retransmission_reply(const TwimeSession& session) {
+    const auto entries = session.outbound_journal().entries();
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        if (it->message_name == "RetransmitRequest") {
+            return make_retransmission_reply(decode_bytes(it->bytes));
+        }
+    }
+    moex::twime_sbe::test::require(false, "no RetransmitRequest was sent");
+    return {};
+}
+
 inline const TwimeSessionEvent* find_last_event(const std::vector<TwimeSessionEvent>& events,
                                                 TwimeSessionEventType type) {
     for (auto it = events.rbegin(); it != events.rend(); ++it) {

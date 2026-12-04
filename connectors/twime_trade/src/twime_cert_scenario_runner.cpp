@@ -185,13 +185,14 @@ TwimeCertScenario retransmit_last5() {
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
-                    .message =
-                        request("Retransmission",
-                                {
-                                    {"NextSeqNo", TwimeFieldValue::unsigned_integer(16)},
-                                    {"RequestTimestamp", TwimeFieldValue::timestamp(1'715'000'000'000'000'200ULL)},
-                                    {"Count", TwimeFieldValue::unsigned_integer(5)},
-                                }),
+                    // NextSeqNo is the first retransmitted message (specification 3.1.6); RequestTimestamp
+                    // echoes the RetransmitRequest sent at the scenario clock's start, 1'715'000'000 ms.
+                    .message = request("Retransmission",
+                                       {
+                                           {"NextSeqNo", TwimeFieldValue::unsigned_integer(11)},
+                                           {"RequestTimestamp", TwimeFieldValue::timestamp(1'715'000'000'000'000ULL)},
+                                           {"Count", TwimeFieldValue::unsigned_integer(5)},
+                                       }),
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
@@ -391,7 +392,7 @@ TwimeCertScenarioAction submit_day_order_action() {
                 .price_mantissa = 100000,
                 .quantity = 5,
                 .cl_ord_link_id = 7895424,
-                .account = "AAAA",
+                .account = "TST0001",
             },
     };
 }
@@ -446,7 +447,7 @@ TwimeCertScenario order_cancel() {
                 new_order_response_action(1, 11),
                 {
                     .kind = TwimeCertScenarioActionKind::SubmitCancel,
-                    .cancel_order = {.order_id = kScenarioOrderId, .security_id = 347990, .account = "AAAA"},
+                    .cancel_order = {.order_id = kScenarioOrderId, .security_id = 347990, .account = "TST0001"},
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,
@@ -481,7 +482,7 @@ TwimeCertScenario order_replace() {
                             .price_mantissa = 100500,
                             .quantity = 5,
                             .cl_ord_link_id = 7895424,
-                            .account = "AAAA",
+                            .account = "TST0001",
                         },
                 },
                 {
@@ -510,7 +511,7 @@ TwimeCertScenario order_mass_cancel() {
                 establish_ack_action(11, 1000),
                 {
                     .kind = TwimeCertScenarioActionKind::SubmitMassCancel,
-                    .mass_cancel = {.security_id = 347990, .security_type_mask = 0x01, .account = "AAAA"},
+                    .mass_cancel = {.security_id = 347990, .security_type_mask = 0x01, .account = "TST0001"},
                 },
                 {
                     .kind = TwimeCertScenarioActionKind::InjectInboundMessage,

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -75,6 +76,14 @@ enum class TwimeSessionEventType {
     Faulted,
     ApplicationSendRateLimited,
     InboundSilenceTimeout,
+    // Messages are missing at EstablishmentAck, but a Moscow-night counter-reset window has passed since the
+    // last session, so the missing range cannot be identified. The session faults; reconcile elsewhere.
+    MessageCounterResetAmbiguous,
+    // The saved recovery state cannot be read, or the current one cannot be saved. The session faults.
+    RecoveryStateUnusable,
+    // An operator RetransmitRequest was refused because another retransmission is running or the session is
+    // not established.
+    RetransmitRequestRefused,
 };
 
 struct TwimeSessionEvent {
@@ -91,15 +100,23 @@ struct TwimeSessionEvent {
 };
 
 struct TwimeSessionConfig {
-    std::string session_id{"twime_fake_session"};
+    std::string session_id{"twime_session"};
     std::string credentials{"LOGIN"};
+    // The client's own heartbeat interval, sent in Establish: the client must send something at least this
+    // often. The exchange's interval comes back in EstablishmentAck and can differ.
     std::uint32_t keepalive_interval_ms{1000};
     std::size_t journal_capacity{64};
     std::size_t max_frame_size{4096};
     std::size_t max_pending_outbound_bytes{64 * 1024};
-    // An established session faults when nothing at all has arrived for this many keepalive intervals; the
-    // exchange sends a Sequence heartbeat every interval when it has nothing else to send. Zero disables it.
+    // An established session faults when nothing at all has arrived for this many of the exchange's keepalive
+    // intervals; the exchange sends a Sequence heartbeat every interval when it has nothing else to send.
+    // Zero disables it.
     std::uint32_t inbound_silence_timeout_intervals{3};
+    // The exchange resets its message counter between 01:00 and 05:00 Moscow time. When this is on, a gap at
+    // EstablishmentAck after such a window has passed since the last session faults the session instead of
+    // being recovered, because the missing range cannot be identified. It needs the session clock on
+    // wall-clock time, which the live runner provides.
+    bool detect_counter_reset_window{true};
     // A missed range larger than this faults the session instead of being requested chunk by chunk.
     std::uint64_t max_recovery_backlog_messages{10000};
     std::size_t max_deferred_live_messages{4096};
@@ -118,12 +135,16 @@ struct TwimeSessionConfig {
 };
 
 enum class TwimeApplicationSendStatus {
+    // Written to the transport, or queued behind earlier bytes. A queued message that never gets written is
+    // reported later through on_twime_application_messages_not_sent.
     Sent,
     SessionNotActive,
     NotClientApplicationMessage,
     EncodeFailed,
     RateLimited,
-    TransportFailed,
+    // The session failed while sending; no complete copy of this message reached the transport, so the
+    // exchange cannot have received it.
+    NotSentSessionFaulted,
 };
 
 struct TwimeApplicationSendResult {
@@ -141,6 +162,10 @@ class TwimeApplicationListener {
     virtual void on_twime_inbound_message(const moex::twime_sbe::DecodedTwimeMessage& message,
                                           std::uint64_t sequence_number, bool retransmitted) = 0;
     virtual void on_twime_session_state_changed(TwimeSessionState state) = 0;
+    // Called when the session ends with application messages still queued: none of their bytes, or only part
+    // of them, reached the transport, so the exchange cannot have received them. Identified by the outbound
+    // sequence numbers send_application_message returned. Called before on_twime_session_state_changed.
+    virtual void on_twime_application_messages_not_sent(std::span<const std::uint64_t> /*outbound_sequence_numbers*/) {}
 };
 
 class TwimeSession {
@@ -155,6 +180,7 @@ class TwimeSession {
     [[nodiscard]] const TwimeOutboundJournal& outbound_journal() const noexcept;
     [[nodiscard]] const TwimeInboundJournal& inbound_journal() const noexcept;
     [[nodiscard]] const std::vector<std::string>& cert_log_lines() const noexcept;
+    // The exchange's keepalive interval from EstablishmentAck (the client's own until then).
     [[nodiscard]] std::uint32_t active_keepalive_interval_ms() const noexcept;
 
     void set_application_listener(TwimeApplicationListener* listener) noexcept;
@@ -170,11 +196,19 @@ class TwimeSession {
     [[nodiscard]] std::vector<TwimeSessionEvent> drain_events();
 
   private:
+    enum class OutboundResult {
+        Sent,
+        SoftRateLimited,
+        // The session faulted; this message was not completely written.
+        Failed,
+    };
+
     void connect();
     void send_establish();
     void fault(TwimeSessionEvent event);
     void send_terminate();
     void send_heartbeat();
+    void request_retransmit_by_command(std::uint64_t from_seq_no, std::uint32_t count);
     void send_retransmit_request(std::uint64_t from_seq_no, std::uint32_t count);
 
     void on_transport_opened(std::string summary);
@@ -192,23 +226,29 @@ class TwimeSession {
     [[nodiscard]] std::uint32_t max_retransmit_request_count() const noexcept;
     [[nodiscard]] bool is_reconnect_too_fast() const noexcept;
     void mark_connect_attempt() noexcept;
-    void start_pending_retransmission(std::uint64_t from_seq_no, std::uint32_t count);
+    void start_pending_retransmission(std::uint64_t from_seq_no, std::uint32_t count, std::uint64_t timestamp_ns);
     void clear_pending_retransmission() noexcept;
-    [[nodiscard]] bool validate_retransmission_window(std::uint64_t next_seq_no, std::uint32_t count,
+    [[nodiscard]] bool validate_retransmission_window(std::uint64_t first_seq_no, std::uint32_t count,
+                                                      std::optional<std::uint64_t> request_timestamp_ns,
                                                       const moex::twime_sbe::DecodedTwimeMessage& message);
 
     void transition_to(TwimeSessionState new_state, std::string summary);
+    // Ends the connection's I/O when the session reaches Faulted, Rejected or Terminated. Returns the outbound
+    // sequence numbers of application messages that were still queued and so never reached the exchange.
+    std::vector<std::uint64_t> release_connection(TwimeSessionState new_state);
     void append_event(TwimeSessionEvent event);
     void append_cert_log(const std::string& direction, const std::string& formatted_message);
-    void persist_recovery_state();
+    // Saves the recovery state. Faults the session and returns false when the store cannot save it.
+    bool persist_recovery_state();
 
-    bool write_outbound_bytes(std::span<const std::byte> bytes);
+    bool prepare_outbound(std::size_t size);
+    void queue_outbound(std::span<const std::byte> bytes, std::uint64_t application_sequence_number);
     bool flush_pending_outbound_bytes();
     bool send_message(const moex::twime_sbe::TwimeEncodeRequest& request, TwimeSessionEventType event_type,
                       std::string summary);
-    bool send_encoded(std::vector<std::byte> bytes, const moex::twime_sbe::TwimeMessageMetadata& metadata,
-                      TwimeSessionEventType event_type, std::string summary,
-                      TwimeRateLimitDecision* soft_trading_rate_limit, std::uint64_t* out_sequence_number);
+    OutboundResult send_encoded(std::vector<std::byte> bytes, const moex::twime_sbe::TwimeMessageMetadata& metadata,
+                                TwimeSessionEventType event_type, std::string summary,
+                                TwimeRateLimitDecision* soft_trading_rate_limit, std::uint64_t* out_sequence_number);
     [[nodiscard]] std::string cert_line(const moex::twime_sbe::DecodedTwimeMessage& message) const;
     [[nodiscard]] std::uint64_t next_heartbeat_due_ms() const noexcept;
 
@@ -232,15 +272,24 @@ class TwimeSession {
         bool metadata_received{false};
         std::uint64_t requested_from_seq{0};
         std::uint32_t requested_count{0};
+        std::uint64_t request_timestamp_ns{0};
         std::uint32_t received_retransmit_count{0};
         std::uint64_t expected_next_seq{0};
-        std::uint64_t expected_final_next_seq{0};
     };
 
-    std::uint32_t active_keepalive_interval_ms_{1000};
+    struct QueuedApplicationMessage {
+        // Position just past the message's last byte, counted over all bytes ever queued.
+        std::uint64_t end_position{0};
+        std::uint64_t sequence_number{0};
+    };
+
+    std::uint32_t peer_keepalive_interval_ms_{1000};
     std::uint64_t heartbeat_due_ms_{0};
+    bool inbound_seen_{false};
     std::uint64_t last_inbound_ms_{0};
     std::uint64_t last_connect_attempt_ms_{0};
+    // last_activity_ms of the snapshot loaded at connect; zero when unknown.
+    std::uint64_t previous_activity_ms_{0};
     bool recovering_from_dirty_snapshot_{false};
     bool had_recovery_snapshot_{false};
     // First sequence number that is not part of the range being recovered; zero when no recovery is running.
@@ -256,6 +305,12 @@ class TwimeSession {
     std::vector<std::byte> transport_read_buffer_;
     std::vector<std::byte> pending_outbound_bytes_;
     std::size_t pending_outbound_offset_{0};
+    std::uint64_t queued_position_{0};
+    std::uint64_t flushed_position_{0};
+    std::deque<QueuedApplicationMessage> queued_application_messages_;
+    // Outbound sequence number of the application message being sent right now; its result is reported by
+    // the send call itself, not by on_twime_application_messages_not_sent.
+    std::uint64_t sending_sequence_number_{0};
 };
 
 } // namespace moex::twime_trade

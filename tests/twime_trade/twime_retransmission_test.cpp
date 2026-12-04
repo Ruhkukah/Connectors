@@ -33,17 +33,8 @@ void open_gap_and_request_retransmission(moex::twime_trade::TwimeSession& sessio
     static_cast<void>(session.drain_events());
 }
 
-moex::twime_sbe::TwimeEncodeRequest make_retransmission_metadata() {
-    auto retransmission = moex::twime_trade::test::make_request("Retransmission");
-    for (auto& field : retransmission.fields) {
-        if (field.name == "NextSeqNo") {
-            field.value = moex::twime_sbe::TwimeFieldValue::unsigned_integer(16);
-        }
-        if (field.name == "Count") {
-            field.value = moex::twime_sbe::TwimeFieldValue::unsigned_integer(5);
-        }
-    }
-    return retransmission;
+moex::twime_sbe::TwimeEncodeRequest make_retransmission_metadata(const moex::twime_trade::TwimeSession& session) {
+    return moex::twime_trade::test::make_retransmission_reply(session);
 }
 
 } // namespace
@@ -61,7 +52,7 @@ int main() {
             establish_active_session(session, transport);
             open_gap_and_request_retransmission(session, transport);
 
-            auto retransmission = make_retransmission_metadata();
+            auto retransmission = make_retransmission_metadata(session);
             moex::twime_trade::test::script_message(transport, retransmission);
             session.poll_transport();
 
@@ -89,7 +80,7 @@ int main() {
             establish_active_session(session, transport);
             open_gap_and_request_retransmission(session, transport);
 
-            auto retransmission = make_retransmission_metadata();
+            auto retransmission = make_retransmission_metadata(session);
             moex::twime_trade::test::script_message(transport, retransmission);
             for (std::uint64_t sequence_number = 11; sequence_number <= 15; ++sequence_number) {
                 auto response = moex::twime_trade::test::make_request("NewOrderSingleResponse");
@@ -115,7 +106,7 @@ int main() {
             establish_active_session(session, transport);
             open_gap_and_request_retransmission(session, transport);
 
-            auto retransmission = make_retransmission_metadata();
+            auto retransmission = make_retransmission_metadata(session);
             for (auto& field : retransmission.fields) {
                 if (field.name == "Count") {
                     field.value = moex::twime_sbe::TwimeFieldValue::unsigned_integer(4);
@@ -143,7 +134,7 @@ int main() {
 
             establish_active_session(session, transport);
 
-            auto retransmission = make_retransmission_metadata();
+            auto retransmission = moex::twime_trade::test::make_request("Retransmission");
             moex::twime_trade::test::script_message(transport, retransmission);
             session.poll_transport();
 
@@ -154,6 +145,33 @@ int main() {
                 moex::twime_trade::test::find_last_event(
                     events, moex::twime_trade::TwimeSessionEventType::RetransmissionProtocolViolation) != nullptr,
                 "Retransmission protocol violation event missing for unexpected retransmission");
+        }
+
+        for (const auto* field_name : {"NextSeqNo", "RequestTimestamp"}) {
+            // The header must name the first requested message and echo the request's Timestamp. The value
+            // the old implementation expected (the number after the range) is a protocol violation.
+            moex::twime_trade::TwimeSessionConfig config;
+            config.session_id = "retransmission_header_mismatch_test";
+            moex::twime_trade::TwimeFakeTransport transport;
+            moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
+            establish_active_session(session, transport);
+            open_gap_and_request_retransmission(session, transport);
+
+            auto retransmission = make_retransmission_metadata(session);
+            for (auto& field : retransmission.fields) {
+                if (field.name == field_name && field.name == std::string_view("NextSeqNo")) {
+                    field.value = moex::twime_sbe::TwimeFieldValue::unsigned_integer(16);
+                } else if (field.name == field_name) {
+                    field.value = moex::twime_sbe::TwimeFieldValue::timestamp(field.value.unsigned_value + 1);
+                }
+            }
+            moex::twime_trade::test::script_message(transport, retransmission);
+            session.poll_transport();
+            moex::twime_trade::test::require_state(
+                session.state(), moex::twime_trade::TwimeSessionState::Faulted,
+                "a Retransmission header that does not match the request must fault");
         }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

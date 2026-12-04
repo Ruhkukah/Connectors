@@ -18,6 +18,14 @@ struct TwimeRecoveryState {
     std::uint64_t last_establishment_id{0};
     std::uint64_t recovery_epoch{1};
     bool last_clean_shutdown{true};
+    // The exchange announced a message counter reset (Terminate with SequenceReset); the next EstablishmentAck
+    // starts a new numbering period.
+    bool counter_reset_pending{false};
+    // Session clock time of the last save, in milliseconds; zero when unknown. The live runner keeps the session
+    // clock on wall-clock time, so this tells whether an exchange counter-reset window has passed since.
+    std::uint64_t last_activity_ms{0};
+    // Set by a store when a saved state exists but cannot be read. Its positions must not be used.
+    bool untrusted{false};
 
     friend bool operator==(const TwimeRecoveryState&, const TwimeRecoveryState&) = default;
 };
@@ -27,13 +35,14 @@ class TwimeRecoveryStateStore {
     virtual ~TwimeRecoveryStateStore() = default;
 
     [[nodiscard]] virtual std::optional<TwimeRecoveryState> load(std::string_view session_id) const = 0;
-    virtual void save(std::string_view session_id, const TwimeRecoveryState& state) = 0;
+    // Returns false when the state could not be stored; the session then stops.
+    virtual bool save(std::string_view session_id, const TwimeRecoveryState& state) = 0;
 };
 
 class TwimeInMemoryRecoveryStateStore final : public TwimeRecoveryStateStore {
   public:
     [[nodiscard]] std::optional<TwimeRecoveryState> load(std::string_view session_id) const override;
-    void save(std::string_view session_id, const TwimeRecoveryState& state) override;
+    bool save(std::string_view session_id, const TwimeRecoveryState& state) override;
 
   private:
     std::unordered_map<std::string, TwimeRecoveryState> states_;

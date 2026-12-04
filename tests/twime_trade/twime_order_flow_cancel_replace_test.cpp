@@ -17,7 +17,7 @@ int main() {
             .price_mantissa = 10'200'000,
             .quantity = 4,
             .mode = TwimeOrderReplaceMode::ChangeOrderQty,
-            .account = "A001",
+            .account = "TST0001",
         };
         const auto replace = fx.flow.submit_replace(replace_params);
         require(replace.sent() && replace.cl_ord_id == 2, "replace must be sent with the next ClOrdID");
@@ -30,7 +30,7 @@ int main() {
         // One in-flight change per order: a second replace or a cancel waits for the first reply.
         require(fx.flow.submit_replace(replace_params).status == TwimeOrderSubmitStatus::OrderBusy,
                 "second replace on a busy order must be refused");
-        require(fx.flow.submit_cancel({.order_id = 9001, .security_id = 347990, .account = "A001"}).status ==
+        require(fx.flow.submit_cancel({.order_id = 9001, .security_id = 347990, .account = "TST0001"}).status ==
                     TwimeOrderSubmitStatus::OrderBusy,
                 "cancel on an order with a pending replace must be refused");
         require(fx.flow.next_cl_ord_id() == 3, "refused requests must not consume a ClOrdID");
@@ -49,11 +49,11 @@ int main() {
                     replaced->price_mantissa == 10'200'000 && replaced->side == TwimeOrderSide::Buy,
                 "replacement order must be tracked with the new id, price and quantity");
         require(fx.flow.find_request(2)->state == TwimeOrderRequestState::Accepted, "replace must be accepted");
-        require(fx.flow.submit_cancel({.order_id = 9001, .security_id = 347990, .account = "A001"}).status ==
+        require(fx.flow.submit_cancel({.order_id = 9001, .security_id = 347990, .account = "TST0001"}).status ==
                     TwimeOrderSubmitStatus::OrderNotActive,
                 "cancel of a replaced order id must be refused");
 
-        const auto cancel = fx.flow.submit_cancel({.order_id = 9002, .security_id = 347990, .account = "A001"});
+        const auto cancel = fx.flow.submit_cancel({.order_id = 9002, .security_id = 347990, .account = "TST0001"});
         require(cancel.sent() && cancel.cl_ord_id == 3, "cancel must be sent");
         const auto cancel_wire = fx.last_outbound();
         require(cancel_wire.header.template_id == 6006, "OrderCancelRequest template id mismatch");
@@ -70,7 +70,7 @@ int main() {
         // A rejected cancel releases the order again.
         fx.accept_new_order(9003);
         const auto rejected_cancel =
-            fx.flow.submit_cancel({.order_id = 9003, .security_id = 347990, .account = "A001"});
+            fx.flow.submit_cancel({.order_id = 9003, .security_id = 347990, .account = "TST0001"});
         require(rejected_cancel.sent(), "second cancel must be sent");
         fx.inject_unsequenced(make_message("BusinessMessageReject",
                                            {{"ClOrdID", TwimeFieldValue::unsigned_integer(rejected_cancel.cl_ord_id)},
@@ -83,13 +83,16 @@ int main() {
 
         // Mass cancel: absent filters go out as schema nulls; the reply does not change per-order state.
         static_cast<void>(fx.transport.drain_outbound());
-        const auto mass = fx.flow.submit_mass_cancel({.security_id = 347990, .account = "A001"});
+        const auto mass = fx.flow.submit_mass_cancel(
+            {.security_id = 347990, .security_type_mask = kTwimeSecurityTypeFuture, .account = "TST0001"});
         require(mass.sent(), "mass cancel must be sent");
         const auto mass_wire = fx.last_outbound();
         require(mass_wire.header.template_id == 6004, "OrderMassCancelRequest template id mismatch");
         require(find_field(mass_wire, "SecurityID")->value.signed_value == 347990, "mass cancel SecurityID mismatch");
-        require(find_field(mass_wire, "ClOrdLinkID")->value.signed_value == 2147483647,
-                "absent ClOrdLinkID filter must be encoded as null");
+        require(find_field(mass_wire, "ClOrdLinkID")->value.signed_value == 0,
+                "an absent link filter must be sent as zero, which switches the filter off");
+        require(find_field(mass_wire, "SecurityType")->value.unsigned_value == kTwimeSecurityTypeFuture,
+                "mass cancel must send the requested instrument types");
         require(find_field(mass_wire, "Side")->value.unsigned_value == 89, "mass cancel must default to AllOrders");
 
         fx.inject(

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -32,9 +33,13 @@ enum class TwimeOrderTimeInForce {
 };
 
 enum class TwimeOrderReplaceMode {
+    // Keep the order's current quantity; the requested one is ignored.
     DontChangeOrderQty,
+    // Replace with the requested price and quantity.
     ChangeOrderQty,
+    // Replace if the order's quantity equals the requested one, otherwise cancel the order.
     CheckOrderQtyAndCancelOrder,
+    // New quantity is the requested one less what has filled; cancel the order if that is zero or less.
     FixStyleReplace,
 };
 
@@ -44,13 +49,19 @@ enum class TwimeMassCancelSide {
     Sell,
 };
 
+// SecurityTypeSet bits for TwimeMassCancelParams::security_type_mask.
+inline constexpr std::uint8_t kTwimeSecurityTypeFuture = 0x01;
+inline constexpr std::uint8_t kTwimeSecurityTypeOption = 0x02;
+inline constexpr std::uint8_t kTwimeSecurityTypeMultileg = 0x04;
+
+// Prices are Decimal5 mantissas (price * 100000). Accounts are the 7-character client code.
 struct TwimeNewOrderParams {
     std::int32_t security_id{0};
     TwimeOrderSide side{TwimeOrderSide::Buy};
-    std::int64_t price_mantissa{0}; // Decimal5: price * 100000
+    std::int64_t price_mantissa{0};
     std::uint32_t quantity{0};
     TwimeOrderTimeInForce time_in_force{TwimeOrderTimeInForce::Day};
-    std::uint64_t expire_date_ns{0}; // required for GTD, must be zero otherwise
+    std::uint64_t expire_date_ns{0}; // UTC nanoseconds since the Unix epoch; required for GTD, zero otherwise
     std::int32_t cl_ord_link_id{0};
     std::string account;
 };
@@ -72,12 +83,17 @@ struct TwimeReplaceOrderParams {
 };
 
 struct TwimeMassCancelParams {
-    // Absent filters are encoded as the schema null value.
+    // Absent: every instrument. Sent as the schema null value.
     std::optional<std::int32_t> security_id;
+    // Absent or zero: no link filter. A non-zero value cancels exactly the orders with that ClOrdLinkID, and
+    // the exchange then ignores Side, SecurityGroup and SecurityID.
     std::optional<std::int32_t> cl_ord_link_id;
     TwimeMassCancelSide side{TwimeMassCancelSide::AllOrders};
-    std::uint8_t security_type_mask{0}; // SecurityTypeSet bits: 0 Future, 1 Option, 2 Multileg
+    // Required, non-zero: which instrument types to cancel (kTwimeSecurityType* bits).
+    std::uint8_t security_type_mask{0};
+    // A suffix of "%%%" means all client accounts.
     std::string account;
+    // Empty or "%": every underlying.
     std::string security_group;
 };
 
@@ -93,7 +109,8 @@ enum class TwimeOrderSubmitStatus {
     ClOrdIdExhausted,
     RateLimited,
     EncodeFailed,
-    TransportFailed,
+    // The session failed while sending; the exchange cannot have received the request. Nothing is kept.
+    NotSentSessionFaulted,
 };
 
 struct TwimeOrderSubmitResult {
@@ -124,6 +141,8 @@ enum class TwimeOrderRequestState {
     Uncertain,
     // An operator declared the request not applied after checking another source.
     ResolvedNotApplied,
+    // The request was queued, but the session ended before a complete copy left; the exchange never got it.
+    NotSent,
 };
 
 struct TwimeOrderRequestRecord {
@@ -139,6 +158,9 @@ struct TwimeOrderRequestRecord {
     std::int32_t security_id{0};
     std::int64_t price_mantissa{0};
     std::uint32_t quantity{0};
+    TwimeOrderReplaceMode replace_mode{TwimeOrderReplaceMode::DontChangeOrderQty};
+    // A Replace in mode 2 or 3 that the exchange carried out by cancelling the order.
+    bool replace_cancelled_order{false};
 };
 
 enum class TwimeTrackedOrderState {
@@ -147,6 +169,8 @@ enum class TwimeTrackedOrderState {
     Filled,
     Cancelled,
     Replaced,
+    // The exchange removed the order at the main clearing (EmptyBook for the order's trading session).
+    RemovedAtClearing,
 };
 
 struct TwimeTrackedOrder {
@@ -154,17 +178,23 @@ struct TwimeTrackedOrder {
     std::uint64_t cl_ord_id{0}; // request that created this order id; zero if not sent by this instance
     std::int64_t prev_order_id{0};
     std::int32_t security_id{0};
+    std::int32_t trading_session_id{0};
     std::optional<TwimeOrderSide> side;
     std::int64_t price_mantissa{0};
     std::uint32_t order_qty{0};
     // Remaining quantity as last reported by the exchange (ExecutionSingleReport.OrderQty).
     std::uint32_t leaves_qty{0};
     std::uint64_t filled_qty{0};
+    // OrderQty of the OrderCancelResponse, as the exchange reported it.
     std::uint32_t cancelled_qty{0};
     TwimeTrackedOrderState state{TwimeTrackedOrderState::Active};
+    // An order on a multileg instrument: its ExecutionSingleReports are technical leg trades.
+    bool multileg{false};
     // ClOrdID of the cancel or replace currently awaiting a response; zero if none.
     std::uint64_t busy_cl_ord_id{0};
     std::uint64_t last_inbound_sequence_number{0};
+    // TrdMatchIDs already applied, so that a repeated report does not count a fill twice.
+    std::vector<std::int64_t> trade_ids;
 };
 
 enum class TwimeOrderFlowEventType {
@@ -172,12 +202,23 @@ enum class TwimeOrderFlowEventType {
     RequestRejected,
     RequestUncertain,
     RequestResolvedNotApplied,
+    RequestNotSent,
     OrderAccepted,
     OrderCancelled,
     OrderReplaced,
     OrderExecution,
+    // A multi-day order came back for the next trading session under a new OrderID (prev_order_id is the old).
+    OrderRelisted,
+    OrderRemovedAtClearing,
+    // A technical leg trade of a multileg order; the order's quantities are not changed by it.
+    LegExecution,
+    DuplicateExecutionIgnored,
     MassCancelAccepted,
+    // A response whose ClOrdID this instance never sent.
     UnmatchedResponse,
+    // A message about an order with a null ClOrdID: changed by someone else (broker, mass cancel by another
+    // login, cancel on disconnect without an ID).
+    UnsolicitedUpdate,
     FloodPenaltyStarted,
 };
 
@@ -193,6 +234,7 @@ struct TwimeOrderFlowEvent {
     std::uint32_t last_qty{0};
     std::uint32_t leaves_qty{0};
     std::int32_t total_affected_orders{0};
+    std::int32_t trading_session_id{0};
     std::uint16_t template_id{0};
     std::uint64_t sequence_number{0};
     bool retransmitted{false};
@@ -210,8 +252,12 @@ struct TwimeOrderFlowCounters {
     std::uint64_t requests_sent{0};
     std::uint64_t requests_accepted{0};
     std::uint64_t requests_rejected{0};
+    std::uint64_t requests_not_sent{0};
     std::uint64_t executions{0};
+    std::uint64_t leg_executions{0};
+    std::uint64_t duplicate_executions_ignored{0};
     std::uint64_t unmatched_responses{0};
+    std::uint64_t unsolicited_updates{0};
     std::uint64_t ignored_application_messages{0};
 };
 
@@ -245,15 +291,21 @@ class TwimeOrderFlow final : public TwimeApplicationListener {
     void on_twime_inbound_message(const moex::twime_sbe::DecodedTwimeMessage& message, std::uint64_t sequence_number,
                                   bool retransmitted) override;
     void on_twime_session_state_changed(TwimeSessionState state) override;
+    void on_twime_application_messages_not_sent(std::span<const std::uint64_t> outbound_sequence_numbers) override;
 
   private:
     [[nodiscard]] std::optional<TwimeOrderSubmitStatus> precheck(TwimeOrderRequestKind kind) const;
+    [[nodiscard]] bool target_busy_with_pending_request(std::int64_t order_id) const;
     TwimeOrderSubmitResult send(TwimeOrderRequestRecord record, const moex::twime_sbe::TwimeEncodeRequest& request);
     TwimeOrderRequestRecord* claim_request(std::uint64_t cl_ord_id, TwimeOrderRequestKind kind);
     void close_request(TwimeOrderRequestRecord& record, TwimeOrderRequestState state);
-    void release_busy_order(const TwimeOrderRequestRecord& record);
+    void mark_busy(std::int64_t order_id, std::uint64_t cl_ord_id);
+    void release_busy(const TwimeOrderRequestRecord& record);
+    TwimeTrackedOrder& order_record(std::int64_t order_id, bool* inserted = nullptr);
     void reject_request(const moex::twime_sbe::DecodedTwimeMessage& message, TwimeOrderRequestState state,
                         std::int64_t reason_code, std::uint64_t sequence_number);
+    void note_unmatched(const moex::twime_sbe::DecodedTwimeMessage& message, std::uint64_t cl_ord_id,
+                        std::int64_t order_id, std::uint64_t sequence_number, bool retransmitted);
 
     TwimeOrderFlowConfig config_;
     TwimeSession& session_;
@@ -262,8 +314,12 @@ class TwimeOrderFlow final : public TwimeApplicationListener {
     std::uint64_t flood_penalty_until_ms_{0};
     std::size_t pending_requests_{0};
     std::size_t uncertain_requests_{0};
+    // ClOrdID being submitted right now: its outcome comes from the send result, not from session callbacks.
+    std::uint64_t submitting_cl_ord_id_{0};
     std::unordered_map<std::uint64_t, TwimeOrderRequestRecord> requests_;
     std::unordered_map<std::int64_t, TwimeTrackedOrder> orders_;
+    // OrderID -> ClOrdID of the cancel or replace awaiting its outcome, also for orders not seen yet.
+    std::unordered_map<std::int64_t, std::uint64_t> busy_targets_;
     TwimeOrderFlowCounters counters_{};
     std::vector<TwimeOrderFlowEvent> events_;
 };
