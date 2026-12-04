@@ -109,16 +109,15 @@ class Receipt {
         return result >= 0 || io_error();
     }
 
+    // `publishable` is false for an instant whenever the loop polls between two fragments
+    // of one exchange message or while a reordered packet is briefly held. That is normal
+    // traffic, not lost sync, so it restarts the continuous-sync clock only if it lasts
+    // longer than kHoldGraceNs. Any unsynced instrument or snapshot need restarts it at once.
+    // The final verdict still requires a complete batch and no pending gap at the deadline.
+    static constexpr std::uint64_t kHoldGraceNs = 1'000'000'000ull;
+
     template <class Stream> bool update(Stream& stream, std::uint64_t now, bool publishable) {
-        const bool synced = publishable && stream.instruments() && !stream.needs_snapshot() && !stream.unsynced();
-        if (synced) {
-            if (!first_sync_ms_)
-                first_sync_ms_ = (now - started_) / 1'000'000;
-            if (!synced_since_)
-                synced_since_ = now;
-        } else {
-            synced_since_.reset();
-        }
+        track_sync(stream.instruments() && !stream.needs_snapshot() && !stream.unsynced(), publishable, now);
         if (snapshots_joined_ == stream.needs_snapshot() || (!stream.needs_snapshot() && !stream.instruments()))
             return true;
         if (verify_ && !stream.needs_snapshot()) {
@@ -191,6 +190,35 @@ class Receipt {
         return io_ok_ && h.applied && (!verify || healthy) ? 0 : 1;
     }
 
+    void track_sync(bool in_sync, bool publishable, std::uint64_t now) {
+        if (!in_sync) {
+            synced_since_.reset();
+            held_since_.reset();
+            return;
+        }
+        if (!publishable) {
+            if (!held_since_)
+                held_since_ = now;
+            if (now - *held_since_ > kHoldGraceNs)
+                synced_since_.reset();
+            return;
+        }
+        held_since_.reset();
+        if (!first_sync_ms_)
+            first_sync_ms_ = (now - started_) / 1'000'000;
+        if (!synced_since_)
+            synced_since_ = now;
+    }
+    [[nodiscard]] std::optional<std::uint64_t> synced_since() const {
+        return synced_since_;
+    }
+    [[nodiscard]] std::optional<std::uint64_t> first_sync_ms() const {
+        return first_sync_ms_;
+    }
+    [[nodiscard]] std::uint64_t started() const {
+        return started_;
+    }
+
   private:
     bool io_error() {
         std::fprintf(stderr, "%s\n", receiver_.error().c_str());
@@ -202,7 +230,7 @@ class Receipt {
     std::vector<std::uint64_t> received_, last_packet_ns_;
     moex::fast::UdpReceiver receiver_;
     std::uint64_t started_{now_ns()}, invalid_first_incrementals_{};
-    std::optional<std::uint64_t> first_sync_ms_, synced_since_;
+    std::optional<std::uint64_t> first_sync_ms_, synced_since_, held_since_;
     bool verify_;
     bool snapshots_joined_{true}, io_ok_{true};
 };
