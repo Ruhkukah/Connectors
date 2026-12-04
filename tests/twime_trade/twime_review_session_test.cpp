@@ -36,6 +36,7 @@ using moex::twime_trade::TwimeSessionEventType;
 using moex::twime_trade::TwimeSessionState;
 using moex::twime_trade::test::encode_bytes;
 using moex::twime_trade::test::find_last_event;
+using moex::twime_trade::test::has_event;
 using moex::twime_trade::test::require_state;
 using moex::twime_trade::test::script_message;
 using moex::twime_trade::transport::TwimeScriptedTransport;
@@ -228,7 +229,7 @@ void unreadable_saved_state_stops_the_connect() {
 
     session.apply_command({TwimeSessionCommandType::Connect});
     require_state(session.state(), TwimeSessionState::Faulted, "an unreadable state must stop the connect");
-    require(find_last_event(session.drain_events(), TwimeSessionEventType::RecoveryStateUnusable) != nullptr,
+    require(has_event(session.drain_events(), TwimeSessionEventType::RecoveryStateUnusable),
             "the reason must be reported");
     require(transport.outbound_frames().empty() && !transport.connected(), "nothing may be sent");
 }
@@ -291,7 +292,7 @@ void counter_reset_is_handled() {
         script_message(transport, ack(15));
         session.poll_transport();
         require_state(session.state(), TwimeSessionState::Faulted, "an ambiguous gap must stop the session");
-        require(find_last_event(session.drain_events(), TwimeSessionEventType::MessageCounterResetAmbiguous) != nullptr,
+        require(has_event(session.drain_events(), TwimeSessionEventType::MessageCounterResetAmbiguous),
                 "the reason must be reported");
         require(transport.outbound_frames().empty(), "nothing may be requested for an ambiguous gap");
     }
@@ -366,7 +367,7 @@ void failed_saves_stop_the_session() {
         TwimeSession session(config, transport, store, clock);
         session.apply_command({TwimeSessionCommandType::Connect});
         require_state(session.state(), TwimeSessionState::Faulted, "a failed first save must stop the connect");
-        require(find_last_event(session.drain_events(), TwimeSessionEventType::RecoveryStateUnusable) != nullptr,
+        require(has_event(session.drain_events(), TwimeSessionEventType::RecoveryStateUnusable),
                 "the reason must be reported");
         require(transport.outbound_frames().empty(), "Establish must not be sent without a saved state");
     }
@@ -511,8 +512,7 @@ void overnight_stop_survives_retries_and_restarts() {
                 session.poll_transport();
             }
             require_state(session.state(), TwimeSessionState::Faulted, "every attempt must stop");
-            require(find_last_event(session.drain_events(), TwimeSessionEventType::MessageCounterResetAmbiguous) !=
-                        nullptr,
+            require(has_event(session.drain_events(), TwimeSessionEventType::MessageCounterResetAmbiguous),
                     "the reason must be reported on every attempt");
             for (const auto& frame : transport.outbound_frames()) {
                 require(moex::twime_trade::test::decode_bytes(frame.bytes).metadata->name != "RetransmitRequest",
@@ -737,7 +737,7 @@ void session_cannot_write_back_a_moved_on_position() {
         session.set_application_listener(&late_owner);
         session.apply_command({TwimeSessionCommandType::Connect});
         require_state(session.state(), TwimeSessionState::Faulted, "the session must stop");
-        require(find_last_event(session.drain_events(), TwimeSessionEventType::RecoveryStateUnusable) != nullptr,
+        require(has_event(session.drain_events(), TwimeSessionEventType::RecoveryStateUnusable),
                 "because its save was refused");
         require(transport.outbound_frames().empty(), "Establish must not be sent");
         const auto on_disk = TwimeFileSessionPersistenceStore(root).load("overlap")->recovery_state;
@@ -780,7 +780,7 @@ void manual_mode_keeps_recovering_until_the_range_is_in() {
         static_cast<void>(session.drain_events());
         session.apply_command(
             {.type = TwimeSessionCommandType::RequestRetransmit, .from_seq_no = from, .count = count});
-        return find_last_event(session.drain_events(), TwimeSessionEventType::RetransmitRequestRefused) == nullptr;
+        return !has_event(session.drain_events(), TwimeSessionEventType::RetransmitRequestRefused);
     };
     require(!request(12, 2), "a request that does not start at the next missing message is refused");
     require(!request(11, 4), "a request beyond the missing range is refused");
@@ -857,7 +857,8 @@ void stalled_recovery_faults() {
     clock.advance(1);
     session.on_timer_tick();
     require_state(session.state(), TwimeSessionState::Faulted, "a recovery without progress must stop");
-    const auto* stalled = find_last_event(session.drain_events(), TwimeSessionEventType::RecoveryStalled);
+    const auto events = session.drain_events();
+    const auto* stalled = find_last_event(events, TwimeSessionEventType::RecoveryStalled);
     require(stalled != nullptr && stalled->gap_from == 11 && stalled->gap_to == 13, "with the missing range");
     require(store.load(config.session_id)->next_expected_inbound_seq == 11, "the saved position still starts there");
 }

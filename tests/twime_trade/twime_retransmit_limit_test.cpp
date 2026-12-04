@@ -95,9 +95,8 @@ int main() {
             moex::twime_sbe::test::require(session.state() == moex::twime_trade::TwimeSessionState::Active,
                                            "a refused second request must not change the session");
             moex::twime_sbe::test::require(
-                moex::twime_trade::test::find_last_event(
-                    session.drain_events(), moex::twime_trade::TwimeSessionEventType::RetransmitRequestRefused) !=
-                    nullptr,
+                moex::twime_trade::test::has_event(session.drain_events(),
+                                                   moex::twime_trade::TwimeSessionEventType::RetransmitRequestRefused),
                 "second retransmit request must be refused while one is pending");
             moex::twime_sbe::test::require(
                 session.outbound_journal().last_n(1).front().cert_log_line.find("Count=1000") != std::string::npos,

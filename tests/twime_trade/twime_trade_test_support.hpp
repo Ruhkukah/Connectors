@@ -88,6 +88,13 @@ inline const TwimeSessionEvent* find_last_event(const std::vector<TwimeSessionEv
     return nullptr;
 }
 
+// The result points into `events`, so a temporary list (such as `session.drain_events()`) would leave it dangling.
+const TwimeSessionEvent* find_last_event(std::vector<TwimeSessionEvent>&& events, TwimeSessionEventType type) = delete;
+
+inline bool has_event(const std::vector<TwimeSessionEvent>& events, TwimeSessionEventType type) {
+    return find_last_event(events, type) != nullptr;
+}
+
 inline void require_state(TwimeSessionState actual, TwimeSessionState expected, const std::string& message) {
     moex::twime_sbe::test::require(actual == expected, message);
 }
