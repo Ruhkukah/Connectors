@@ -21,9 +21,14 @@ struct TwimeRecoveryState {
     // The exchange announced a message counter reset (Terminate with SequenceReset); the next EstablishmentAck
     // starts a new numbering period.
     bool counter_reset_pending{false};
-    // Session clock time of the last save, in milliseconds; zero when unknown. The live runner keeps the session
-    // clock on wall-clock time, so this tells whether an exchange counter-reset window has passed since.
+    // Session clock time, in milliseconds, when the exchange last confirmed this position: an accepted
+    // EstablishmentAck or a message processed on an established connection. Zero when unknown. Connection attempts
+    // do not change it. The live runner keeps the session clock on wall-clock time, so this tells whether an
+    // exchange counter-reset window has passed since.
     std::uint64_t last_activity_ms{0};
+    // A session stopped because messages were missing across a possible counter reset. No later session connects
+    // until a person has reconciled the orders and removed or replaced the saved state.
+    bool reconciliation_required{false};
     // Set by a store when a saved state exists but cannot be read. Its positions must not be used.
     bool untrusted{false};
 

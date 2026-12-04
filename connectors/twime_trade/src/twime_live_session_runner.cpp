@@ -248,8 +248,19 @@ void TwimeLiveSessionRunner::append_operator_log(std::string line) {
 }
 
 void TwimeLiveSessionRunner::persist_snapshot() {
-    if (!persistence_store_.save(config_.session.session_id,
-                                 make_twime_session_persistence_snapshot(health_, session_.recovery_state()))) {
+    // Only the session writes recovery positions; the runner adds its health figures to what the session saved.
+    // Before the session has saved anything there is nothing to add to, and writing here would invent a position.
+    auto snapshot = persistence_store_.load(config_.session.session_id);
+    if (!snapshot.has_value() || snapshot->recovery_state.untrusted) {
+        return;
+    }
+    const auto health = make_twime_session_persistence_snapshot(health_, snapshot->recovery_state);
+    snapshot->reject_seen = health.reject_seen;
+    snapshot->last_reject_code = health.last_reject_code;
+    snapshot->active_keepalive_interval_ms = health.active_keepalive_interval_ms;
+    snapshot->reconnect_attempt_count = health.reconnect_attempt_count;
+    snapshot->last_transition_time_ms = health.last_transition_time_ms;
+    if (!persistence_store_.save(config_.session.session_id, *snapshot)) {
         append_operator_log("session snapshot could not be saved");
     }
 }

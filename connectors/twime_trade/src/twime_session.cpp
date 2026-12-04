@@ -370,6 +370,25 @@ void TwimeSession::connect() {
     }
 
     const auto snapshot = recovery_store_.load(config_.session_id);
+    constexpr auto kSequenceNull = std::numeric_limits<std::uint64_t>::max();
+    if (snapshot.has_value() &&
+        (snapshot->next_expected_inbound_seq == 0 || snapshot->next_expected_inbound_seq == kSequenceNull ||
+         snapshot->next_outbound_seq == 0 || snapshot->next_outbound_seq == kSequenceNull)) {
+        fault(TwimeSessionEvent{
+            .type = TwimeSessionEventType::RecoveryStateUnusable,
+            .summary = "saved recovery state holds an impossible position; reconcile and remove it before connecting",
+        });
+        return;
+    }
+    if (snapshot.has_value() && snapshot->reconciliation_required) {
+        // An earlier session stopped on a gap that may span a counter reset. Retrying must not ask for that range
+        // now: the stop holds until a person has reconciled the orders and removed or replaced the saved state.
+        fault(TwimeSessionEvent{
+            .type = TwimeSessionEventType::MessageCounterResetAmbiguous,
+            .summary = "reconciliation required since an earlier session; remove the saved state once reconciled",
+        });
+        return;
+    }
     if (snapshot.has_value() && snapshot->untrusted) {
         // The session ran before, but which messages it processed is unknown. Guessing could skip or repeat
         // order events, so a person has to reconcile through another source and remove the saved state.
@@ -382,6 +401,7 @@ void TwimeSession::connect() {
 
     mark_connect_attempt();
     clear_pending_retransmission();
+    position_verified_ = false;
     recovery_target_next_seq_ = 0;
     deferred_live_frames_.clear();
     inbound_seen_ = false;
@@ -390,7 +410,7 @@ void TwimeSession::connect() {
     // would corrupt the stream in either direction.
     pending_outbound_bytes_.clear();
     pending_outbound_offset_ = 0;
-    flushed_position_ = queued_position_;
+    queued_position_ = flushed_position_;
     queued_application_messages_.clear();
     frame_assembler_.reset();
     if (transport_.state() == transport::TwimeTransportState::Open ||
@@ -668,8 +688,11 @@ void TwimeSession::process_inbound_frame(std::vector<std::byte> bytes) {
         }
     }
 
+    if (replaying_deferred_frames_) {
+        return;
+    }
     // Recovery finished during this message: release the live messages held back meanwhile, in arrival order.
-    if (recovery_target_next_seq_ == 0 && !replaying_deferred_frames_ && !deferred_live_frames_.empty()) {
+    if (recovery_target_next_seq_ == 0 && !deferred_live_frames_.empty()) {
         replaying_deferred_frames_ = true;
         while (!deferred_live_frames_.empty() && !is_closed_state(state_) && recovery_target_next_seq_ == 0) {
             auto deferred = std::move(deferred_live_frames_.front());
@@ -677,6 +700,13 @@ void TwimeSession::process_inbound_frame(std::vector<std::byte> bytes) {
             process_inbound_frame(std::move(deferred));
         }
         replaying_deferred_frames_ = false;
+    }
+    // Only now is everything the exchange sent so far handed on, so a listener that starts sending when it sees
+    // Active does not act ahead of messages still held back.
+    // (Before EstablishmentAck a dirty restart is also Recovering; only the acknowledgement ends that.)
+    if (position_verified_ && state_ == TwimeSessionState::Recovering && recovery_target_next_seq_ == 0 &&
+        !pending_retransmission_.active && deferred_live_frames_.empty()) {
+        transition_to(TwimeSessionState::Active, "expected retransmitted application messages processed");
     }
 }
 
@@ -718,9 +748,7 @@ void TwimeSession::complete_retransmission_window() {
         }
         recovery_target_next_seq_ = 0;
     }
-    if (state_ == TwimeSessionState::Recovering) {
-        transition_to(TwimeSessionState::Active, "expected retransmitted application messages processed");
-    }
+    // The change to Active waits in process_inbound_frame until held-back live messages have been handed on.
 }
 
 void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
@@ -746,6 +774,8 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
         const auto ack_next_seq = field_unsigned(message, "NextSeqNo").value_or(expected_before);
         bool waiting_for_retransmission = false;
 
+        // Every branch below except the ambiguous one establishes where this numbering period stands.
+        position_verified_ = true;
         if (recovery_state_.counter_reset_pending) {
             // The exchange said it reset the counter (Terminate with SequenceReset); the specification says to
             // start counting from the new NextSeqNo.
@@ -784,7 +814,13 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
                 counter_reset_window_between(previous_activity_ms_, clock_.now_ms())) {
                 // Either messages were missed before a counter reset, or the new numbering has already passed the
                 // saved position. The two cannot be told apart, and asking for the range could skip or repeat
-                // order events.
+                // order events. The stop is saved, so a retry or a restart does not ask for the range either; the
+                // saved position and its confirmation time stay as they were.
+                position_verified_ = false;
+                recovery_state_.reconciliation_required = true;
+                if (!persist_recovery_state()) {
+                    return;
+                }
                 fault(TwimeSessionEvent{
                     .type = TwimeSessionEventType::MessageCounterResetAmbiguous,
                     .template_id = message.header.template_id,
@@ -1081,7 +1117,9 @@ std::vector<std::uint64_t> TwimeSession::release_connection(TwimeSessionState ne
     queued_application_messages_.clear();
     pending_outbound_bytes_.clear();
     pending_outbound_offset_ = 0;
-    flushed_position_ = queued_position_;
+    // The dropped bytes were never written: the queue shrinks back to what was, and the written count stays
+    // the true one, so a send in progress sees that its message did not leave.
+    queued_position_ = flushed_position_;
     deferred_live_frames_.clear();
     clear_pending_retransmission();
     recovery_target_next_seq_ = 0;
@@ -1118,7 +1156,9 @@ void TwimeSession::append_cert_log(const std::string& direction, const std::stri
 bool TwimeSession::persist_recovery_state() {
     recovery_state_.next_outbound_seq = sequence_state_.next_outbound_seq();
     recovery_state_.next_expected_inbound_seq = sequence_state_.next_expected_inbound_seq();
-    recovery_state_.last_activity_ms = clock_.now_ms();
+    if (position_verified_) {
+        recovery_state_.last_activity_ms = clock_.now_ms();
+    }
     if (recovery_store_.save(config_.session_id, recovery_state_)) {
         return true;
     }

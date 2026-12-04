@@ -1,11 +1,19 @@
 // Regression cases for the session-level findings of the 4 December 2026 review of pull request 71.
 
 #include "moex/twime_trade/transport/twime_scripted_transport.hpp"
+#include "moex/twime_trade/twime_live_session_runner.hpp"
+#include "moex/twime_trade/twime_order_flow.hpp"
 #include "moex/twime_trade/twime_session.hpp"
+#include "moex/twime_trade/twime_session_persistence.hpp"
 
+#include "twime_live_session_test_support.hpp"
 #include "twime_trade_test_support.hpp"
 
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <optional>
 #include <limits>
 #include <string>
 #include <utility>
@@ -56,6 +64,7 @@ struct Recorder final : moex::twime_trade::TwimeApplicationListener {
                                   bool /*retransmitted*/) override {
         if (decoded.metadata->layer == moex::twime_sbe::TwimeLayer::Application) {
             application_numbers.push_back(sequence_number);
+            calls.push_back("message");
         }
     }
     void on_twime_session_state_changed(TwimeSessionState state) override {
@@ -71,6 +80,43 @@ struct Recorder final : moex::twime_trade::TwimeApplicationListener {
     std::vector<std::uint64_t> not_sent;
     std::vector<TwimeSessionState> states;
     std::vector<std::string> calls;
+};
+
+// An in-memory transport whose writes accept `write_budget` more bytes and then fail.
+struct WriteBudgetTransport final : moex::twime_trade::transport::ITwimeByteTransport {
+    moex::twime_trade::transport::TwimeTransportResult open() override {
+        return inner.open();
+    }
+    moex::twime_trade::transport::TwimeTransportResult close() override {
+        return inner.close();
+    }
+    moex::twime_trade::transport::TwimeTransportResult write(std::span<const std::byte> bytes) override {
+        using moex::twime_trade::transport::TwimeTransportStatus;
+        if (!write_budget.has_value()) {
+            return inner.write(bytes);
+        }
+        if (*write_budget == 0) {
+            return {.status = TwimeTransportStatus::Fault,
+                    .event = moex::twime_trade::transport::TwimeTransportEvent::Fault};
+        }
+        const auto accepted = std::min(bytes.size(), *write_budget);
+        *write_budget -= accepted;
+        auto result = inner.write(bytes.first(accepted));
+        result.bytes_transferred = accepted;
+        return result;
+    }
+    moex::twime_trade::transport::TwimeTransportPollResult poll_read(std::span<std::byte> out) override {
+        return inner.poll_read(out);
+    }
+    [[nodiscard]] moex::twime_trade::transport::TwimeTransportState state() const noexcept override {
+        return inner.state();
+    }
+    [[nodiscard]] moex::twime_trade::transport::TwimeTransportMetrics metrics() const noexcept override {
+        return inner.metrics();
+    }
+
+    TwimeFakeTransport inner;
+    std::optional<std::size_t> write_budget;
 };
 
 // A recovery store that fails every save after the first `saves_allowed`.
@@ -408,6 +454,234 @@ void nothing_after_terminate_is_processed() {
     require(store.load(config.session_id)->next_expected_inbound_seq == 11, "nor counted");
 }
 
+void failed_write_of_the_current_order_is_not_sent() {
+    // Re-review N2: when writing the order itself fails, with no byte or only part of it written, the order did
+    // not leave: no ClOrdID is used and nothing is left uncertain.
+    for (const std::size_t budget : {std::size_t{0}, std::size_t{10}}) {
+        TwimeSessionConfig config;
+        config.session_id = "review_current_write_fault";
+        WriteBudgetTransport transport;
+        TwimeInMemoryRecoveryStateStore store;
+        TwimeSessionClock clock(1'715'000'000);
+        TwimeSession session(config, transport, store, clock);
+        moex::twime_trade::TwimeOrderFlow flow({}, session, clock);
+        session.apply_command({TwimeSessionCommandType::Connect});
+        script_message(transport.inner, ack(11));
+        session.poll_transport();
+        require_state(session.state(), TwimeSessionState::Active, "session must be Active");
+        static_cast<void>(transport.inner.drain_outbound());
+
+        transport.write_budget = budget;
+        const auto result = flow.submit_new_order(
+            {.security_id = 347990, .price_mantissa = 100000, .quantity = 1, .account = "TST0001"});
+        require(result.status == moex::twime_trade::TwimeOrderSubmitStatus::NotSentSessionFaulted &&
+                    result.cl_ord_id == 0,
+                "an order whose write failed must be reported as not sent");
+        require_state(session.state(), TwimeSessionState::Faulted, "the write failure must fault the session");
+        require(flow.next_cl_ord_id() == 1 && flow.pending_request_count() == 0 && flow.uncertain_request_count() == 0,
+                "the order must leave no ClOrdID, pending request or uncertainty behind");
+        require(transport.inner.outbound_frames().empty(), "no complete order may have been written");
+        for (const auto& entry : session.outbound_journal().entries()) {
+            require(entry.message_name != "NewOrderSingle", "the journal must not record the order as sent");
+        }
+    }
+}
+
+void overnight_stop_survives_retries_and_restarts() {
+    // Re-review N1: the stop on an ambiguous overnight gap is saved; a retry or a new process does not ask for the
+    // range, and the saved confirmation time does not move.
+    constexpr std::uint64_t evening = 1'715'000'000;
+    constexpr std::uint64_t next_morning = 1'740'000'000;
+    TwimeSessionConfig config;
+    config.session_id = "review_overnight_latch";
+    TwimeInMemoryRecoveryStateStore store;
+    store.save(config.session_id, TwimeRecoveryState{.next_outbound_seq = 1,
+                                                     .next_expected_inbound_seq = 11,
+                                                     .last_clean_shutdown = true,
+                                                     .last_activity_ms = evening});
+    TwimeSessionClock clock(next_morning);
+    {
+        TwimeFakeTransport transport;
+        TwimeSession session(config, transport, store, clock);
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            session.apply_command({TwimeSessionCommandType::Connect});
+            if (attempt == 1) {
+                script_message(transport, ack(15));
+                session.poll_transport();
+            }
+            require_state(session.state(), TwimeSessionState::Faulted, "every attempt must stop");
+            require(find_last_event(session.drain_events(), TwimeSessionEventType::MessageCounterResetAmbiguous) !=
+                        nullptr,
+                    "the reason must be reported on every attempt");
+            for (const auto& frame : transport.outbound_frames()) {
+                require(moex::twime_trade::test::decode_bytes(frame.bytes).metadata->name != "RetransmitRequest",
+                        "the ambiguous range must never be requested");
+            }
+            clock.advance(2000);
+        }
+        require(transport.outbound_frames().size() == 1, "the retry must not even open a connection");
+    }
+    const auto saved = store.load(config.session_id);
+    require(saved->reconciliation_required, "the stop must be saved");
+    require(saved->last_activity_ms == evening && saved->next_expected_inbound_seq == 11,
+            "the saved position and its confirmation time must stay as they were");
+    {
+        // A new process with the same saved state stops as well.
+        TwimeFakeTransport transport;
+        TwimeSession session(config, transport, store, clock);
+        session.apply_command({TwimeSessionCommandType::Connect});
+        require_state(session.state(), TwimeSessionState::Faulted, "a restart must stop too");
+        require(transport.outbound_frames().empty(), "a restart must not connect");
+    }
+}
+
+void runner_never_writes_positions_it_does_not_own() {
+    // Re-review N3: a refused runner call must not replace the saved position with the session's empty one, and
+    // must not invent a saved position where there was none.
+    {
+        moex::twime_trade::TwimeInMemorySessionPersistenceStore store;
+        moex::twime_trade::TwimeLiveSessionConfig config;
+        config.tcp.endpoint.host = "127.0.0.1";
+        moex::twime_trade::TwimeSessionPersistenceSnapshot saved;
+        saved.recovery_state.next_expected_inbound_seq = 90;
+        store.save(config.session.session_id, saved);
+        TwimeSessionClock clock(1000);
+        moex::twime_trade::TwimeLiveSessionRunner runner(config, store, clock);
+        require(!runner.poll_once().ok, "a poll before start must be refused");
+        require(store.load(config.session.session_id)->recovery_state.next_expected_inbound_seq == 90,
+                "the refusal must not change the saved position");
+    }
+    {
+        moex::twime_trade::TwimeInMemorySessionPersistenceStore store;
+        moex::twime_trade::TwimeLiveSessionConfig config;
+        config.tcp.endpoint.host = "127.0.0.1";
+        TwimeSessionClock clock(1000);
+        moex::twime_trade::TwimeLiveSessionRunner runner(config, store, clock);
+        require(!runner.poll_once().ok, "a poll before start must be refused");
+        require(!store.load(config.session.session_id).has_value(), "the refusal must not create a saved position");
+    }
+}
+
+void stale_writer_cannot_roll_back_the_file() {
+    // Re-review N4: a store that read a position before another writer moved it on cannot write back what it read.
+    const auto root = moex::twime_trade::test::temp_state_dir("twime_review_writer_handoff");
+    moex::twime_trade::TwimeFileSessionPersistenceStore late_writer(root);
+    moex::twime_trade::TwimeSessionPersistenceSnapshot snapshot;
+    {
+        moex::twime_trade::TwimeFileSessionPersistenceStore writer(root);
+        snapshot.recovery_state.next_expected_inbound_seq = 77;
+        require(writer.save("handoff", snapshot), "the first writer must save");
+        require(late_writer.load("handoff")->recovery_state.next_expected_inbound_seq == 77,
+                "the other store reads 77");
+        snapshot.recovery_state.next_expected_inbound_seq = 90;
+        require(writer.save("handoff", snapshot), "the first writer moves on to 90");
+    }
+    auto stale = snapshot;
+    stale.recovery_state.next_expected_inbound_seq = 77;
+    stale.reconnect_attempt_count = 5;
+    require(!late_writer.save("handoff", stale), "writing back an older read must be refused");
+    require(moex::twime_trade::TwimeFileSessionPersistenceStore(root)
+                    .load("handoff")
+                    ->recovery_state.next_expected_inbound_seq == 90,
+            "the newer position must survive");
+    auto fresh = *late_writer.load("handoff");
+    require(fresh.recovery_state.next_expected_inbound_seq == 90, "a store that is not the writer reads the file");
+    fresh.reconnect_attempt_count = 5;
+    require(late_writer.save("handoff", fresh), "after reading again it may write");
+}
+
+void saved_state_is_found_under_the_old_default_key() {
+    // Re-review N5: the default session id is also the key of the saved state, so it must not change.
+    require(TwimeSessionConfig{}.session_id == "twime_fake_session", "the default key must stay as it was");
+    TwimeInMemoryRecoveryStateStore store;
+    store.save(
+        "twime_fake_session",
+        TwimeRecoveryState{.next_outbound_seq = 1, .next_expected_inbound_seq = 11, .last_activity_ms = 1'715'000'000});
+    TwimeFakeTransport transport;
+    TwimeSessionClock clock(1'715'000'000 + 60'000);
+    TwimeSession session(TwimeSessionConfig{}, transport, store, clock);
+    session.apply_command({TwimeSessionCommandType::Connect});
+    script_message(transport, ack(15));
+    session.poll_transport();
+    require_state(session.state(), TwimeSessionState::Recovering,
+                  "the saved position must be found and recovered from");
+}
+
+void impossible_positions_are_never_used() {
+    // Re-review N8: the UInt64 null value is not a sequence number.
+    constexpr auto null_position = std::numeric_limits<std::uint64_t>::max();
+    const auto root = moex::twime_trade::test::temp_state_dir("twime_review_reserved_position");
+    {
+        moex::twime_trade::TwimeFileSessionPersistenceStore store(root);
+        moex::twime_trade::TwimeSessionPersistenceSnapshot snapshot;
+        snapshot.recovery_state.next_expected_inbound_seq = null_position;
+        require(!store.save("reserved", snapshot), "an impossible position must not be saved");
+    }
+    std::ofstream(root / "reserved.state") << "next_outbound_seq=1\nnext_expected_inbound_seq=18446744073709551615\n"
+                                              "last_establishment_id=0\nrecovery_epoch=1\nlast_clean_shutdown=1\n"
+                                              "reject_seen=0\nlast_reject_code=0\nactive_keepalive_interval_ms=0\n"
+                                              "reconnect_attempt_count=0\nlast_transition_time_ms=0\n";
+    require(moex::twime_trade::TwimeFileSessionPersistenceStore(root).load("reserved")->recovery_state.untrusted,
+            "a saved impossible position must load as untrusted");
+
+    TwimeInMemoryRecoveryStateStore memory;
+    memory.save("review_reserved",
+                TwimeRecoveryState{.next_outbound_seq = 1, .next_expected_inbound_seq = null_position});
+    TwimeSessionConfig config;
+    config.session_id = "review_reserved";
+    TwimeFakeTransport transport;
+    TwimeSessionClock clock(1'715'000'000);
+    TwimeSession session(config, transport, memory, clock);
+    session.apply_command({TwimeSessionCommandType::Connect});
+    require_state(session.state(), TwimeSessionState::Faulted, "an impossible position must stop the connect");
+    require(transport.outbound_frames().empty(), "nothing may be sent");
+}
+
+void removed_damaged_file_unblocks_the_same_store() {
+    // Re-review N10: once a person has moved an unreadable file away, the store that found it can save again.
+    const auto root = moex::twime_trade::test::temp_state_dir("twime_review_quarantine");
+    std::ofstream(root / "repair.state") << "invalid";
+    moex::twime_trade::TwimeFileSessionPersistenceStore store(root);
+    require(store.load("repair")->recovery_state.untrusted, "the damaged file must be found");
+    require(!store.save("repair", {}), "it must not be overwritten");
+    std::filesystem::rename(root / "repair.state", root / "repair.quarantined");
+    require(store.save("repair", {}), "after it has been moved away the same store may save");
+}
+
+void active_only_after_held_back_messages_are_delivered() {
+    // Re-review note: a listener that starts sending on Active must not act ahead of live messages still held
+    // back during recovery.
+    TwimeSessionConfig config;
+    config.session_id = "review_active_after_replay";
+    TwimeFakeTransport transport;
+    TwimeInMemoryRecoveryStateStore store;
+    store.save(
+        config.session_id,
+        TwimeRecoveryState{.next_outbound_seq = 1, .next_expected_inbound_seq = 11, .last_activity_ms = 1'715'000'000});
+    TwimeSessionClock clock(1'715'000'000 + 60'000);
+    TwimeSession session(config, transport, store, clock);
+    Recorder recorder;
+    session.set_application_listener(&recorder);
+    session.apply_command({TwimeSessionCommandType::Connect});
+    script_message(transport, ack(13));
+    session.poll_transport();
+    require_state(session.state(), TwimeSessionState::Recovering, "messages 11 and 12 must be recovered");
+
+    // Message 13 arrives live before the exchange starts on the request, so it is held back.
+    script_message(transport, moex::twime_trade::test::make_request("NewOrderSingleResponse"));
+    session.poll_transport();
+    script_message(transport, moex::twime_trade::test::make_retransmission_reply(session));
+    script_message(transport, moex::twime_trade::test::make_request("NewOrderSingleResponse"));
+    script_message(transport, moex::twime_trade::test::make_request("NewOrderSingleResponse"));
+    recorder.calls.clear();
+    session.poll_transport();
+
+    require_state(session.state(), TwimeSessionState::Active, "the session must end Active");
+    require(recorder.application_numbers == std::vector<std::uint64_t>({11, 12, 13}), "all three in exchange order");
+    require(recorder.calls == std::vector<std::string>({"message", "message", "message", "state"}),
+            "Active must come after the held-back message was handed on");
+}
+
 } // namespace
 
 int main() {
@@ -420,6 +694,14 @@ int main() {
         login_is_not_written_to_certification_text();
         silence_timeout_works_from_clock_zero();
         nothing_after_terminate_is_processed();
+        failed_write_of_the_current_order_is_not_sent();
+        overnight_stop_survives_retries_and_restarts();
+        runner_never_writes_positions_it_does_not_own();
+        stale_writer_cannot_roll_back_the_file();
+        saved_state_is_found_under_the_old_default_key();
+        impossible_positions_are_never_used();
+        removed_damaged_file_unblocks_the_same_store();
+        active_only_after_held_back_messages_are_delivered();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

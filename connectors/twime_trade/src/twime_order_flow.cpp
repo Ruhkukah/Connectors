@@ -134,8 +134,20 @@ std::optional<std::uint8_t> mass_cancel_side_wire(TwimeMassCancelSide value) {
     return std::nullopt;
 }
 
+bool is_alphanumeric(char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+}
+
+// The 7-character client code (a 4-character firm code and a 3-character client code). Padding bytes or spaces
+// would encode as a shorter or empty code, so every character must be a letter or digit.
 bool valid_account(std::string_view account) {
-    return account.size() == kAccountLength;
+    return account.size() == kAccountLength && std::all_of(account.begin(), account.end(), is_alphanumeric);
+}
+
+// A mass cancel may end the code in "%%%" to mean every client account of the firm (specification 4.1.8).
+bool valid_mass_cancel_account(std::string_view account) {
+    return account.size() == kAccountLength && std::all_of(account.begin(), account.begin() + 4, is_alphanumeric) &&
+           (account.substr(4) == "%%%" || std::all_of(account.begin() + 4, account.end(), is_alphanumeric));
 }
 
 bool valid_security_id(std::int32_t security_id) {
@@ -429,7 +441,7 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_mass_cancel(const TwimeMassCancelP
     const auto side = mass_cancel_side_wire(params.side);
     if (!side || (params.security_id.has_value() && !valid_security_id(*params.security_id)) ||
         (params.cl_ord_link_id.has_value() && *params.cl_ord_link_id == kInt32Null) || params.security_type_mask == 0 ||
-        (params.security_type_mask & ~kSecurityTypeKnownBits) != 0 || !valid_account(params.account) ||
+        (params.security_type_mask & ~kSecurityTypeKnownBits) != 0 || !valid_mass_cancel_account(params.account) ||
         params.security_group.size() > kSecurityGroupLength) {
         return {.status = TwimeOrderSubmitStatus::InvalidParameters};
     }
@@ -673,17 +685,37 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         const auto order_id = signed_or_zero(message, "OrderID");
         const auto order_qty = static_cast<std::uint32_t>(unsigned_or_zero(message, "OrderQty"));
         const auto price = decimal_or_zero(message, "Price");
+        const bool order_known = orders_.contains(order_id);
+        bool claimed = false;
         std::int64_t relisted_from = 0;
         if (auto* record = claim_request(cl_ord_id, TwimeOrderRequestKind::NewOrder)) {
             record->result_order_id = order_id;
             close_request(*record, TwimeOrderRequestState::Accepted);
+            claimed = true;
         } else if (const auto known = requests_.find(cl_ord_id);
-                   known != requests_.end() && known->second.kind == TwimeOrderRequestKind::NewOrder &&
+                   !order_known && known != requests_.end() && known->second.kind == TwimeOrderRequestKind::NewOrder &&
                    known->second.state == TwimeOrderRequestState::Accepted && known->second.result_order_id != 0 &&
                    known->second.result_order_id != order_id) {
-            // A multi-day order relisted for the next trading session under a new OrderID (specification 4.2.8).
-            relisted_from = known->second.result_order_id;
-            known->second.result_order_id = order_id;
+            // A new OrderID for an accepted ClOrdID is a multi-day order relisted for a later trading session
+            // (specification 4.2.8). Anything else (an earlier session, or no way to tell) is reported, and the
+            // current order is left alone.
+            const auto current = orders_.find(known->second.result_order_id);
+            if (current != orders_.end() && current->second.trading_session_id != 0 && trading_session_id != 0 &&
+                trading_session_id > current->second.trading_session_id) {
+                relisted_from = known->second.result_order_id;
+                known->second.result_order_id = order_id;
+            } else {
+                ++counters_.unmatched_responses;
+                events_.push_back(TwimeOrderFlowEvent{
+                    .type = TwimeOrderFlowEventType::UnmatchedResponse,
+                    .cl_ord_id = cl_ord_id,
+                    .order_id = order_id,
+                    .trading_session_id = trading_session_id,
+                    .template_id = template_id,
+                    .sequence_number = sequence_number,
+                    .retransmitted = retransmitted,
+                });
+            }
         } else {
             note_unmatched(message, cl_ord_id, order_id, sequence_number, retransmitted);
         }
@@ -727,6 +759,11 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
                 old->second.state = TwimeTrackedOrderState::RemovedAtClearing;
                 old->second.leaves_qty = 0;
             }
+        }
+        if (!claimed && !inserted && relisted_from == 0) {
+            // The same acceptance again: nothing has changed, so nothing is published.
+            ++counters_.repeated_responses;
+            return;
         }
         events_.push_back(TwimeOrderFlowEvent{
             .type =
@@ -791,10 +828,12 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         const auto prev_order_id = signed_or_zero(message, "PrevOrderID");
         const auto order_qty = static_cast<std::uint32_t>(unsigned_or_zero(message, "OrderQty"));
         const auto price = decimal_or_zero(message, "Price");
+        bool claimed = false;
         if (auto* record = claim_request(cl_ord_id, TwimeOrderRequestKind::Replace)) {
             record->result_order_id = order_id;
             close_request(*record, TwimeOrderRequestState::Accepted);
             release_busy(*record);
+            claimed = true;
         } else {
             note_unmatched(message, cl_ord_id, order_id, sequence_number, retransmitted);
         }
@@ -819,25 +858,63 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
             order.prev_order_id = prev_order_id;
             order.security_id = security_id;
             order.side = side;
-        }
-        // The same OrderID on both sides (not described by the specification) updates the order in place.
-        order.trading_session_id = trading_session_id;
-        order.price_mantissa = price;
-        order.order_qty = order_qty;
-        order.leaves_qty = order_qty;
-        if (is_open(order.state) || inserted) {
-            order.state = TwimeTrackedOrderState::Active;
+            order.trading_session_id = trading_session_id;
+            order.price_mantissa = price;
+            order.order_qty = order_qty;
+            order.leaves_qty = order_qty;
+        } else if (prev_order_id == order_id) {
+            // The same OrderID on both sides is not described by the specification. Only the confirmation of this
+            // instance's own request changes the order in place; a repeat changes nothing.
+            if (claimed) {
+                order.price_mantissa = price;
+                order.order_qty = order_qty;
+                if (is_open(order.state)) {
+                    order.leaves_qty = order_qty;
+                }
+            }
+        } else {
+            // The replacement order is already known: a fill arrived before this confirmation, or the confirmation
+            // came again. Fill in what is missing; a fill's remaining quantity is later than the confirmation's
+            // volume, so it is kept.
+            if (order.cl_ord_id == 0) {
+                order.cl_ord_id = cl_ord_id;
+            }
+            if (order.prev_order_id == 0) {
+                order.prev_order_id = prev_order_id;
+            }
+            if (order.security_id == 0) {
+                order.security_id = security_id;
+            }
+            if (!order.side.has_value()) {
+                order.side = side;
+            }
+            if (order.trading_session_id == 0) {
+                order.trading_session_id = trading_session_id;
+            }
+            if (order.price_mantissa == 0) {
+                order.price_mantissa = price;
+            }
+            if (order.order_qty == 0) {
+                order.order_qty = order_qty;
+            }
+            if (order.filled_qty == 0 && is_open(order.state)) {
+                order.leaves_qty = order_qty;
+            }
         }
         order.last_inbound_sequence_number = sequence_number;
+        if (!claimed && !inserted) {
+            ++counters_.repeated_responses;
+            return;
+        }
         events_.push_back(TwimeOrderFlowEvent{
             .type = TwimeOrderFlowEventType::OrderReplaced,
             .request_kind = TwimeOrderRequestKind::Replace,
             .cl_ord_id = cl_ord_id,
             .order_id = order_id,
             .prev_order_id = prev_order_id,
-            .price_mantissa = price,
-            .leaves_qty = order_qty,
-            .trading_session_id = trading_session_id,
+            .price_mantissa = order.price_mantissa,
+            .leaves_qty = order.leaves_qty,
+            .trading_session_id = order.trading_session_id,
             .template_id = template_id,
             .sequence_number = sequence_number,
             .retransmitted = retransmitted,
@@ -880,6 +957,14 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         if (technical_leg) {
             // A multileg fill comes as one ExecutionMultilegReport plus one technical ExecutionSingleReport per
             // leg (specification 4.2.5.4). Only the multileg report changes the order.
+            if (known != orders_.end() && trade_id != 0) {
+                auto& trade_ids = known->second.trade_ids;
+                if (std::find(trade_ids.begin(), trade_ids.end(), trade_id) != trade_ids.end()) {
+                    ++counters_.duplicate_executions_ignored;
+                    return;
+                }
+                trade_ids.push_back(trade_id);
+            }
             ++counters_.leg_executions;
             events_.push_back(TwimeOrderFlowEvent{
                 .type = TwimeOrderFlowEventType::LegExecution,

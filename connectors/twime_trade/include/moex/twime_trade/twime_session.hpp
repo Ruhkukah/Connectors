@@ -100,7 +100,9 @@ struct TwimeSessionEvent {
 };
 
 struct TwimeSessionConfig {
-    std::string session_id{"twime_session"};
+    // Also the key the recovery state is saved under. The default stays as it was so that saved state is found
+    // after an upgrade; set it explicitly.
+    std::string session_id{"twime_fake_session"};
     std::string credentials{"LOGIN"};
     // The client's own heartbeat interval, sent in Establish: the client must send something at least this
     // often. The exchange's interval comes back in EstablishmentAck and can differ.
@@ -292,6 +294,9 @@ class TwimeSession {
     std::uint64_t previous_activity_ms_{0};
     bool recovering_from_dirty_snapshot_{false};
     bool had_recovery_snapshot_{false};
+    // The exchange has confirmed the position on this connection (EstablishmentAck accepted). Until then, saves
+    // keep the saved confirmation time unchanged.
+    bool position_verified_{false};
     // First sequence number that is not part of the range being recovered; zero when no recovery is running.
     std::uint64_t recovery_target_next_seq_{0};
     // Live messages that arrived while older ones were still being recovered.

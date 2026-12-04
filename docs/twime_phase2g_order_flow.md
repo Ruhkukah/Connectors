@@ -39,8 +39,9 @@ Section numbers below refer to the TWIME specification of 3 April 2026
   order, flood penalty, local rate limit, encode failure) sends nothing,
   consumes no `ClOrdID` and no outbound sequence number, and never faults the
   session.
-- Requests are checked before anything is sent: a 7-character account on every
-  request type; a quantity that is neither zero nor the UInt32 null value; a
+- Requests are checked before anything is sent: a 7-character account of
+  letters and digits on every request type (a mass cancel may end it in `%%%`
+  for every client of the firm, section 4.1.8); a quantity that is neither zero nor the UInt32 null value; a
   price mantissa within ±9999999999999999 (section 2.1.2); a security id that
   is neither zero nor null; a valid enum value for side, time in force, replace
   mode and mass-cancel side. An out-of-range enum value is refused, never
@@ -51,6 +52,9 @@ Section numbers below refer to the TWIME specification of 3 April 2026
   become `NotSent`. A message is dequeued only once its last byte is written,
   so every queued message is incomplete on the wire, and the connection is
   closed.
+- A request whose own write fails before its last byte is out is reported as
+  `NotSentSessionFaulted` and leaves no `ClOrdID`, pending request or
+  uncertainty behind.
 - A request whose message did leave becomes `Uncertain` when the session ends
   before its response. It is never reported as rejected.
 - While any request is `Uncertain`, new orders and replaces are refused
@@ -70,8 +74,13 @@ Section numbers below refer to the TWIME specification of 3 April 2026
   `Accepted` with `replace_cancelled_order` set (section 4.1.6, figure 29).
 - `EmptyBook` removes every open order of its `TradingSessionID`
   (`RemovedAtClearing`, section 4.2.6). A multi-day order that comes back for
-  the next trading session under its `ClOrdID` and a new `OrderID` is reported
-  as `OrderRelisted` (section 4.2.8).
+  a later trading session under its `ClOrdID` and an `OrderID` not seen before
+  is reported as `OrderRelisted` (section 4.2.8). A new `OrderID` for the same
+  `ClOrdID` that is not for a later trading session is reported as unmatched
+  and changes nothing.
+- An acceptance or replace confirmation for an order already known changes
+  nothing that has happened since: fills stay, the remaining quantity from the
+  latest fill stays, and nothing is published again (`repeated_responses`).
 - `OrderMassCancelRequest` sends `ClOrdLinkID` 0 when no link filter is wanted;
   a non-zero value overrides side, group and security (section 4.1.8). The
   instrument types (`SecurityType`) must be given explicitly.
@@ -108,6 +117,9 @@ Section numbers below refer to the TWIME specification of 3 April 2026
   saved, and a batch's last message before the next batch is requested, so a
   failure in between makes the next session ask for the message again instead
   of skipping it.
+- The session returns to `Active` only after the live messages held back during
+  recovery have been handed on, so a listener that starts sending on `Active`
+  is not ahead of them.
 - A reconnect with a saved position requests every message the exchange sent
   while the login was away, after a clean shutdown as well as a dirty one. A
   first-ever start begins at the acknowledged `NextSeqNo`.
@@ -117,25 +129,45 @@ Section numbers below refer to the TWIME specification of 3 April 2026
     anything.
   - A `NextSeqNo` at or below the saved position starts counting there.
   - A `NextSeqNo` above the saved position after a 01:00–05:00 Moscow-time
-    window has passed since the last session (or with the last activity
-    unknown) faults with `MessageCounterResetAmbiguous`: the missing range
-    cannot be identified, so it has to be reconciled elsewhere.
+    window has passed since the exchange last confirmed the position (or with
+    that time unknown) faults with `MessageCounterResetAmbiguous`: the missing
+    range cannot be identified, so it has to be reconciled elsewhere.
     `detect_counter_reset_window` switches this off for clocks not on
     wall-clock time.
+  - That stop is saved (`reconciliation_required`). Every later attempt, in
+    this process or a new one, stops before connecting, until a person has
+    reconciled the orders and removed or replaced the saved state.
+  - The confirmation time (`last_activity_ms`) moves only when the exchange
+    confirms the position: an accepted `EstablishmentAck` or a message
+    processed on an established connection. A connection attempt does not
+    move it, so a retry cannot make an old gap look recent.
 
 ## Persistence
 
-- The recovery state is saved after every numbered message, with the session
-  clock time of the save (`last_activity_ms`).
+- The recovery state is saved after every numbered message.
 - A save that fails faults the session (`RecoveryStateUnusable`).
+- A position of zero or of the UInt64 null value (section 2.1.1) is never
+  saved, loads as untrusted, and stops the connect.
+- Only the session writes positions. The live runner adds its health figures
+  to the snapshot the session saved, and writes nothing before the session has
+  saved one.
+- `TwimeSessionConfig::session_id` is also the key the state is saved under;
+  its default stays `twime_fake_session` so saved state is found after an
+  upgrade.
 - The file store parses whole tokens only. A file with a missing, unknown or
   repeated key, or a value that is not a whole number or 0/1, loads as
   untrusted. The session then refuses to connect, and no store overwrites the
   file: a person has to reconcile and remove it. Files written before
   `counter_reset_pending` and `last_activity_ms` existed stay readable, with the
   last activity unknown.
-- One store per folder: the first save takes an exclusive lock, and a second
-  writer's saves fail.
+- One store per folder: the first save takes an exclusive lock and keeps it.
+  While another store holds it, saves fail; a later save tries again. Only the
+  writer serves loads from memory; any other store reads the file each time.
+- A save is refused when the caller's last load of that session saw something
+  other than what is on disk now, so a store that read an older position
+  cannot write it back over a newer one. It has to load again.
+- A file a person has moved away after it was found unreadable no longer blocks
+  saves.
 - Writes go through a temporary file and a rename; a failed write or rename is
   reported and the temporary file removed. There is no `fsync`, so a crash of
   the process cannot leave a truncated file but a power loss can.
@@ -183,25 +215,39 @@ Section numbers below refer to the TWIME specification of 3 April 2026
 
 ## Assumptions still to confirm on the TEST system
 
-- `RequestTimestamp` in `Retransmission` is exactly the request's
-  `Timestamp`. A mismatch faults the session, so a wrong assumption shows up as
-  a failed recovery, never as a skipped message.
 - The technical leg reports of a multileg fill carry `Flags` bit 27, or follow
   the `ExecutionMultilegReport` for the same order.
 - `OrderCancelResponse.OrderQty` is recorded as reported; whether it is exactly
   the unfilled balance just cancelled is not stated in the field table.
 - `SecurityType` 0 in a mass cancel is not given a meaning by the
   specification, so it is refused locally.
+- Client codes are assumed to be letters and digits only.
 
-## Review of 4 December 2026
+The exact echo of `RequestTimestamp` is settled by the specification: the
+Russian text of section 3.1.6 defines it as the sending time taken from the
+`RetransmitRequest` message.
 
-Codex reviewed commit e148262f and reported 21 findings. Twenty are fixed as
-described above. Finding 7 (a heartbeat announcing a higher `NextSeqNo` during
-recovery is not kept) is not changed: section 3.2.4 says the exchange holds new
-messages while a retransmission request is processed and sends them, in order,
-right after it. Messages announced by such a heartbeat therefore arrive next,
-live, and are numbered in turn; outside recovery the heartbeat check still
-applies.
+## Reviews of 4 December 2026
+
+Codex reviewed commit e148262f and reported 21 findings. Twenty were fixed in
+a49ec815. Finding 7 (a heartbeat announcing a higher `NextSeqNo` during
+recovery is not kept) was not changed: section 3.2.4 says the exchange holds
+new messages while a retransmission request is processed and sends them, in
+order, right after it. Codex's re-review agreed and withdrew it.
+
+The re-review of a49ec815 reported ten more problems, all fixed and covered by
+`twime_review_session_test` and `twime_order_flow_review_test`:
+
+- a retry or restart could ask for a range after the overnight stop;
+- a write failure inside a send was reported as sent;
+- the live runner could overwrite a saved position before start;
+- a store that had read an older position could write it back;
+- a changed default session id lost saved state;
+- a repeated replace confirmation restored filled quantity;
+- a replayed acceptance could retire a relisted order;
+- the UInt64 null value was accepted as a position;
+- seven padding bytes passed as an account;
+- a store could not save again after its damaged file was removed.
 
 ## Deliberately deferred
 
@@ -224,6 +270,9 @@ correctness:
   multi-day order (section 4.2.10).
 - Request and order records are kept for the life of the object, and are lost
   when the process ends.
+- An open order whose trading session is unknown is not removed by `EmptyBook`.
+  Every order response carries `TradingSessionID`, so this needs a response
+  without one.
 - The local rate-limit model refuses an application message instead of
   faulting; session-level messages keep the previous behaviour.
 

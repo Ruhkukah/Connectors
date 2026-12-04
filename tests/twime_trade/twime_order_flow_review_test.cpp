@@ -6,6 +6,7 @@
 
 #include <iostream>
 #include <limits>
+#include <string>
 
 namespace {
 
@@ -320,6 +321,106 @@ void unsolicited_updates_are_not_unmatched() {
     require(has_event(fx.flow.drain_events(), TwimeOrderFlowEventType::UnsolicitedUpdate), "and published as such");
 }
 
+void replace_confirmation_never_restores_filled_quantity() {
+    // Re-review N6: in either order, and repeated, a replace confirmation keeps what has filled.
+    for (const bool fill_first : {false, true}) {
+        OrderFlowFixture fx;
+        fx.accept_new_order(700);
+        const auto replace = fx.flow.submit_replace({.order_id = 700,
+                                                     .security_id = 347990,
+                                                     .price_mantissa = 10'150'000,
+                                                     .quantity = 5,
+                                                     .account = "TST0001"});
+        const auto confirmation =
+            make_message("OrderReplaceResponse", {{"ClOrdID", TwimeFieldValue::unsigned_integer(replace.cl_ord_id)},
+                                                  {"PrevOrderID", TwimeFieldValue::signed_integer(700)},
+                                                  {"OrderID", TwimeFieldValue::signed_integer(701)},
+                                                  {"OrderQty", TwimeFieldValue::unsigned_integer(5)}});
+        if (fill_first) {
+            fx.inject(execution(701, 2, 3, 901));
+            fx.inject(confirmation);
+        } else {
+            fx.inject(confirmation);
+            fx.inject(execution(701, 2, 3, 901));
+        }
+        fx.inject(confirmation);
+        const auto* order = fx.flow.find_order(701);
+        require(order->leaves_qty == 3 && order->filled_qty == 2 &&
+                    order->state == TwimeTrackedOrderState::PartiallyFilled,
+                "a replace confirmation must not restore filled quantity");
+        require(order->prev_order_id == 700 && order->price_mantissa != 0,
+                "the confirmation fills in what was missing");
+        require(fx.flow.find_order(700)->state == TwimeTrackedOrderState::Replaced, "the old order is replaced");
+        require(fx.flow.find_request(replace.cl_ord_id)->state == TwimeOrderRequestState::Accepted,
+                "the replace is done");
+        require(fx.flow.counters().repeated_responses == 1, "the repeat must be counted, not published");
+    }
+}
+
+void replayed_acceptance_does_not_retire_the_relisted_order() {
+    // Re-review N7: an acceptance for an order already seen is a repeat, not a relisting.
+    OrderFlowFixture fx;
+    auto params = fx.buy();
+    params.time_in_force = TwimeOrderTimeInForce::GTD;
+    params.expire_date_ns = 1'800'000'000'000'000'000ULL;
+    const auto order = fx.flow.submit_new_order(params);
+    fx.inject(accepted(order.cl_ord_id, 700, 20));
+    fx.inject(make_message("EmptyBook", {{"TradingSessionID", TwimeFieldValue::signed_integer(20)}}));
+    fx.inject(accepted(order.cl_ord_id, 701, 21));
+    require(fx.flow.find_request(order.cl_ord_id)->result_order_id == 701, "relisted under 701");
+    static_cast<void>(fx.flow.drain_events());
+
+    fx.inject(accepted(order.cl_ord_id, 700, 20));
+    require(fx.flow.find_order(701)->state == TwimeTrackedOrderState::Active, "the relisted order must stay active");
+    require(fx.flow.find_request(order.cl_ord_id)->result_order_id == 701, "the request must keep following 701");
+    require(fx.flow.drain_events().empty() && fx.flow.counters().repeated_responses == 1,
+            "the replayed acceptance changes nothing and publishes nothing");
+
+    // A new OrderID that is not for a later trading session is reported, not taken as a relisting.
+    fx.inject(accepted(order.cl_ord_id, 702, 21));
+    require(fx.flow.find_order(701)->state == TwimeTrackedOrderState::Active &&
+                fx.flow.find_request(order.cl_ord_id)->result_order_id == 701,
+            "an unexplained second order must not replace the current one");
+    require(has_event(fx.flow.drain_events(), TwimeOrderFlowEventType::UnmatchedResponse), "it must be reported");
+}
+
+void account_must_be_seven_real_characters() {
+    // Re-review N9.
+    OrderFlowFixture fx;
+    for (const std::string account : {std::string(7, '\0'), std::string("TST 001"), std::string("TST-001"),
+                                      std::string("TST00\0"
+                                                  "1",
+                                                  7)}) {
+        auto params = fx.buy();
+        params.account = account;
+        require(fx.flow.submit_new_order(params).status == TwimeOrderSubmitStatus::InvalidParameters,
+                "an account with padding, spaces or punctuation must be refused");
+        require(fx.flow.submit_cancel({.order_id = 1, .security_id = 347990, .account = account}).status ==
+                    TwimeOrderSubmitStatus::InvalidParameters,
+                "also for a cancel");
+    }
+    require(fx.transport.outbound_frames().empty(), "nothing may be sent");
+    require(fx.flow.submit_mass_cancel({.security_type_mask = kTwimeSecurityTypeFuture, .account = "TST0%%%"}).sent(),
+            "a mass cancel for every client of the firm uses the documented %%% suffix");
+    require(fx.flow.submit_mass_cancel({.security_type_mask = kTwimeSecurityTypeFuture, .account = "TS%%%01"}).status ==
+                TwimeOrderSubmitStatus::InvalidParameters,
+            "the wildcard is only the last three characters");
+}
+
+void repeated_leg_reports_are_ignored() {
+    // Re-review note on finding 14: technical leg reports are de-duplicated as well.
+    OrderFlowFixture fx;
+    fx.accept_new_order(9001);
+    fx.inject(make_message("ExecutionMultilegReport", {{"OrderID", TwimeFieldValue::signed_integer(9001)},
+                                                       {"LastQty", TwimeFieldValue::unsigned_integer(1)},
+                                                       {"OrderQty", TwimeFieldValue::unsigned_integer(4)},
+                                                       {"TrdMatchID", TwimeFieldValue::signed_integer(800)}}));
+    fx.inject(execution(9001, 1, 4, 801, kFlagMultiLegTrade));
+    fx.inject(execution(9001, 1, 4, 801, kFlagMultiLegTrade));
+    require(fx.flow.counters().leg_executions == 1 && fx.flow.counters().duplicate_executions_ignored == 1,
+            "a repeated leg report must be ignored");
+}
+
 } // namespace
 
 int main() {
@@ -335,6 +436,10 @@ int main() {
         order_refused_by_the_backlog_is_not_uncertain();
         mandatory_fields_are_checked();
         unsolicited_updates_are_not_unmatched();
+        replace_confirmation_never_restores_filled_quantity();
+        replayed_acceptance_does_not_retire_the_relisted_order();
+        account_must_be_seven_real_characters();
+        repeated_leg_reports_are_ignored();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

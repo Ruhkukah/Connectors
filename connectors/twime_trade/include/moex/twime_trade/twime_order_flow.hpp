@@ -214,7 +214,8 @@ enum class TwimeOrderFlowEventType {
     LegExecution,
     DuplicateExecutionIgnored,
     MassCancelAccepted,
-    // A response whose ClOrdID this instance never sent.
+    // A response whose ClOrdID this instance never sent, or an acceptance under a new OrderID that is not a
+    // relisting for a later trading session.
     UnmatchedResponse,
     // A message about an order with a null ClOrdID: changed by someone else (broker, mass cancel by another
     // login, cancel on disconnect without an ID).
@@ -258,6 +259,8 @@ struct TwimeOrderFlowCounters {
     std::uint64_t duplicate_executions_ignored{0};
     std::uint64_t unmatched_responses{0};
     std::uint64_t unsolicited_updates{0};
+    // An acceptance or replace confirmation that changed nothing (seen before); not published again.
+    std::uint64_t repeated_responses{0};
     std::uint64_t ignored_application_messages{0};
 };
 

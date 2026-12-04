@@ -42,15 +42,18 @@ class TwimeInMemorySessionPersistenceStore final : public TwimeSessionPersistenc
 
 // One snapshot file per session id.
 //
-// - Only one store may write a folder: the first save takes an exclusive lock on a lock file there, and a
-//   second store, in this process or another, gets false from every save.
-// - The store keeps the last snapshot it read or wrote in memory, serves load() from it, and skips a save
-//   that changes nothing.
-// - Writes go to a temporary file that is renamed over the snapshot, so a crash of this process cannot leave
-//   a truncated file. There is no fsync, so a power loss can.
-// - A file that exists but cannot be read exactly (missing or unknown keys, duplicated keys, a value that is
-//   not a whole number or 0/1) loads with recovery_state.untrusted set, and the store then refuses to
-//   overwrite it: a person has to look at it and remove it.
+// - One writer per folder: a save first takes an exclusive lock on a lock file there and keeps it for the
+//   store's lifetime. While another store holds it, saves fail; a later save tries again. The lock is the
+//   operating system's, so a .writer.lock file left behind does not mean anyone is writing.
+// - Only the writer serves loads from memory. Any other store reads the file every time.
+// - A save is refused when the caller's last load of that session saw something other than what is on disk
+//   now: the caller would write back stale state. It has to load again.
+// - Writes go to a temporary file that is renamed over the snapshot, so a crash of this process cannot leave a
+//   truncated file. There is no fsync, so a power loss can.
+// - A file that exists but cannot be read exactly (missing, unknown or repeated keys, a value that is not a
+//   whole number or 0/1, a position of zero or of the UInt64 null value) loads with recovery_state.untrusted
+//   set, and no store overwrites it. Once a person has reconciled and removed it, saves work again.
+// - A snapshot with an untrusted or impossible position is never written.
 class TwimeFileSessionPersistenceStore final : public TwimeSessionPersistenceStore {
   public:
     explicit TwimeFileSessionPersistenceStore(std::filesystem::path root_dir);
@@ -69,9 +72,10 @@ class TwimeFileSessionPersistenceStore final : public TwimeSessionPersistenceSto
 
     std::filesystem::path root_dir_;
     int writer_lock_fd_{-1};
-    bool writer_lock_failed_{false};
+    // What this store last returned from load() for each session id (nothing for an absent file).
+    mutable std::unordered_map<std::string, std::optional<TwimeSessionPersistenceSnapshot>> last_returned_;
+    // Filled only while this store holds the writer lock.
     mutable std::unordered_map<std::string, TwimeSessionPersistenceSnapshot> cache_;
-    mutable std::unordered_set<std::string> untrusted_keys_;
 };
 
 class TwimePersistentRecoveryStateStore final : public TwimeRecoveryStateStore {

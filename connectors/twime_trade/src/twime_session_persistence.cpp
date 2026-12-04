@@ -25,7 +25,16 @@ constexpr std::string_view kRequiredKeys[] = {
 constexpr std::string_view kOptionalKeys[] = {
     "counter_reset_pending",
     "last_activity_ms",
+    "reconciliation_required",
 };
+
+// UInt64 null value (specification 2.1.1). No message carries this number, so a saved position equal to it is
+// damage, not a place to resume from.
+constexpr std::uint64_t kSequenceNull = std::numeric_limits<std::uint64_t>::max();
+
+bool valid_position(std::uint64_t sequence_number) {
+    return sequence_number != 0 && sequence_number != kSequenceNull;
+}
 
 bool is_known_key(std::string_view key) {
     for (const auto known : kRequiredKeys) {
@@ -100,7 +109,7 @@ parse_snapshot(const std::unordered_map<std::string, std::string>& values) {
     const auto reconnects = parse_integer<std::uint64_t>(text("reconnect_attempt_count"));
     const auto transition = parse_integer<std::uint64_t>(text("last_transition_time_ms"));
     if (!next_outbound || !next_inbound || !establishment || !epoch || !clean || !reject_seen || !reject_code ||
-        !keepalive || !reconnects || !transition || *next_outbound == 0 || *next_inbound == 0) {
+        !keepalive || !reconnects || !transition || !valid_position(*next_outbound) || !valid_position(*next_inbound)) {
         return std::nullopt;
     }
 
@@ -129,6 +138,13 @@ parse_snapshot(const std::unordered_map<std::string, std::string>& values) {
             return std::nullopt;
         }
         snapshot.recovery_state.last_activity_ms = *activity;
+    }
+    if (values.contains("reconciliation_required")) {
+        const auto required = parse_bool(text("reconciliation_required"));
+        if (!required) {
+            return std::nullopt;
+        }
+        snapshot.recovery_state.reconciliation_required = *required;
     }
     return snapshot;
 }
@@ -166,17 +182,18 @@ std::filesystem::path TwimeFileSessionPersistenceStore::snapshot_path(std::strin
 std::optional<TwimeSessionPersistenceSnapshot>
 TwimeFileSessionPersistenceStore::load(std::string_view session_id) const {
     const std::string key(session_id);
-    if (const auto cached = cache_.find(key); cached != cache_.end()) {
-        return cached->second;
-    }
-    auto snapshot = read_file(session_id);
-    if (snapshot.has_value()) {
-        if (snapshot->recovery_state.untrusted) {
-            untrusted_keys_.insert(key);
-        } else {
-            cache_.emplace(key, *snapshot);
+    // Only the folder's writer may trust its memory: anyone else reads the file, which the writer may change.
+    if (writer_lock_fd_ >= 0) {
+        if (const auto cached = cache_.find(key); cached != cache_.end()) {
+            last_returned_[key] = cached->second;
+            return cached->second;
         }
     }
+    auto snapshot = read_file(session_id);
+    if (writer_lock_fd_ >= 0 && snapshot.has_value() && !snapshot->recovery_state.untrusted) {
+        cache_.emplace(key, *snapshot);
+    }
+    last_returned_[key] = snapshot;
     return snapshot;
 }
 
@@ -226,9 +243,6 @@ bool TwimeFileSessionPersistenceStore::acquire_writer_lock() {
     if (writer_lock_fd_ >= 0) {
         return true;
     }
-    if (writer_lock_failed_) {
-        return false;
-    }
     std::error_code directory_error;
     std::filesystem::create_directories(root_dir_, directory_error);
     if (directory_error) {
@@ -240,31 +254,49 @@ bool TwimeFileSessionPersistenceStore::acquire_writer_lock() {
         return false;
     }
     if (::flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
-        // Another store, in this process or another one, already writes this folder.
+        // Another store, in this process or another one, writes this folder now. A later save tries again.
         ::close(descriptor);
-        writer_lock_failed_ = true;
         return false;
     }
     writer_lock_fd_ = descriptor;
+    // Nothing read before this point can be trusted to still be on disk.
+    cache_.clear();
     return true;
 }
 
 bool TwimeFileSessionPersistenceStore::save(std::string_view session_id,
                                             const TwimeSessionPersistenceSnapshot& snapshot) {
-    const std::string key(session_id);
-    if (!cache_.contains(key)) {
-        // Read what is on disk first, so that an unreadable file is never overwritten without a person
-        // looking at it.
-        static_cast<void>(load(session_id));
-    }
-    if (untrusted_keys_.contains(key)) {
+    if (!valid_position(snapshot.recovery_state.next_outbound_seq) ||
+        !valid_position(snapshot.recovery_state.next_expected_inbound_seq) || snapshot.recovery_state.untrusted) {
         return false;
-    }
-    if (const auto cached = cache_.find(key); cached != cache_.end() && cached->second == snapshot) {
-        return true;
     }
     if (!acquire_writer_lock()) {
         return false;
+    }
+
+    const std::string key(session_id);
+    std::optional<TwimeSessionPersistenceSnapshot> on_disk;
+    if (const auto cached = cache_.find(key); cached != cache_.end()) {
+        on_disk = cached->second;
+    } else {
+        on_disk = read_file(session_id);
+    }
+    if (on_disk.has_value() && on_disk->recovery_state.untrusted) {
+        // An unreadable file is never overwritten without a person looking at it.
+        return false;
+    }
+    // A caller that read this state earlier, possibly from a writer that has since moved on, must not write back
+    // what it read: that would undo the newer state. It has to load again. A view of an unreadable file does not
+    // count, so that a file a person has removed can be written again.
+    if (const auto view = last_returned_.find(key);
+        view != last_returned_.end() && !(view->second.has_value() && view->second->recovery_state.untrusted) &&
+        view->second != on_disk) {
+        return false;
+    }
+    if (on_disk.has_value() && *on_disk == snapshot) {
+        cache_[key] = snapshot;
+        last_returned_[key] = snapshot;
+        return true;
     }
 
     const auto path = snapshot_path(session_id);
@@ -279,6 +311,7 @@ bool TwimeFileSessionPersistenceStore::save(std::string_view session_id,
         output << "last_clean_shutdown=" << bool_string(snapshot.recovery_state.last_clean_shutdown) << '\n';
         output << "counter_reset_pending=" << bool_string(snapshot.recovery_state.counter_reset_pending) << '\n';
         output << "last_activity_ms=" << snapshot.recovery_state.last_activity_ms << '\n';
+        output << "reconciliation_required=" << bool_string(snapshot.recovery_state.reconciliation_required) << '\n';
         output << "reject_seen=" << bool_string(snapshot.reject_seen) << '\n';
         output << "last_reject_code=" << snapshot.last_reject_code << '\n';
         output << "active_keepalive_interval_ms=" << snapshot.active_keepalive_interval_ms << '\n';
@@ -300,6 +333,7 @@ bool TwimeFileSessionPersistenceStore::save(std::string_view session_id,
         return false;
     }
     cache_[key] = snapshot;
+    last_returned_[key] = snapshot;
     return true;
 }
 
