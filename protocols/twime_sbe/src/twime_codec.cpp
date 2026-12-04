@@ -387,13 +387,17 @@ TwimeDecodeError encode_field_value(const TwimeFieldMetadata& field, const Twime
                 return TwimeDecodeError::InvalidEnumValue;
             }
             wire_value = enum_value->wire_value;
-        } else if (value.kind == TwimeValueKind::Unsigned) {
-            wire_value = static_cast<std::int64_t>(value.unsigned_value);
-            if (type.enum_metadata != nullptr && find_enum_value_by_wire(*type.enum_metadata, wire_value) == nullptr) {
+        } else if (value.kind == TwimeValueKind::Unsigned || value.kind == TwimeValueKind::Signed) {
+            // A numeric value must be one of the schema's values: anything else would be truncated to the
+            // one-byte wire type and could turn into a different valid value (257 into Buy).
+            wire_value = value.kind == TwimeValueKind::Signed ? value.signed_value
+                                                              : static_cast<std::int64_t>(value.unsigned_value);
+            if (value.kind == TwimeValueKind::Unsigned && !std::in_range<std::int64_t>(value.unsigned_value)) {
                 return TwimeDecodeError::InvalidEnumValue;
             }
-        } else if (value.kind == TwimeValueKind::Signed) {
-            wire_value = value.signed_value;
+            if (type.enum_metadata == nullptr || find_enum_value_by_wire(*type.enum_metadata, wire_value) == nullptr) {
+                return TwimeDecodeError::InvalidEnumValue;
+            }
         } else {
             return TwimeDecodeError::InvalidFieldValue;
         }

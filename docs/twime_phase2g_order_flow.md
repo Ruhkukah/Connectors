@@ -164,4 +164,19 @@ batch.
   message costs one system call instead of four. Data or a close that arrives
   in that instant is seen on the following poll.
 
-Nothing from the review remains open.
+- The encoder also refuses an enum value given as a number that is not one of
+  the schema's values; before, a signed value was truncated to the one-byte
+  wire type (257 became `Buy`).
+
+## Deliberately deferred
+
+These review items were not done because they need a design change, and none
+affects correctness:
+
+- The codec finds messages and fields by name with linear scans and builds a
+  field vector per message. Removing that needs generated typed encoders and
+  decoders.
+- The frame assembler allocates one vector per inbound frame, and the inbound
+  journal keeps its own copy of the bytes.
+- The recovery snapshot is still written once per sequenced message (with an
+  atomic rename, without `fsync`). Removing that needs an append-only journal.
