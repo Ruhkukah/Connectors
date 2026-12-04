@@ -148,7 +148,7 @@ def main():
             records = [json.loads(line[7:]) for line in log if line.startswith("RESULT ")]
         if len(records) != 1:
             raise ValueError("runner did not produce exactly one final receipt")
-        if not isinstance(records[0], dict) or records[0].get("verdict") not in EXIT_CODES:
+        if not isinstance(records[0], dict) or records[0].get("verdict") not in ("PASS", "IDLE", "FAIL"):
             raise ValueError("invalid runner receipt")
         result = records[0]
         # Either process can reach the same absolute deadline first. A late read

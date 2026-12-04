@@ -154,6 +154,8 @@ def main():
         assert not premature["deadline_reached"] and premature["verdict"] == "FAIL"
         malformed = run('print("RESULT null")\n', 30, 1)
         assert "invalid runner receipt" in malformed["error"]
+        unhashable = run('print(\'RESULT {"verdict":[]}\')\n', 30, 1)
+        assert "invalid runner receipt" in unhashable["error"] and unhashable["verdict"] == "FAIL"
         terminated = run("import json, signal, sys, time\n"
                          "deadline = int(sys.argv[sys.argv.index('--stop-epoch') + 1])\n"
                          "def stop(*args):\n"
