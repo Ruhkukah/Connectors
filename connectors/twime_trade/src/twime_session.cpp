@@ -247,15 +247,16 @@ void TwimeSession::on_timer_tick() {
         clock_.now_ms() > recovery_progress_due_ms_) {
         // Heartbeats keep arriving, but the missing messages do not. Waiting longer would keep orders blocked (or,
         // for an operator re-request, the request slot taken) without an end; the next session asks again from
-        // the saved position.
-        const auto cursor = sequence_state_.next_expected_inbound_seq();
-        const auto range_end = recovery_target_next_seq_ != 0 ? recovery_target_next_seq_ - 1
-                                                              : pending_retransmission_.requested_from_seq +
-                                                                    pending_retransmission_.requested_count - 1;
+        // the saved position. The range reported is what is still outstanding: the missing messages, or else
+        // the rest of an operator's re-request of messages already processed.
+        const bool messages_missing = recovery_target_next_seq_ != 0;
         fault(TwimeSessionEvent{
             .type = TwimeSessionEventType::RecoveryStalled,
-            .gap_from = cursor,
-            .gap_to = range_end,
+            .gap_from = messages_missing ? sequence_state_.next_expected_inbound_seq()
+                                         : pending_retransmission_.expected_next_seq,
+            .gap_to = messages_missing
+                          ? recovery_target_next_seq_ - 1
+                          : pending_retransmission_.requested_from_seq + pending_retransmission_.requested_count - 1,
             .summary = "no progress on missing messages within recovery_progress_timeout_ms",
         });
         return;
@@ -535,11 +536,12 @@ void TwimeSession::send_heartbeat() {
 void TwimeSession::request_retransmit_by_command(std::uint64_t from_seq_no, std::uint32_t count) {
     // One request at a time: a second one would overwrite the window the first reply is checked against. While
     // messages are missing, only the next part of the missing range may be asked for, so that every message
-    // that arrives is numbered as what it is.
+    // that arrives is numbered as what it is. Before EstablishmentAck (a dirty restart is Recovering from the
+    // start) the position is not confirmed yet, so nothing may be asked for.
     const auto cursor = sequence_state_.next_expected_inbound_seq();
     const bool outside_missing_range = recovery_target_next_seq_ != 0 && (from_seq_no != cursor || count == 0 ||
                                                                           count > recovery_target_next_seq_ - cursor);
-    if ((state_ != TwimeSessionState::Active && state_ != TwimeSessionState::Recovering) ||
+    if ((state_ != TwimeSessionState::Active && state_ != TwimeSessionState::Recovering) || !position_verified_ ||
         pending_retransmission_.active || outside_missing_range) {
         append_event(TwimeSessionEvent{
             .type = TwimeSessionEventType::RetransmitRequestRefused,
@@ -629,10 +631,24 @@ void TwimeSession::process_inbound_frame(std::vector<std::byte> bytes) {
         return;
     }
 
+    const bool inbound_consumes_sequence = consumes_inbound_sequence(decoded);
+    if (inbound_consumes_sequence && !position_verified_) {
+        // The exchange answers Establish before it sends anything numbered. Until EstablishmentAck has said where
+        // this numbering period stands, a numbered message cannot be given a number, so nothing about it is
+        // numbered, handed on or saved, and the saved position and its confirmation time stay as they were.
+        fault(TwimeSessionEvent{
+            .type = TwimeSessionEventType::Faulted,
+            .template_id = decoded.header.template_id,
+            .message_name = std::string(decoded.metadata->name),
+            .summary = "application message before EstablishmentAck",
+            .cert_log_line = cert_line(decoded),
+        });
+        return;
+    }
+
     inbound_seen_ = true;
     last_inbound_ms_ = clock_.now_ms();
 
-    const bool inbound_consumes_sequence = consumes_inbound_sequence(decoded);
     bool retransmitted = false;
     bool in_order = true;
     bool window_complete = false;
@@ -744,7 +760,7 @@ bool TwimeSession::recovery_state_saved() const noexcept {
     return recovery_state_saved_;
 }
 
-bool TwimeSession::begin_recovery(std::uint64_t target_next_seq) {
+bool TwimeSession::begin_recovery(std::uint64_t target_next_seq, TwimeSessionEvent gap_event) {
     const auto cursor = sequence_state_.next_expected_inbound_seq();
     if (target_next_seq <= cursor) {
         return true;
@@ -758,8 +774,17 @@ bool TwimeSession::begin_recovery(std::uint64_t target_next_seq) {
         });
         return false;
     }
+    // The range and its deadline are in place before the listener hears of Recovering: a request it makes from
+    // that call is checked against the range, and the automatic request below sees it and is not sent twice.
     recovery_target_next_seq_ = std::max(recovery_target_next_seq_, target_next_seq);
     note_recovery_progress();
+    transition_to(TwimeSessionState::Recovering, gap_event.summary);
+    gap_event.state = state_;
+    append_event(std::move(gap_event));
+    if (state_ != TwimeSessionState::Recovering) {
+        // The listener ended the session from the state change.
+        return false;
+    }
     if (!pending_retransmission_.active && config_.auto_request_retransmit_on_gap) {
         request_next_recovery_chunk();
     }
@@ -871,22 +896,21 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
                 return;
             }
             // Messages were sent to this login while it was away. This holds after a clean shutdown as well:
-            // resting orders keep trading while the session is down.
-            transition_to(TwimeSessionState::Recovering, "EstablishmentAck indicates missing inbound messages");
-            append_event(TwimeSessionEvent{
-                .type = TwimeSessionEventType::SequenceGapDetected,
-                .state = state_,
-                .template_id = message.header.template_id,
-                .gap_from = expected_before,
-                .gap_to = ack_next_seq - 1,
-                .message_name = std::string(message.metadata->name),
-                .summary = "EstablishmentAck NextSeqNo indicates missing inbound messages",
-                .cert_log_line = cert_line(message),
-            });
+            // resting orders keep trading while the session is down. The session stays out of Active until
+            // the range is in, whatever begin_recovery reports.
             if (!persist_recovery_state(true)) {
                 return;
             }
-            waiting_for_retransmission = begin_recovery(ack_next_seq);
+            waiting_for_retransmission = true;
+            begin_recovery(ack_next_seq, TwimeSessionEvent{
+                                             .type = TwimeSessionEventType::SequenceGapDetected,
+                                             .template_id = message.header.template_id,
+                                             .gap_from = expected_before,
+                                             .gap_to = ack_next_seq - 1,
+                                             .message_name = std::string(message.metadata->name),
+                                             .summary = "EstablishmentAck NextSeqNo indicates missing inbound messages",
+                                             .cert_log_line = cert_line(message),
+                                         });
         } else {
             sequence_state_.restore_expected_inbound_next(ack_next_seq);
             if (!persist_recovery_state(true)) {
@@ -956,26 +980,24 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
             .cert_log_line = cert_line(message),
         });
 
-        // While a byte-stream recovery is running the peer's NextSeqNo is ahead of the cursor by design; the
-        // check resumes once the backlog and the held-back live messages are in.
-        const bool recovery_in_progress = recovery_target_next_seq_ != 0 || !deferred_live_frames_.empty();
+        // Only an Active session compares the peer's NextSeqNo with its cursor. Before EstablishmentAck the
+        // position is not confirmed; during a recovery the NextSeqNo is ahead by design, and the check resumes
+        // once the backlog and the held-back live messages are in; after the client's Terminate the next session
+        // asks for whatever is missing.
         if (const auto next_seq = field_unsigned(message, "NextSeqNo");
-            next_seq.has_value() && !recovery_in_progress && *next_seq > recovery_target_next_seq_) {
+            next_seq.has_value() && state_ == TwimeSessionState::Active) {
             if (const auto gap = sequence_state_.observe_peer_next_seq(*next_seq)) {
-                transition_to(TwimeSessionState::Recovering, "peer NextSeqNo indicates a gap");
-                append_event(TwimeSessionEvent{
-                    .type = TwimeSessionEventType::SequenceGapDetected,
-                    .state = state_,
-                    .template_id = message.header.template_id,
-                    .gap_from = gap->from_seq_no,
-                    .gap_to = gap->to_seq_no,
-                    .message_name = std::string(message.metadata->name),
-                    .summary = "peer NextSeqNo indicates a gap",
-                    .cert_log_line = cert_line(message),
-                });
                 // The missing range is recorded in both modes, so later live messages wait and the session stays
                 // Recovering until the range is in; in manual mode an operator asks for it.
-                begin_recovery(gap->to_seq_no + 1);
+                begin_recovery(gap->to_seq_no + 1, TwimeSessionEvent{
+                                                       .type = TwimeSessionEventType::SequenceGapDetected,
+                                                       .template_id = message.header.template_id,
+                                                       .gap_from = gap->from_seq_no,
+                                                       .gap_to = gap->to_seq_no,
+                                                       .message_name = std::string(message.metadata->name),
+                                                       .summary = "peer NextSeqNo indicates a gap",
+                                                       .cert_log_line = cert_line(message),
+                                                   });
             }
         }
         break;
@@ -1103,6 +1125,21 @@ bool TwimeSession::validate_retransmission_window(std::uint64_t first_seq_no, st
             .template_id = message.header.template_id,
             .message_name = std::string(message.metadata->name),
             .summary = "Retransmission metadata received without a pending request",
+            .cert_log_line = cert_line(message),
+        });
+        return false;
+    }
+
+    if (pending_retransmission_.metadata_received) {
+        // One request has one Retransmission. A second one is not progress: accepting it would renew the
+        // recovery deadline while no missing message arrives.
+        fault(TwimeSessionEvent{
+            .type = TwimeSessionEventType::RetransmissionProtocolViolation,
+            .template_id = message.header.template_id,
+            .gap_from = pending_retransmission_.requested_from_seq,
+            .gap_to = pending_retransmission_.requested_from_seq + pending_retransmission_.requested_count - 1,
+            .message_name = std::string(message.metadata->name),
+            .summary = "second Retransmission for the same request",
             .cert_log_line = cert_line(message),
         });
         return false;

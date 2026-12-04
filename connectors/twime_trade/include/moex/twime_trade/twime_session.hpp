@@ -230,8 +230,9 @@ class TwimeSession {
     void process_inbound_message(const moex::twime_sbe::DecodedTwimeMessage& message);
     void handle_peer_close(std::string peer_summary);
     // Recovers every inbound message below target_next_seq, one RetransmitRequest of at most the per-request
-    // limit at a time. Returns false if the session faulted.
-    bool begin_recovery(std::uint64_t target_next_seq);
+    // limit at a time. The range is recorded before Recovering is announced with gap_event, so a listener that
+    // asks for messages from inside that announcement is held to the range. Returns false if the session faulted.
+    bool begin_recovery(std::uint64_t target_next_seq, TwimeSessionEvent gap_event);
     void request_next_recovery_chunk();
     void complete_retransmission_window();
     [[nodiscard]] bool validate_keepalive_interval(std::uint64_t value);
@@ -309,8 +310,8 @@ class TwimeSession {
     std::uint64_t previous_activity_ms_{0};
     bool recovering_from_dirty_snapshot_{false};
     bool had_recovery_snapshot_{false};
-    // The exchange has confirmed the position on this connection (EstablishmentAck accepted). Until then, saves
-    // keep the saved confirmation time unchanged.
+    // The exchange has confirmed the position on this connection (EstablishmentAck accepted). Until then nothing
+    // is numbered, no range is requested, and saves keep the saved confirmation time unchanged.
     bool position_verified_{false};
     bool recovery_state_saved_{false};
     std::uint64_t recovery_progress_due_ms_{0};

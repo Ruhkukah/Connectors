@@ -888,6 +888,229 @@ void runner_that_never_started_writes_nothing() {
     require(other_writer.save(config.session.session_id, on_disk), "the idle runner must not hold the writer lock");
 }
 
+// A listener that, each time the session announces Recovering, asks for four messages from 11 and then for three,
+// and records which of the two requests went out.
+struct AskOnRecovering final : moex::twime_trade::TwimeApplicationListener {
+    [[nodiscard]] std::size_t requests_sent() const {
+        const auto entries = session->outbound_journal().entries();
+        return static_cast<std::size_t>(std::count_if(entries.begin(), entries.end(), [](const auto& entry) {
+            return entry.message_name == "RetransmitRequest";
+        }));
+    }
+    bool ask(std::uint32_t count) {
+        const auto before = requests_sent();
+        session->apply_command({.type = TwimeSessionCommandType::RequestRetransmit, .from_seq_no = 11, .count = count});
+        return requests_sent() > before;
+    }
+    void on_twime_inbound_message(const moex::twime_sbe::DecodedTwimeMessage& decoded, std::uint64_t sequence_number,
+                                  bool /*retransmitted*/) override {
+        if (decoded.metadata->layer == moex::twime_sbe::TwimeLayer::Application) {
+            application_numbers.push_back(sequence_number);
+        }
+    }
+    void on_twime_session_state_changed(TwimeSessionState state) override {
+        if (state == TwimeSessionState::Recovering) {
+            const bool four_sent = ask(4);
+            const bool three_sent = ask(3);
+            attempts.emplace_back(four_sent, three_sent);
+        }
+    }
+
+    TwimeSession* session{nullptr};
+    std::vector<std::uint64_t> application_numbers;
+    std::vector<std::pair<bool, bool>> attempts;
+};
+
+void requests_from_the_recovering_call_stay_within_the_range() {
+    // Fourth review, finding 1: the missing range is recorded before Recovering is announced, so a listener that
+    // asks for messages from that call is held to the range. Before EstablishmentAck nothing may be asked for.
+    using Attempts = std::vector<std::pair<bool, bool>>;
+    for (const bool automatic : {false, true}) {
+        // A heartbeat shows messages 11 to 13 missing.
+        TwimeSessionConfig config;
+        config.session_id = "review_recovering_call";
+        config.auto_request_retransmit_on_gap = automatic;
+        TwimeFakeTransport transport;
+        TwimeInMemoryRecoveryStateStore store;
+        TwimeSessionClock clock(1'715'000'000);
+        TwimeSession session(config, transport, store, clock);
+        AskOnRecovering listener;
+        listener.session = &session;
+        session.set_application_listener(&listener);
+        session.apply_command({TwimeSessionCommandType::Connect});
+        script_message(transport, ack(11));
+        session.poll_transport();
+        script_message(transport, message("Sequence", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(14)}}));
+        session.poll_transport();
+        require(listener.attempts == Attempts{{false, true}}, "a request beyond the range is refused, the range sent");
+        require(listener.requests_sent() == 1, "and nothing else is asked for, in either mode");
+
+        // Message 14 arrives live before the exchange starts on the request.
+        script_message(transport, moex::twime_trade::test::make_request("NewOrderSingleResponse"));
+        script_message(transport, moex::twime_trade::test::make_retransmission_reply(session));
+        for (int index = 0; index < 3; ++index) {
+            script_message(transport, moex::twime_trade::test::make_request("NewOrderSingleResponse"));
+        }
+        session.poll_transport();
+        require_state(session.state(), TwimeSessionState::Active, "Active once the range is in");
+        require(listener.application_numbers == std::vector<std::uint64_t>({11, 12, 13, 14}),
+                "every message is handed on once, under its own number");
+        require(session.sequence_state().next_expected_inbound_seq() == 15, "the cursor follows the last message");
+    }
+    {
+        // A dirty restart is Recovering before EstablishmentAck, and Recovering again when the acknowledgement
+        // shows messages 11 to 13 missing.
+        TwimeSessionConfig config;
+        config.session_id = "review_recovering_call_at_ack";
+        config.auto_request_retransmit_on_gap = false;
+        TwimeFakeTransport transport;
+        TwimeInMemoryRecoveryStateStore store;
+        store.save(config.session_id, TwimeRecoveryState{.next_outbound_seq = 1,
+                                                         .next_expected_inbound_seq = 11,
+                                                         .last_clean_shutdown = false,
+                                                         .last_activity_ms = 1'715'000'000});
+        TwimeSessionClock clock(1'715'000'000 + 60'000);
+        TwimeSession session(config, transport, store, clock);
+        AskOnRecovering listener;
+        listener.session = &session;
+        session.set_application_listener(&listener);
+        session.apply_command({TwimeSessionCommandType::Connect});
+        require(listener.attempts == Attempts{{false, false}}, "before EstablishmentAck nothing may be asked for");
+        script_message(transport, ack(14));
+        session.poll_transport();
+        require(listener.attempts == Attempts({{false, false}, {false, true}}),
+                "after it, only the missing range may be");
+        require(listener.requests_sent() == 1, "one request in all");
+        script_message(transport, moex::twime_trade::test::make_retransmission_reply(session));
+        for (int index = 0; index < 3; ++index) {
+            script_message(transport, moex::twime_trade::test::make_request("NewOrderSingleResponse"));
+        }
+        session.poll_transport();
+        require_state(session.state(), TwimeSessionState::Active, "Active once the range is in");
+        require(listener.application_numbers == std::vector<std::uint64_t>({11, 12, 13}), "the recovered messages");
+    }
+}
+
+void second_retransmission_header_faults() {
+    // Fourth review, finding 2: one request has one Retransmission. Repeating it is not progress and must not keep
+    // a recovery waiting.
+    TwimeSessionConfig config;
+    config.session_id = "review_repeated_header";
+    TwimeFakeTransport transport;
+    TwimeInMemoryRecoveryStateStore store;
+    TwimeSessionClock clock(1'715'000'000);
+    TwimeSession session(config, transport, store, clock);
+    session.apply_command({TwimeSessionCommandType::Connect});
+    script_message(transport, ack(11));
+    session.poll_transport();
+    script_message(transport, message("Sequence", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(14)}}));
+    session.poll_transport();
+    const auto header = moex::twime_trade::test::make_retransmission_reply(session);
+    script_message(transport, header);
+    session.poll_transport();
+    require_state(session.state(), TwimeSessionState::Recovering, "the first Retransmission is accepted");
+
+    clock.advance(20'000);
+    script_message(transport, header);
+    session.poll_transport();
+    require_state(session.state(), TwimeSessionState::Faulted, "a second one for the same request must stop");
+    const auto events = session.drain_events();
+    const auto* violation = find_last_event(events, TwimeSessionEventType::RetransmissionProtocolViolation);
+    require(violation != nullptr && violation->gap_from == 11 && violation->gap_to == 13, "naming the request");
+    require(store.load(config.session_id)->next_expected_inbound_seq == 11, "the saved position still starts there");
+}
+
+void nothing_is_numbered_before_establishment() {
+    // Fourth review, finding 3: before EstablishmentAck a numbered message cannot be numbered. The session stops
+    // without handing it on or saving anything, and a heartbeat's NextSeqNo starts no recovery.
+    constexpr std::uint64_t previous_confirmation = 1'715'000'000;
+    TwimeSessionConfig config;
+    config.session_id = "review_before_establishment";
+    TwimeInMemoryRecoveryStateStore store;
+    store.save(config.session_id, TwimeRecoveryState{.next_outbound_seq = 1,
+                                                     .next_expected_inbound_seq = 11,
+                                                     .last_activity_ms = previous_confirmation});
+    TwimeSessionClock clock(1'740'000'000); // a Moscow-night reset window has passed since the confirmation
+    {
+        TwimeFakeTransport transport;
+        TwimeSession session(config, transport, store, clock);
+        Recorder recorder;
+        session.set_application_listener(&recorder);
+        session.apply_command({TwimeSessionCommandType::Connect});
+        script_message(transport, moex::twime_trade::test::make_request("NewOrderSingleResponse"));
+        session.poll_transport();
+        require_state(session.state(), TwimeSessionState::Faulted, "a numbered message before the ack must stop");
+        require(recorder.application_numbers.empty(), "it must not be handed on");
+        const auto saved = *store.load(config.session_id);
+        require(saved.next_expected_inbound_seq == 11 && saved.last_activity_ms == previous_confirmation,
+                "neither the position nor its confirmation time may move");
+    }
+    {
+        // So the next session still sees the gap across the reset window, and stops for reconciliation.
+        clock.advance(2'000);
+        TwimeFakeTransport transport;
+        TwimeSession session(config, transport, store, clock);
+        session.apply_command({TwimeSessionCommandType::Connect});
+        script_message(transport, ack(15));
+        session.poll_transport();
+        require_state(session.state(), TwimeSessionState::Faulted, "the ambiguous gap must stop the session");
+        require(store.load(config.session_id)->reconciliation_required, "and be saved as a stop");
+        for (const auto& frame : transport.outbound_frames()) {
+            require(moex::twime_trade::test::decode_bytes(frame.bytes).metadata->name != "RetransmitRequest",
+                    "the range must not be requested");
+        }
+    }
+    {
+        TwimeSessionConfig fresh;
+        fresh.session_id = "review_heartbeat_before_establishment";
+        TwimeInMemoryRecoveryStateStore fresh_store;
+        fresh_store.save(fresh.session_id, TwimeRecoveryState{.next_outbound_seq = 1,
+                                                              .next_expected_inbound_seq = 11,
+                                                              .last_activity_ms = clock.now_ms()});
+        TwimeFakeTransport transport;
+        TwimeSession session(fresh, transport, fresh_store, clock);
+        session.apply_command({TwimeSessionCommandType::Connect});
+        script_message(transport, message("Sequence", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(14)}}));
+        session.poll_transport();
+        require_state(session.state(), TwimeSessionState::Establishing, "a heartbeat before the ack starts nothing");
+        script_message(transport, ack(11));
+        session.poll_transport();
+        require_state(session.state(), TwimeSessionState::Active, "the ack decides where the session stands");
+        for (const auto& frame : transport.outbound_frames()) {
+            require(moex::twime_trade::test::decode_bytes(frame.bytes).metadata->name != "RetransmitRequest",
+                    "nothing may be requested");
+        }
+    }
+}
+
+void stalled_re_request_reports_what_is_outstanding() {
+    // Fourth review, finding 5: a stalled operator re-request of processed messages reports its own range.
+    for (const std::uint64_t replayed : {0, 1}) {
+        TwimeSessionConfig config;
+        config.session_id = "review_stalled_re_request";
+        TwimeFakeTransport transport;
+        TwimeInMemoryRecoveryStateStore store;
+        TwimeSessionClock clock(1'715'000'000);
+        TwimeSession session(config, transport, store, clock);
+        session.apply_command({TwimeSessionCommandType::Connect});
+        script_message(transport, ack(11));
+        session.poll_transport();
+        session.apply_command({.type = TwimeSessionCommandType::RequestRetransmit, .from_seq_no = 5, .count = 2});
+        if (replayed != 0) {
+            script_message(transport, moex::twime_trade::test::make_retransmission_reply(session));
+            script_message(transport, moex::twime_trade::test::make_request("NewOrderSingleResponse"));
+            session.poll_transport();
+        }
+        clock.advance(30'001);
+        session.on_timer_tick();
+        require_state(session.state(), TwimeSessionState::Faulted, "a re-request left unanswered must stop");
+        const auto events = session.drain_events();
+        const auto* stalled = find_last_event(events, TwimeSessionEventType::RecoveryStalled);
+        require(stalled != nullptr && stalled->gap_from == 5 + replayed && stalled->gap_to == 6,
+                "the range reported is the part of the re-request still outstanding");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -913,6 +1136,10 @@ int main() {
         local_sends_do_not_move_the_confirmation_time();
         stalled_recovery_faults();
         runner_that_never_started_writes_nothing();
+        requests_from_the_recovering_call_stay_within_the_range();
+        second_retransmission_header_faults();
+        nothing_is_numbered_before_establishment();
+        stalled_re_request_reports_what_is_outstanding();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

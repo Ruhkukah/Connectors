@@ -3,7 +3,9 @@
 
 #include "twime_session_tcp_test_support.hpp"
 
+#include <chrono>
 #include <iostream>
+#include <thread>
 
 int main() {
     try {
@@ -41,13 +43,19 @@ int main() {
         });
 
         server.close_client();
+        // The close reaches the client through the kernel, which can take longer than a burst of polls under
+        // load; wait for it by time, polling every millisecond.
         bool saw_clean_close = false;
-        for (int attempt = 0; attempt < 128 && !saw_clean_close; ++attempt) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!saw_clean_close && std::chrono::steady_clock::now() < deadline) {
             session.poll_transport();
             const auto events = session.drain_events();
             saw_clean_close =
                 moex::twime_trade::test::find_last_event(
                     events, moex::twime_trade::TwimeSessionEventType::PeerClosedCleanAfterTerminateResponse) != nullptr;
+            if (!saw_clean_close) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
         moex::twime_sbe::test::require(saw_clean_close, "TCP terminate flow did not emit clean peer close event");
     } catch (const std::exception& error) {

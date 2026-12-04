@@ -78,11 +78,11 @@ Section numbers below refer to the TWIME specification of 3 April 2026
   is reported as `OrderRelisted` (section 4.2.8). A new `OrderID` for the same
   `ClOrdID` that is not for a later trading session is reported as unmatched
   and changes nothing.
-- An acceptance or replace confirmation for an order already known changes
-  nothing that has happened since: fills stay, the remaining quantity from the
-  latest fill stays, and nothing is published again (`repeated_responses`).
-  An order that a fill created before its acceptance is still linked as a
-  relisting when its first acceptance arrives.
+- An acceptance or replace confirmation never undoes what has happened since:
+  fills stay, and so does the remaining quantity from the latest fill. One
+  seen before for the same `OrderID` is a repeat, and nothing is published
+  again (`repeated_responses`). The first one for an order that a fill created
+  is not a repeat: it is published, and links a relisting or a replacement.
 - Technical leg reports are de-duplicated by their own trade id, also for an
   order not seen yet, and never change the order's quantities.
 - `OrderMassCancelRequest` sends `ClOrdLinkID` 0 when no link filter is wanted;
@@ -107,9 +107,9 @@ Section numbers below refer to the TWIME specification of 3 April 2026
   message, so the session counts.
 - `Retransmission.NextSeqNo` is the number of the first retransmitted message,
   and `RequestTimestamp` echoes the request's `Timestamp` (section 3.1.6). A
-  reply that does not match the outstanding request faults the session. Only
-  one request is outstanding at a time; an operator request while another runs
-  is refused.
+  reply that does not match the outstanding request faults the session, and
+  so does a second `Retransmission` for the same request. Only one request is
+  outstanding at a time; an operator request while another runs is refused.
 - A missed range is requested in rounds of at most the per-request limit (10,
   or 1000 in full-recovery mode) until it is complete. A range above
   `max_recovery_backlog_messages` (default 10000) faults instead.
@@ -117,10 +117,20 @@ Section numbers below refer to the TWIME specification of 3 April 2026
   session stays `Recovering`, orders wait, and later live messages are held
   back. An operator asks for the range; a request must start at the next
   missing message and stay within the missing range, otherwise it is refused.
+  The range is recorded before `Recovering` is announced, so this holds for a
+  listener that asks from inside that announcement too.
 - A recovery that makes no progress (no request answered, no missing message
   received) for `recovery_progress_timeout_ms` (default 30 s; zero disables)
-  faults with `RecoveryStalled` and the missing range, even while heartbeats
-  keep arriving. The next session asks again from the saved position.
+  faults with `RecoveryStalled`, even while heartbeats keep arriving. The event
+  gives what is still outstanding: the missing messages, or the rest of an
+  operator's re-request of messages already processed. The next session asks
+  again from the saved position.
+- Nothing is numbered before `EstablishmentAck`. An application message before
+  it faults the session without being handed on or saved, so the saved
+  position and its confirmation time stay as they were, and an operator
+  request is refused. Only an `Active` session compares a heartbeat's
+  `NextSeqNo` with its position: not before the acknowledgement, not during a
+  recovery, and not after the client's `Terminate`.
 - Exactly the `Count` messages after a `Retransmission` belong to the
   requested range; the exchange holds new messages until the request is done
   (section 3.2.4). Live messages that arrive before processing starts are held
@@ -186,6 +196,9 @@ Section numbers below refer to the TWIME specification of 3 April 2026
   cannot write it back over a newer one. It has to load again.
 - A file a person has moved away after it was found unreadable no longer blocks
   saves.
+- Writes go through a temporary file and a rename; a failed write or rename is
+  reported and the temporary file removed. There is no `fsync`, so a crash of
+  the process cannot leave a truncated file but a power loss can.
 - The writer keeps using what it has in memory: a file edited or removed while
   a writer runs is not noticed, and the writer's next save replaces it. Change
   saved state only with every writer for the folder stopped, and never remove
@@ -193,8 +206,20 @@ Section numbers below refer to the TWIME specification of 3 April 2026
 
 ## Clearing a reconciliation stop
 
-A session that stopped with `MessageCounterResetAmbiguous` or
-`RecoveryStateUnusable` does not connect again on its own. To clear it:
+Two stops are saved, and every later connect, in this process or a new one,
+stops before connecting until a person acts:
+
+- `MessageCounterResetAmbiguous`: messages were missing across a possible
+  counter reset, and `reconciliation_required` is saved.
+- `RecoveryStateUnusable` at connect: the saved state cannot be read, or holds
+  an impossible position.
+
+`RecoveryStateUnusable` from a failed save is different. A disk error, or
+another store holding the writer lock or having moved the state on, leaves the
+saved state as it was; the automatic reconnect tries again and succeeds once
+the cause is gone. The event's summary tells the two apart.
+
+To clear a saved stop:
 
 1. Stop the runner, its automatic reconnect, and every other writer of the
    state folder.
@@ -207,13 +232,14 @@ A session that stopped with `MessageCounterResetAmbiguous` or
    the file. Removing it makes the next session start at whatever number the
    exchange acknowledges, skipping any messages before it; do that only as a
    deliberate fresh start after step 3.
-5. Restart, and check that a fresh process reads the expected state.
+5. Before starting the runner, read the result back from a separate process
+   that only loads (a new `TwimeFileSessionPersistenceStore` on the folder;
+   loading takes no lock). Check that it holds the intended position, no stop,
+   and is not untrusted, or that nothing is found after a removal. Only then
+   start the runner.
 
 An offline tool that does steps 2 and 4 under the writer lock is not part of
 this change.
-- Writes go through a temporary file and a rename; a failed write or rename is
-  reported and the temporary file removed. There is no `fsync`, so a crash of
-  the process cannot leave a truncated file but a power loss can.
 
 ## Liveness and clock
 
@@ -306,6 +332,25 @@ the same two test files:
 - a runner that never started could write health figures and take the lock;
 - a repeated leg report for an order not seen yet was published twice.
 
+The fourth review, of 97712db7, reported five more, all fixed with cases in
+the same two test files:
+
+- a listener that asked for messages when told of `Recovering` was not held to
+  the missing range, so a message could be handed on twice and the position
+  move past it;
+- a repeated `Retransmission` kept a stalled recovery waiting;
+- an application message before `EstablishmentAck` was numbered and saved,
+  which could make an old gap look recent; a heartbeat before it could start a
+  recovery;
+- the first confirmation of a replacement made by someone else was counted as
+  a repeat when a fill had come first;
+- a stalled re-request of processed messages reported an impossible range.
+
+It also corrected the procedure for clearing a stop. Two loopback tests polled
+in tight bursts and failed under parallel load (the terminate flow in about a
+third of runs, twelve at a time, before this change as well); they now wait by
+time.
+
 ## Deliberately deferred
 
 These were not done because they need a design change, and none affects
@@ -325,8 +370,9 @@ correctness:
   persisted. The caller must supply a start value above every `ClOrdID` the
   login has used in the trading session, and for the lifetime of any
   multi-day order (section 4.2.10).
-- Request and order records are kept for the life of the object, and are lost
-  when the process ends.
+- Request and order records, and the trade ids kept per order to spot
+  repeats, are kept for the life of the object and lost when the process
+  ends. A retention policy waits for supported lifetime limits.
 - An open order whose trading session is unknown is not removed by `EmptyBook`.
   Every order response carries `TradingSessionID`, so this needs a response
   without one.

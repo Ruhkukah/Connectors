@@ -459,6 +459,34 @@ void repeated_leg_reports_of_unseen_orders_are_ignored() {
     require(fx.flow.find_order(903) == nullptr, "a leg report alone must not create an order");
 }
 
+void first_unsolicited_replace_after_a_fill_is_published() {
+    // Fourth review, finding 4: a fill that arrives before the first confirmation of a replacement made by someone
+    // else does not turn that confirmation into a repeat.
+    OrderFlowFixture fx;
+    fx.accept_new_order(700);
+    fx.inject(execution(701, 1, 4, 960));
+    static_cast<void>(fx.flow.drain_events());
+    const auto confirmation =
+        make_message("OrderReplaceResponse", {{"ClOrdID", TwimeFieldValue::unsigned_integer(kNullClOrdId)},
+                                              {"PrevOrderID", TwimeFieldValue::signed_integer(700)},
+                                              {"OrderID", TwimeFieldValue::signed_integer(701)},
+                                              {"OrderQty", TwimeFieldValue::unsigned_integer(5)}});
+    fx.inject(confirmation);
+    const auto events = fx.flow.drain_events();
+    require(has_event(events, TwimeOrderFlowEventType::OrderReplaced) &&
+                has_event(events, TwimeOrderFlowEventType::UnsolicitedUpdate),
+            "the first confirmation is published as a replacement made by someone else");
+    require(fx.flow.counters().repeated_responses == 0, "it is not a repeat");
+    const auto* order = fx.flow.find_order(701);
+    require(order->prev_order_id == 700 && order->filled_qty == 1 && order->leaves_qty == 4,
+            "the link is recorded and the fill's balance kept");
+    require(fx.flow.find_order(700)->state == TwimeTrackedOrderState::Replaced, "the old order is replaced");
+
+    fx.inject(confirmation);
+    require(fx.flow.counters().repeated_responses == 1, "the same confirmation again is a repeat");
+    require(!has_event(fx.flow.drain_events(), TwimeOrderFlowEventType::OrderReplaced), "and is not published again");
+}
+
 } // namespace
 
 int main() {
@@ -480,6 +508,7 @@ int main() {
         repeated_leg_reports_are_ignored();
         fill_before_relisting_still_links();
         repeated_leg_reports_of_unseen_orders_are_ignored();
+        first_unsolicited_replace_after_a_fill_is_published();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

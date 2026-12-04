@@ -836,6 +836,10 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         const auto prev_order_id = signed_or_zero(message, "PrevOrderID");
         const auto order_qty = static_cast<std::uint32_t>(unsigned_or_zero(message, "OrderQty"));
         const auto price = decimal_or_zero(message, "Price");
+        // As for acceptances: a confirmation seen before for this OrderID is a repeat, but a record a fill created
+        // first has not had its confirmation yet.
+        const auto existing = orders_.find(order_id);
+        const bool confirmation_seen_before = existing != orders_.end() && existing->second.acceptance_seen;
         bool claimed = false;
         if (auto* record = claim_request(cl_ord_id, TwimeOrderRequestKind::Replace)) {
             record->result_order_id = order_id;
@@ -911,7 +915,7 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         }
         order.acceptance_seen = true;
         order.last_inbound_sequence_number = sequence_number;
-        if (!claimed && !inserted) {
+        if (!claimed && confirmation_seen_before) {
             ++counters_.repeated_responses;
             return;
         }
