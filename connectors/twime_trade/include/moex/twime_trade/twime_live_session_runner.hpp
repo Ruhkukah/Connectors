@@ -63,7 +63,12 @@ class TwimeLiveSessionRunner {
     [[nodiscard]] const std::vector<std::string>& operator_log_lines() const noexcept;
     [[nodiscard]] const std::vector<std::string>& cert_log_lines() const noexcept;
     [[nodiscard]] const TwimeSession& session() const noexcept;
-    [[nodiscard]] bool ready_for_application_order_flow() const noexcept;
+    // True while the session is Active and order sending is armed for TEST
+    // (TwimeManualOperatorGate::validate_test_order_send). False by default.
+    [[nodiscard]] bool ready_for_application_order_flow() const;
+    // The session for an application layer (TwimeOrderFlow) to attach to and send through, or null unless order
+    // sending is armed for TEST. The runner keeps driving the session.
+    [[nodiscard]] TwimeSession* order_entry_session();
     [[nodiscard]] bool establish_deadline_expired() const noexcept;
 
   private:

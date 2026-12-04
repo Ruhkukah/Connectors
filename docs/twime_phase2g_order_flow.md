@@ -25,8 +25,9 @@ Section numbers below refer to the TWIME specification of 3 April 2026
 
 ## Non-goals
 
-- any external send: nothing in this phase is wired to the live session
-  runner, `ConnectorHost`, the C ABI, or AlorEngine
+- any external send other than the one-order live check below: nothing else
+  in this phase is wired to the live session runner, `ConnectorHost`, the C
+  ABI, or AlorEngine
 - iceberg orders, `OrderMassCancelByBFLimitRequest`
 - the full recovery service connection (section 3.2.6); `FullRecoveryService`
   only raises the per-request limit
@@ -282,6 +283,20 @@ this change.
 - Every enum and set name in the schema fits the field value type (the longest
   has 27 characters).
 
+## Live order check
+
+`TwimeLiveOrderCheck` (`twime_live_order_check.hpp`) is the one path from the
+order flow to a live session. On a TEST session it places one day order for
+one lot, cancels it once the exchange accepts it, and ends the session.
+`TwimeLiveSessionRunner::order_entry_session` hands out the session only when
+`TwimeManualOperatorGate::validate_test_order_send` passes:
+
+- the environment is TEST and nothing is armed for production
+- an external endpoint has the network and session arms
+- `test_order_send_armed` is set, which a loopback endpoint needs as well
+
+The operator runbook has the command and the list of outcomes.
+
 ## Assumptions still to confirm on the TEST system
 
 - The technical leg reports of a multileg fill carry `Flags` bit 27, or follow
@@ -388,3 +403,10 @@ build/apps/moex_twime_cert_runner --scenario-id twime_order_replace --output-dir
 
 `twime_review_session_test` and `twime_order_flow_review_test` hold one case
 per review finding.
+
+`twime_live_order_check_test` runs the live order check over TCP against a
+local fake exchange. It covers acceptance and cancel, a rejected order, an
+unanswered order, a complete fill, a lost connection, and the refusals (no
+arm, more than one lot, not a day order, no `ClOrdID`). The
+`twime_cert_runner_order_*` tests check the runner's arms and order fields
+with `--validate-only`.

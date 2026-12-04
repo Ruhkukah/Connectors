@@ -19,6 +19,10 @@ class TwimeManualOperatorGate {
                                                                     const transport::TwimeRuntimeArmState& arm_state);
     static TwimeManualOperatorGateResult validate_session_start(const transport::TwimeTcpConfig& config,
                                                                 const transport::TwimeRuntimeArmState& arm_state);
+    // Orders go only to a TEST session, and only with their own arm on top of the session's. Unlike the gates
+    // above, a loopback endpoint needs the arm too.
+    static TwimeManualOperatorGateResult validate_test_order_send(const transport::TwimeTcpConfig& config,
+                                                                  const transport::TwimeRuntimeArmState& arm_state);
 };
 
 } // namespace moex::twime_trade

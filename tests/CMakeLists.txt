@@ -135,7 +135,8 @@ moex_add_twime_case_runner(twime_endpoint_gate_tests tests/twime_trade
 moex_add_twime_case_runner(twime_live_runner_tests tests/twime_trade
     twime_session_health_test twime_session_persistence_test twime_live_session_runner_test
     twime_live_session_reject_test twime_live_session_establish_timeout_test
-    twime_live_session_reconnect_disabled_test twime_live_session_reconnect_enabled_test)
+    twime_live_session_reconnect_disabled_test twime_live_session_reconnect_enabled_test
+    twime_live_order_check_test)
 
 add_custom_target(twime_codegen_check
     COMMAND "${MOEX_TOOLS_BUILD_DIR}/twime_codegen"
@@ -320,6 +321,49 @@ add_test(
         --armed-test-network
         --armed-test-session)
 set_tests_properties(twime_cert_runner_requires_credentials_for_live_external_endpoint PROPERTIES WILL_FAIL TRUE)
+
+# The live order check: validate-only runs on a loopback endpoint, so nothing is sent anywhere.
+set(MOEX_TWIME_ORDER_CHECK_ARGS
+    --profile-id twime_order_check_cli
+    --endpoint-host 127.0.0.1
+    --endpoint-port 9
+    --scenario-id twime_live_test_order_place_cancel
+    --order-security-id 347990
+    --order-side buy
+    --order-price 101.5
+    --order-account TST0001
+    --validate-only)
+add_test(
+    NAME twime_cert_runner_order_check_requires_order_arm
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_CHECK_ARGS}
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-check-unarmed")
+set_tests_properties(twime_cert_runner_order_check_requires_order_arm PROPERTIES WILL_FAIL TRUE)
+add_test(
+    NAME twime_cert_runner_order_check_validates_plan
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_CHECK_ARGS}
+        --armed-test-order-send
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-check-armed")
+add_test(
+    NAME twime_cert_runner_order_check_refuses_bad_price
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_CHECK_ARGS}
+        --armed-test-order-send
+        --order-price 101.123456
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-check-bad-price")
+set_tests_properties(twime_cert_runner_order_check_refuses_bad_price PROPERTIES WILL_FAIL TRUE)
+add_test(
+    NAME twime_cert_runner_order_flags_need_order_scenario
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        --profile-id twime_order_flags_cli
+        --endpoint-host 127.0.0.1
+        --endpoint-port 9
+        --scenario-id twime_live_test_session_establish
+        --armed-test-order-send
+        --validate-only
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-flags-session")
+set_tests_properties(twime_cert_runner_order_flags_need_order_scenario PROPERTIES WILL_FAIL TRUE)
 
 add_test(
     NAME spec_indexer_local_fixture

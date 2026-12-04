@@ -204,8 +204,16 @@ const TwimeSession& TwimeLiveSessionRunner::session() const noexcept {
     return session_;
 }
 
-bool TwimeLiveSessionRunner::ready_for_application_order_flow() const noexcept {
-    return false;
+bool TwimeLiveSessionRunner::ready_for_application_order_flow() const {
+    return session_.state() == TwimeSessionState::Active &&
+           TwimeManualOperatorGate::validate_test_order_send(config_.tcp, config_.tcp.runtime_arm_state).allowed;
+}
+
+TwimeSession* TwimeLiveSessionRunner::order_entry_session() {
+    if (!TwimeManualOperatorGate::validate_test_order_send(config_.tcp, config_.tcp.runtime_arm_state).allowed) {
+        return nullptr;
+    }
+    return &session_;
 }
 
 bool TwimeLiveSessionRunner::establish_deadline_expired() const noexcept {
