@@ -23,6 +23,7 @@ int main() {
     packet("spectra_unknown_delete", fast_test::orders_log(2, {{2, '0', 100, 42, 2}}));
     packet("asts_book",
            asts_test::orders(10, {{0, '0', "A", "USD", 1, asts_test::Dec{91, 0}, asts_test::Dec{2, 0}, "CETS"}}));
+    packet("asts_idle", asts_test::heartbeat(10)); // an incremental feed with nothing to apply
     for (unsigned i = 0; i < 3; ++i) {
         packet("asts_cycle",
                asts_test::order_snapshot(1, "USD", "CETS", 1, {{'0', "A", {91, 0}, {2, 0}}}, true, true, 10));
