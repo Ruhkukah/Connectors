@@ -313,8 +313,10 @@ What the TEST system showed on 4 December 2026 (T+1, futures):
   that carries that order's own `ClOrdID` and the `MassCancel` flag, then one
   `OrderMassCancelResponse` with the count.
 - A trade answers `NewOrderSingleResponse` and then `ExecutionSingleReport`
-  with the same timestamp; the response to an IOC that finds nothing to trade
-  against is not yet seen.
+  with the same timestamp.
+- An IOC that finds nothing to trade against answers `NewOrderSingleResponse`
+  and then, with the same timestamp, an `OrderCancelResponse` that carries the
+  order's own `ClOrdID`, the `IOC` flag and the whole quantity.
 
 ## Assumptions still to confirm on the TEST system
 
