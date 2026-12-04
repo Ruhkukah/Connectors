@@ -75,6 +75,7 @@ for exe, opts, traffic in [(spectra, ["--security-id", "42", "--depth", "20"], s
     assert result["stop_reason"] == "deadline" and time.time() >= deadline, output
     assert status == 0 and result["verdict"] == "PASS" and result["first_sync_ms"] is not None, output
     assert result["final_sync_ms"] > 0 and result["snapshot_packets"] >= 0, output
+    assert result["book_synced_ms"] is not None and result["book_synced_ms"] <= result["first_sync_ms"], output
     if exe == spectra:
         assert "42 synced bid 0.00000" in output and result["applied"] == 41, output
     else:
@@ -82,6 +83,7 @@ for exe, opts, traffic in [(spectra, ["--security-id", "42", "--depth", "20"], s
     status, result, output = run(exe, opts, [])
     assert result["stop_reason"] == "seconds", output
     assert status and result["verdict"] == "FAIL" and result["first_sync_ms"] is None, output
+    assert result["book_synced_ms"] is None, output
     status, result, output = run(exe, opts, [], deadline=int(time.time()) + 10, terminate_at="early")
     assert status and result["stop_reason"] == "signal", output
     status, result, output = run(exe, opts, [], deadline=int(time.time()) + 2, terminate_at="deadline")

@@ -111,12 +111,33 @@ void first_sync_needs_publication() {
     REQUIRE(*f.receipt.first_sync_ms() == 2015);
 }
 
+// A quiet feed: the book is whole long before the first update is applied. The receipt
+// records both moments, and the book time is not moved by later losses.
+void quiet_feed_reports_book_sync() {
+    Fixture f;
+    REQUIRE(f.step(34, false));
+    REQUIRE(f.receipt.book_synced_ms() && *f.receipt.book_synced_ms() == 34);
+    REQUIRE(!f.receipt.first_sync_ms() && !f.receipt.synced_since());
+    REQUIRE(f.step(2000, false));
+    REQUIRE(f.step(5, true));
+    REQUIRE(*f.receipt.first_sync_ms() == 2039 && *f.receipt.book_synced_ms() == 34);
+    f.stream.unsynced_count = 1;
+    REQUIRE(f.step(1, true));
+    f.stream.unsynced_count = 0;
+    REQUIRE(f.step(1, true));
+    REQUIRE(*f.receipt.book_synced_ms() == 34);
+}
+
 // No instruments is never synced.
 void empty_stream_is_not_synced() {
     Fixture f;
     f.stream.instrument_count = 0;
     REQUIRE(f.step(10, true));
-    REQUIRE(!f.receipt.first_sync_ms() && !f.receipt.synced_since());
+    REQUIRE(!f.receipt.first_sync_ms() && !f.receipt.synced_since() && !f.receipt.book_synced_ms());
+    f.stream.instrument_count = 3;
+    f.stream.unsynced_count = 1;
+    REQUIRE(f.step(10, false));
+    REQUIRE(!f.receipt.book_synced_ms());
 }
 
 } // namespace
@@ -127,6 +148,7 @@ int main() {
         long_fragment_keeps_clock();
         lost_sync_restarts_clock();
         first_sync_needs_publication();
+        quiet_feed_reports_book_sync();
         empty_stream_is_not_synced();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
