@@ -342,19 +342,37 @@ TwimePersistentRecoveryStateStore::TwimePersistentRecoveryStateStore(TwimeSessio
 
 std::optional<TwimeRecoveryState> TwimePersistentRecoveryStateStore::load(std::string_view session_id) const {
     const auto snapshot = store_.load(session_id);
-    if (!snapshot.has_value()) {
-        return std::nullopt;
+    std::optional<TwimeRecoveryState> state;
+    if (snapshot.has_value()) {
+        state = snapshot->recovery_state;
     }
-    return snapshot->recovery_state;
+    base_[std::string(session_id)] = state;
+    return state;
 }
 
 bool TwimePersistentRecoveryStateStore::save(std::string_view session_id, const TwimeRecoveryState& state) {
-    auto snapshot = store_.load(session_id).value_or(TwimeSessionPersistenceSnapshot{});
-    if (snapshot.recovery_state.untrusted) {
+    const std::string key(session_id);
+    auto snapshot = store_.load(session_id);
+    if (snapshot.has_value() && snapshot->recovery_state.untrusted) {
         return false;
     }
-    snapshot.recovery_state = state;
-    return store_.save(session_id, snapshot);
+    // The session's state grew from what this adapter last loaded or saved. If the saved position is no longer
+    // that (another writer moved it on, or set or cleared a stop), writing the session's state would undo the
+    // newer one. Health figures saved in between do not count: only the recovery state is compared.
+    std::optional<TwimeRecoveryState> on_disk;
+    if (snapshot.has_value()) {
+        on_disk = snapshot->recovery_state;
+    }
+    if (const auto base = base_.find(key); base != base_.end() && base->second != on_disk) {
+        return false;
+    }
+    auto updated = snapshot.value_or(TwimeSessionPersistenceSnapshot{});
+    updated.recovery_state = state;
+    if (!store_.save(session_id, updated)) {
+        return false;
+    }
+    base_[key] = state;
+    return true;
 }
 
 TwimeSessionPersistenceSnapshot make_twime_session_persistence_snapshot(const TwimeSessionHealthSnapshot& health,

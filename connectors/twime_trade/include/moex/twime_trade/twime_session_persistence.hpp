@@ -78,6 +78,9 @@ class TwimeFileSessionPersistenceStore final : public TwimeSessionPersistenceSto
     mutable std::unordered_map<std::string, TwimeSessionPersistenceSnapshot> cache_;
 };
 
+// The session's view of a TwimeSessionPersistenceStore: it reads and writes only the recovery state and keeps
+// the health figures the runner saved. A save is refused when the saved recovery state is no longer the one
+// this adapter last loaded or saved, so a session cannot write back a position someone else has moved on from.
 class TwimePersistentRecoveryStateStore final : public TwimeRecoveryStateStore {
   public:
     explicit TwimePersistentRecoveryStateStore(TwimeSessionPersistenceStore& store);
@@ -87,6 +90,8 @@ class TwimePersistentRecoveryStateStore final : public TwimeRecoveryStateStore {
 
   private:
     TwimeSessionPersistenceStore& store_;
+    // What the session's state is based on, per session id: the last load or save through this adapter.
+    mutable std::unordered_map<std::string, std::optional<TwimeRecoveryState>> base_;
 };
 
 TwimeSessionPersistenceSnapshot make_twime_session_persistence_snapshot(const TwimeSessionHealthSnapshot& health,

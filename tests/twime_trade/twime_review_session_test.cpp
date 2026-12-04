@@ -15,6 +15,7 @@
 #include <iostream>
 #include <optional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -682,6 +683,210 @@ void active_only_after_held_back_messages_are_delivered() {
             "Active must come after the held-back message was handed on");
 }
 
+void session_cannot_write_back_a_moved_on_position() {
+    // Third review, finding 1: the session's own saves are refused when someone else moved the saved position
+    // on after the session read it, including during a normal Connect.
+    using moex::twime_trade::TwimeFileSessionPersistenceStore;
+    using moex::twime_trade::TwimePersistentRecoveryStateStore;
+    using moex::twime_trade::TwimeSessionPersistenceSnapshot;
+    {
+        const auto root = moex::twime_trade::test::temp_state_dir("twime_review_adapter_handoff");
+        TwimeFileSessionPersistenceStore successor_store(root);
+        TwimePersistentRecoveryStateStore adapter(successor_store);
+        TwimeRecoveryState read_earlier;
+        {
+            TwimeFileSessionPersistenceStore owner(root);
+            TwimeSessionPersistenceSnapshot snapshot;
+            snapshot.recovery_state.next_expected_inbound_seq = 77;
+            require(owner.save("adapter", snapshot), "the owner saves 77");
+            read_earlier = *adapter.load("adapter");
+            snapshot.recovery_state.next_expected_inbound_seq = 90;
+            require(owner.save("adapter", snapshot), "the owner moves on to 90");
+        }
+        require(!adapter.save("adapter", read_earlier), "the session must not write back what it read earlier");
+        require(TwimeFileSessionPersistenceStore(root).load("adapter")->recovery_state.next_expected_inbound_seq == 90,
+                "the newer position must survive");
+    }
+    {
+        // The previous owner's last save lands between the session's read and its first save.
+        struct LateOwner final : moex::twime_trade::TwimeApplicationListener {
+            std::unique_ptr<TwimeFileSessionPersistenceStore> owner;
+            TwimeSessionPersistenceSnapshot snapshot;
+            void on_twime_inbound_message(const moex::twime_sbe::DecodedTwimeMessage&, std::uint64_t, bool) override {}
+            void on_twime_session_state_changed(TwimeSessionState state) override {
+                if (state == TwimeSessionState::Connecting && owner) {
+                    snapshot.recovery_state.next_expected_inbound_seq = 90;
+                    snapshot.recovery_state.reconciliation_required = true;
+                    require(owner->save("overlap", snapshot), "the previous owner's last save");
+                    owner.reset();
+                }
+            }
+        } late_owner;
+        const auto root = moex::twime_trade::test::temp_state_dir("twime_review_connect_handoff");
+        late_owner.owner = std::make_unique<TwimeFileSessionPersistenceStore>(root);
+        late_owner.snapshot.recovery_state.next_expected_inbound_seq = 77;
+        require(late_owner.owner->save("overlap", late_owner.snapshot), "the previous owner saves 77");
+
+        TwimeFileSessionPersistenceStore successor_store(root);
+        TwimePersistentRecoveryStateStore adapter(successor_store);
+        TwimeSessionConfig config;
+        config.session_id = "overlap";
+        TwimeSessionClock clock(1000);
+        TwimeFakeTransport transport;
+        TwimeSession session(config, transport, adapter, clock);
+        session.set_application_listener(&late_owner);
+        session.apply_command({TwimeSessionCommandType::Connect});
+        require_state(session.state(), TwimeSessionState::Faulted, "the session must stop");
+        require(find_last_event(session.drain_events(), TwimeSessionEventType::RecoveryStateUnusable) != nullptr,
+                "because its save was refused");
+        require(transport.outbound_frames().empty(), "Establish must not be sent");
+        const auto on_disk = TwimeFileSessionPersistenceStore(root).load("overlap")->recovery_state;
+        require(on_disk.next_expected_inbound_seq == 90 && on_disk.reconciliation_required,
+                "the newer position and its stop must survive");
+    }
+}
+
+void manual_mode_keeps_recovering_until_the_range_is_in() {
+    // Third review, finding 2: with automatic requests off, a gap keeps the session Recovering and orders
+    // blocked until an operator has recovered the range.
+    TwimeSessionConfig config;
+    config.session_id = "review_manual_gap";
+    config.auto_request_retransmit_on_gap = false;
+    TwimeFakeTransport transport;
+    TwimeInMemoryRecoveryStateStore store;
+    TwimeSessionClock clock(1'715'000'000);
+    TwimeSession session(config, transport, store, clock);
+    Recorder recorder;
+    session.set_application_listener(&recorder);
+    session.apply_command({TwimeSessionCommandType::Connect});
+    script_message(transport, ack(11));
+    session.poll_transport();
+    static_cast<void>(transport.drain_outbound());
+
+    script_message(transport, message("Sequence", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(14)}}));
+    session.poll_transport();
+    require_state(session.state(), TwimeSessionState::Recovering, "a gap must not leave the session Active");
+    require(transport.outbound_frames().empty(), "in manual mode nothing is requested automatically");
+    require(session.send_application_message(moex::twime_trade::test::make_request("NewOrderSingle")).status ==
+                TwimeApplicationSendStatus::SessionNotActive,
+            "orders must wait while messages are missing");
+
+    // A live message arriving meanwhile waits behind the missing range.
+    script_message(transport, moex::twime_trade::test::make_request("NewOrderSingleResponse"));
+    session.poll_transport();
+    require(recorder.application_numbers.empty(), "a live message must wait for the missing range");
+
+    const auto request = [&](std::uint64_t from, std::uint32_t count) {
+        static_cast<void>(session.drain_events());
+        session.apply_command(
+            {.type = TwimeSessionCommandType::RequestRetransmit, .from_seq_no = from, .count = count});
+        return find_last_event(session.drain_events(), TwimeSessionEventType::RetransmitRequestRefused) == nullptr;
+    };
+    require(!request(12, 2), "a request that does not start at the next missing message is refused");
+    require(!request(11, 4), "a request beyond the missing range is refused");
+    require(request(11, 3), "the missing range may be requested");
+
+    script_message(transport, moex::twime_trade::test::make_retransmission_reply(session));
+    for (int index = 0; index < 3; ++index) {
+        script_message(transport, moex::twime_trade::test::make_request("NewOrderSingleResponse"));
+    }
+    session.poll_transport();
+    require_state(session.state(), TwimeSessionState::Active, "Active once the range is in");
+    require(recorder.application_numbers == std::vector<std::uint64_t>({11, 12, 13, 14}),
+            "the recovered messages, then the held-back one");
+}
+
+void local_sends_do_not_move_the_confirmation_time() {
+    // Third review, finding 4: only the exchange confirms which numbering period a position belongs to.
+    constexpr std::uint64_t just_before_window = 1'720'799'999; // 00:59:59.999 Moscow time
+    TwimeSessionConfig config;
+    config.session_id = "review_confirmation_time";
+    TwimeInMemoryRecoveryStateStore store;
+    TwimeSessionClock clock(just_before_window);
+    {
+        TwimeFakeTransport transport;
+        TwimeSession session(config, transport, store, clock);
+        session.apply_command({TwimeSessionCommandType::Connect});
+        script_message(transport, ack(11));
+        session.poll_transport();
+        clock.advance(2);
+        require(session.send_application_message(moex::twime_trade::test::make_request("NewOrderSingle")).status ==
+                    TwimeApplicationSendStatus::Sent,
+                "an order is sent inside the reset window");
+    }
+    require(store.load(config.session_id)->last_activity_ms == just_before_window,
+            "the order must not move the confirmation time");
+
+    clock.advance(4LL * 60 * 60 * 1000);
+    TwimeFakeTransport transport;
+    TwimeSession session(config, transport, store, clock);
+    session.apply_command({TwimeSessionCommandType::Connect});
+    script_message(transport, ack(15));
+    session.poll_transport();
+    require_state(session.state(), TwimeSessionState::Faulted, "the gap after the window must stop the session");
+    require(store.load(config.session_id)->reconciliation_required, "and be saved as a stop");
+    for (const auto& frame : transport.outbound_frames()) {
+        require(moex::twime_trade::test::decode_bytes(frame.bytes).metadata->name != "RetransmitRequest",
+                "the range must not be requested");
+    }
+}
+
+void stalled_recovery_faults() {
+    // Third review, finding 5: heartbeats alone do not keep a recovery that makes no progress alive.
+    TwimeSessionConfig config;
+    config.session_id = "review_stalled_recovery";
+    TwimeFakeTransport transport;
+    TwimeInMemoryRecoveryStateStore store;
+    TwimeSessionClock clock(1'715'000'000);
+    TwimeSession session(config, transport, store, clock);
+    session.apply_command({TwimeSessionCommandType::Connect});
+    script_message(transport, ack(11));
+    session.poll_transport();
+    const auto heartbeat = message("Sequence", {{"NextSeqNo", TwimeFieldValue::unsigned_integer(14)}});
+    script_message(transport, heartbeat);
+    session.poll_transport();
+    require_state(session.state(), TwimeSessionState::Recovering, "the gap starts a recovery");
+
+    for (int second = 1; second <= 30; ++second) {
+        clock.advance(1000);
+        script_message(transport, heartbeat);
+        session.poll_transport();
+        session.on_timer_tick();
+    }
+    require_state(session.state(), TwimeSessionState::Recovering, "30 seconds without progress are still allowed");
+    clock.advance(1);
+    session.on_timer_tick();
+    require_state(session.state(), TwimeSessionState::Faulted, "a recovery without progress must stop");
+    const auto* stalled = find_last_event(session.drain_events(), TwimeSessionEventType::RecoveryStalled);
+    require(stalled != nullptr && stalled->gap_from == 11 && stalled->gap_to == 13, "with the missing range");
+    require(store.load(config.session_id)->next_expected_inbound_seq == 11, "the saved position still starts there");
+}
+
+void runner_that_never_started_writes_nothing() {
+    // Third review, finding 6: a refused call on a runner that never started is read-only and takes no lock.
+    using moex::twime_trade::TwimeFileSessionPersistenceStore;
+    const auto root = moex::twime_trade::test::temp_state_dir("twime_review_idle_runner");
+    moex::twime_trade::TwimeLiveSessionConfig config;
+    config.tcp.endpoint.host = "127.0.0.1";
+    moex::twime_trade::TwimeSessionPersistenceSnapshot earlier_run;
+    earlier_run.recovery_state.next_expected_inbound_seq = 90;
+    earlier_run.reconnect_attempt_count = 9;
+    {
+        TwimeFileSessionPersistenceStore writer(root);
+        require(writer.save(config.session.session_id, earlier_run), "an earlier run's state");
+    }
+    TwimeFileSessionPersistenceStore runner_store(root);
+    TwimeSessionClock clock(1000);
+    moex::twime_trade::TwimeLiveSessionRunner runner(config, runner_store, clock);
+    require(!runner.poll_once().ok, "a poll before start must be refused");
+
+    TwimeFileSessionPersistenceStore other_writer(root);
+    auto on_disk = *other_writer.load(config.session.session_id);
+    require(on_disk.reconnect_attempt_count == 9, "the earlier run's figures must stay");
+    on_disk.reconnect_attempt_count = 10;
+    require(other_writer.save(config.session.session_id, on_disk), "the idle runner must not hold the writer lock");
+}
+
 } // namespace
 
 int main() {
@@ -702,6 +907,11 @@ int main() {
         impossible_positions_are_never_used();
         removed_damaged_file_unblocks_the_same_store();
         active_only_after_held_back_messages_are_delivered();
+        session_cannot_write_back_a_moved_on_position();
+        manual_mode_keeps_recovering_until_the_range_is_in();
+        local_sends_do_not_move_the_confirmation_time();
+        stalled_recovery_faults();
+        runner_that_never_started_writes_nothing();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

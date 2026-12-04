@@ -685,7 +685,10 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         const auto order_id = signed_or_zero(message, "OrderID");
         const auto order_qty = static_cast<std::uint32_t>(unsigned_or_zero(message, "OrderQty"));
         const auto price = decimal_or_zero(message, "Price");
-        const bool order_known = orders_.contains(order_id);
+        // An acceptance seen before for this OrderID is a repeat. A record created by a fill that arrived first is
+        // not: its first acceptance still links it.
+        const auto existing = orders_.find(order_id);
+        const bool acceptance_seen_before = existing != orders_.end() && existing->second.acceptance_seen;
         bool claimed = false;
         std::int64_t relisted_from = 0;
         if (auto* record = claim_request(cl_ord_id, TwimeOrderRequestKind::NewOrder)) {
@@ -693,7 +696,8 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
             close_request(*record, TwimeOrderRequestState::Accepted);
             claimed = true;
         } else if (const auto known = requests_.find(cl_ord_id);
-                   !order_known && known != requests_.end() && known->second.kind == TwimeOrderRequestKind::NewOrder &&
+                   !acceptance_seen_before && known != requests_.end() &&
+                   known->second.kind == TwimeOrderRequestKind::NewOrder &&
                    known->second.state == TwimeOrderRequestState::Accepted && known->second.result_order_id != 0 &&
                    known->second.result_order_id != order_id) {
             // A new OrderID for an accepted ClOrdID is a multi-day order relisted for a later trading session
@@ -736,6 +740,9 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
             if (order.cl_ord_id == 0) {
                 order.cl_ord_id = cl_ord_id;
             }
+            if (order.prev_order_id == 0) {
+                order.prev_order_id = relisted_from;
+            }
             if (order.security_id == 0) {
                 order.security_id = static_cast<std::int32_t>(signed_or_zero(message, "SecurityID"));
             }
@@ -752,6 +759,7 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
                 order.order_qty = order_qty;
             }
         }
+        order.acceptance_seen = true;
         order.last_inbound_sequence_number = sequence_number;
 
         if (relisted_from != 0) {
@@ -760,7 +768,7 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
                 old->second.leaves_qty = 0;
             }
         }
-        if (!claimed && !inserted && relisted_from == 0) {
+        if (!claimed && acceptance_seen_before && relisted_from == 0) {
             // The same acceptance again: nothing has changed, so nothing is published.
             ++counters_.repeated_responses;
             return;
@@ -901,6 +909,7 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
                 order.leaves_qty = order_qty;
             }
         }
+        order.acceptance_seen = true;
         order.last_inbound_sequence_number = sequence_number;
         if (!claimed && !inserted) {
             ++counters_.repeated_responses;
@@ -957,13 +966,14 @@ void TwimeOrderFlow::on_twime_inbound_message(const DecodedTwimeMessage& message
         if (technical_leg) {
             // A multileg fill comes as one ExecutionMultilegReport plus one technical ExecutionSingleReport per
             // leg (specification 4.2.5.4). Only the multileg report changes the order.
-            if (known != orders_.end() && trade_id != 0) {
-                auto& trade_ids = known->second.trade_ids;
-                if (std::find(trade_ids.begin(), trade_ids.end(), trade_id) != trade_ids.end()) {
+            // Leg trade ids are kept apart from the order's own fills, and also for an order not seen yet.
+            if (trade_id != 0) {
+                auto& leg_ids = leg_trade_ids_[order_id];
+                if (std::find(leg_ids.begin(), leg_ids.end(), trade_id) != leg_ids.end()) {
                     ++counters_.duplicate_executions_ignored;
                     return;
                 }
-                trade_ids.push_back(trade_id);
+                leg_ids.push_back(trade_id);
             }
             ++counters_.leg_executions;
             events_.push_back(TwimeOrderFlowEvent{

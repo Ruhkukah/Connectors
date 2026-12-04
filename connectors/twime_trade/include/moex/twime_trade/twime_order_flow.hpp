@@ -190,6 +190,9 @@ struct TwimeTrackedOrder {
     TwimeTrackedOrderState state{TwimeTrackedOrderState::Active};
     // An order on a multileg instrument: its ExecutionSingleReports are technical leg trades.
     bool multileg{false};
+    // An acceptance (or, for a replacement order, its replace confirmation) has been seen. A fill can create the
+    // record earlier.
+    bool acceptance_seen{false};
     // ClOrdID of the cancel or replace currently awaiting a response; zero if none.
     std::uint64_t busy_cl_ord_id{0};
     std::uint64_t last_inbound_sequence_number{0};
@@ -323,6 +326,8 @@ class TwimeOrderFlow final : public TwimeApplicationListener {
     std::unordered_map<std::int64_t, TwimeTrackedOrder> orders_;
     // OrderID -> ClOrdID of the cancel or replace awaiting its outcome, also for orders not seen yet.
     std::unordered_map<std::int64_t, std::uint64_t> busy_targets_;
+    // OrderID -> TrdMatchIDs of technical leg reports already published, also for orders not seen yet.
+    std::unordered_map<std::int64_t, std::vector<std::int64_t>> leg_trade_ids_;
     TwimeOrderFlowCounters counters_{};
     std::vector<TwimeOrderFlowEvent> events_;
 };

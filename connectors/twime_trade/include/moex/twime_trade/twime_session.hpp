@@ -81,9 +81,13 @@ enum class TwimeSessionEventType {
     MessageCounterResetAmbiguous,
     // The saved recovery state cannot be read, or the current one cannot be saved. The session faults.
     RecoveryStateUnusable,
-    // An operator RetransmitRequest was refused because another retransmission is running or the session is
-    // not established.
+    // An operator RetransmitRequest was refused: another retransmission is running, the session is not
+    // established, or messages are missing and the request does not start at the next missing one.
     RetransmitRequestRefused,
+    // Messages are missing, or a requested range is outstanding, and none has arrived within
+    // recovery_progress_timeout_ms although the exchange is still sending. The session faults; the next session
+    // asks again from the saved position.
+    RecoveryStalled,
 };
 
 struct TwimeSessionEvent {
@@ -131,7 +135,12 @@ struct TwimeSessionConfig {
     std::uint32_t max_total_messages_per_window{1024};
     std::uint32_t max_trading_messages_per_window{1024};
     std::uint32_t max_heartbeats_per_second{3};
+    // On a detected gap the missing range is always recorded and later live messages wait. When this is on the
+    // session asks for the range itself; when off an operator asks, starting at the next missing message.
     bool auto_request_retransmit_on_gap{true};
+    // How long a recovery may go without any progress (a request answered, a missing message received) before
+    // the session faults. Zero disables it.
+    std::uint32_t recovery_progress_timeout_ms{30000};
     std::uint64_t initial_recovery_epoch{1};
     TwimeRecoveryMode recovery_mode{TwimeRecoveryMode::NormalSessionRecovery};
 };
@@ -184,6 +193,9 @@ class TwimeSession {
     [[nodiscard]] const std::vector<std::string>& cert_log_lines() const noexcept;
     // The exchange's keepalive interval from EstablishmentAck (the client's own until then).
     [[nodiscard]] std::uint32_t active_keepalive_interval_ms() const noexcept;
+    // Whether this session has saved its recovery state at least once. Until then, nothing else may write the
+    // saved state on its behalf.
+    [[nodiscard]] bool recovery_state_saved() const noexcept;
 
     void set_application_listener(TwimeApplicationListener* listener) noexcept;
     // Sends one client-to-server application-layer message. Only allowed while Active; never faults the session
@@ -240,8 +252,11 @@ class TwimeSession {
     std::vector<std::uint64_t> release_connection(TwimeSessionState new_state);
     void append_event(TwimeSessionEvent event);
     void append_cert_log(const std::string& direction, const std::string& formatted_message);
-    // Saves the recovery state. Faults the session and returns false when the store cannot save it.
-    bool persist_recovery_state();
+    // Saves the recovery state. confirmed_by_exchange moves the saved confirmation time to now; only pass true
+    // when the exchange itself has just confirmed the position. Faults the session and returns false when the
+    // store cannot save it.
+    bool persist_recovery_state(bool confirmed_by_exchange);
+    void note_recovery_progress() noexcept;
 
     bool prepare_outbound(std::size_t size);
     void queue_outbound(std::span<const std::byte> bytes, std::uint64_t application_sequence_number);
@@ -297,6 +312,8 @@ class TwimeSession {
     // The exchange has confirmed the position on this connection (EstablishmentAck accepted). Until then, saves
     // keep the saved confirmation time unchanged.
     bool position_verified_{false};
+    bool recovery_state_saved_{false};
+    std::uint64_t recovery_progress_due_ms_{0};
     // First sequence number that is not part of the range being recovered; zero when no recovery is running.
     std::uint64_t recovery_target_next_seq_{0};
     // Live messages that arrived while older ones were still being recovered.

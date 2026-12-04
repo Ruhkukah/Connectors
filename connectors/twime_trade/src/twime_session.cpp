@@ -242,6 +242,25 @@ void TwimeSession::on_timer_tick() {
         return;
     }
 
+    if (config_.recovery_progress_timeout_ms != 0 &&
+        (recovery_target_next_seq_ != 0 || pending_retransmission_.active) &&
+        clock_.now_ms() > recovery_progress_due_ms_) {
+        // Heartbeats keep arriving, but the missing messages do not. Waiting longer would keep orders blocked (or,
+        // for an operator re-request, the request slot taken) without an end; the next session asks again from
+        // the saved position.
+        const auto cursor = sequence_state_.next_expected_inbound_seq();
+        const auto range_end = recovery_target_next_seq_ != 0 ? recovery_target_next_seq_ - 1
+                                                              : pending_retransmission_.requested_from_seq +
+                                                                    pending_retransmission_.requested_count - 1;
+        fault(TwimeSessionEvent{
+            .type = TwimeSessionEventType::RecoveryStalled,
+            .gap_from = cursor,
+            .gap_to = range_end,
+            .summary = "no progress on missing messages within recovery_progress_timeout_ms",
+        });
+        return;
+    }
+
     const auto silence_limit_ms =
         static_cast<std::uint64_t>(config_.inbound_silence_timeout_intervals) * peer_keepalive_interval_ms_;
     if (silence_limit_ms != 0 && inbound_seen_ && clock_.now_ms() > last_inbound_ms_ + silence_limit_ms) {
@@ -467,7 +486,7 @@ void TwimeSession::connect() {
     recovery_state_.last_clean_shutdown = false;
     recovery_state_.last_establishment_id = clock_.now_ns();
     terminate_response_received_ = false;
-    if (!persist_recovery_state()) {
+    if (!persist_recovery_state(false)) {
         return;
     }
 
@@ -514,14 +533,19 @@ void TwimeSession::send_heartbeat() {
 }
 
 void TwimeSession::request_retransmit_by_command(std::uint64_t from_seq_no, std::uint32_t count) {
-    // One request at a time: a second one would overwrite the window the first reply is checked against.
+    // One request at a time: a second one would overwrite the window the first reply is checked against. While
+    // messages are missing, only the next part of the missing range may be asked for, so that every message
+    // that arrives is numbered as what it is.
+    const auto cursor = sequence_state_.next_expected_inbound_seq();
+    const bool outside_missing_range = recovery_target_next_seq_ != 0 && (from_seq_no != cursor || count == 0 ||
+                                                                          count > recovery_target_next_seq_ - cursor);
     if ((state_ != TwimeSessionState::Active && state_ != TwimeSessionState::Recovering) ||
-        pending_retransmission_.active || recovery_target_next_seq_ != 0) {
+        pending_retransmission_.active || outside_missing_range) {
         append_event(TwimeSessionEvent{
             .type = TwimeSessionEventType::RetransmitRequestRefused,
             .state = state_,
             .gap_from = from_seq_no,
-            .summary = "retransmission already in progress or session not established",
+            .summary = "retransmission in progress, outside the missing range, or session not established",
         });
         return;
     }
@@ -562,6 +586,7 @@ void TwimeSession::send_retransmit_request(std::uint64_t from_seq_no, std::uint3
                                    }),
                      TwimeSessionEventType::RetransmitRequested, "RetransmitRequest sent")) {
         start_pending_retransmission(from_seq_no, count, timestamp_ns);
+        note_recovery_progress();
     }
 }
 
@@ -641,6 +666,7 @@ void TwimeSession::process_inbound_frame(std::vector<std::byte> bytes) {
         const auto observation = sequence_state_.observe_inbound(inbound_sequence_number, true);
         in_order = observation.accepted;
         if (retransmitted) {
+            note_recovery_progress();
             ++pending_retransmission_.received_retransmit_count;
             ++pending_retransmission_.expected_next_seq;
             window_complete =
@@ -678,7 +704,7 @@ void TwimeSession::process_inbound_frame(std::vector<std::byte> bytes) {
 
     // The position is saved only after the message has been handed on, so a failure before this point makes
     // the next session ask for the message again instead of skipping it.
-    if (inbound_consumes_sequence && !persist_recovery_state()) {
+    if (inbound_consumes_sequence && !persist_recovery_state(true)) {
         return;
     }
     if (window_complete) {
@@ -710,6 +736,14 @@ void TwimeSession::process_inbound_frame(std::vector<std::byte> bytes) {
     }
 }
 
+void TwimeSession::note_recovery_progress() noexcept {
+    recovery_progress_due_ms_ = clock_.now_ms() + config_.recovery_progress_timeout_ms;
+}
+
+bool TwimeSession::recovery_state_saved() const noexcept {
+    return recovery_state_saved_;
+}
+
 bool TwimeSession::begin_recovery(std::uint64_t target_next_seq) {
     const auto cursor = sequence_state_.next_expected_inbound_seq();
     if (target_next_seq <= cursor) {
@@ -725,7 +759,8 @@ bool TwimeSession::begin_recovery(std::uint64_t target_next_seq) {
         return false;
     }
     recovery_target_next_seq_ = std::max(recovery_target_next_seq_, target_next_seq);
-    if (!pending_retransmission_.active) {
+    note_recovery_progress();
+    if (!pending_retransmission_.active && config_.auto_request_retransmit_on_gap) {
         request_next_recovery_chunk();
     }
     return state_ != TwimeSessionState::Faulted;
@@ -742,8 +777,11 @@ void TwimeSession::complete_retransmission_window() {
     clear_pending_retransmission();
     if (recovery_target_next_seq_ != 0) {
         if (sequence_state_.next_expected_inbound_seq() < recovery_target_next_seq_) {
-            // The exchange limits one request; keep asking until the whole missed range is in.
-            request_next_recovery_chunk();
+            // The exchange limits one request; keep asking until the whole missed range is in. In manual mode
+            // the operator asks for the next part.
+            if (config_.auto_request_retransmit_on_gap) {
+                request_next_recovery_chunk();
+            }
             return;
         }
         recovery_target_next_seq_ = 0;
@@ -781,7 +819,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
             // start counting from the new NextSeqNo.
             sequence_state_.restore_expected_inbound_next(ack_next_seq);
             recovery_state_.counter_reset_pending = false;
-            if (!persist_recovery_state()) {
+            if (!persist_recovery_state(true)) {
                 return;
             }
             append_event(TwimeSessionEvent{
@@ -796,7 +834,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
             });
         } else if (ack_next_seq < expected_before) {
             sequence_state_.restore_expected_inbound_next(ack_next_seq);
-            if (!persist_recovery_state()) {
+            if (!persist_recovery_state(true)) {
                 return;
             }
             append_event(TwimeSessionEvent{
@@ -818,7 +856,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
                 // saved position and its confirmation time stay as they were.
                 position_verified_ = false;
                 recovery_state_.reconciliation_required = true;
-                if (!persist_recovery_state()) {
+                if (!persist_recovery_state(false)) {
                     return;
                 }
                 fault(TwimeSessionEvent{
@@ -845,10 +883,13 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
                 .summary = "EstablishmentAck NextSeqNo indicates missing inbound messages",
                 .cert_log_line = cert_line(message),
             });
+            if (!persist_recovery_state(true)) {
+                return;
+            }
             waiting_for_retransmission = begin_recovery(ack_next_seq);
         } else {
             sequence_state_.restore_expected_inbound_next(ack_next_seq);
-            if (!persist_recovery_state()) {
+            if (!persist_recovery_state(true)) {
                 return;
             }
         }
@@ -887,7 +928,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
         if (termination_code == 0) {
             terminate_response_received_ = true;
             recovery_state_.last_clean_shutdown = true;
-            if (!persist_recovery_state()) {
+            if (!persist_recovery_state(true)) {
                 return;
             }
             transition_to(TwimeSessionState::Terminated, "inbound Terminate(Finished) received");
@@ -896,7 +937,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
             terminate_response_received_ = true;
             recovery_state_.last_clean_shutdown = true;
             recovery_state_.counter_reset_pending = true;
-            if (!persist_recovery_state()) {
+            if (!persist_recovery_state(true)) {
                 return;
             }
             transition_to(TwimeSessionState::Terminated, "exchange reset the message counter");
@@ -932,9 +973,9 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
                     .summary = "peer NextSeqNo indicates a gap",
                     .cert_log_line = cert_line(message),
                 });
-                if (config_.auto_request_retransmit_on_gap) {
-                    begin_recovery(gap->to_seq_no + 1);
-                }
+                // The missing range is recorded in both modes, so later live messages wait and the session stays
+                // Recovering until the range is in; in manual mode an operator asks for it.
+                begin_recovery(gap->to_seq_no + 1);
             }
         }
         break;
@@ -959,6 +1000,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
             return;
         }
         pending_retransmission_.metadata_received = true;
+        note_recovery_progress();
         break;
     }
     case TwimeTemplateId::FloodReject: {
@@ -1153,13 +1195,16 @@ void TwimeSession::append_cert_log(const std::string& direction, const std::stri
     cert_log_lines_.push_back(direction + " " + formatted_message);
 }
 
-bool TwimeSession::persist_recovery_state() {
+bool TwimeSession::persist_recovery_state(bool confirmed_by_exchange) {
     recovery_state_.next_outbound_seq = sequence_state_.next_outbound_seq();
     recovery_state_.next_expected_inbound_seq = sequence_state_.next_expected_inbound_seq();
-    if (position_verified_) {
+    if (confirmed_by_exchange) {
+        // Only something the exchange sent proves which numbering period this position belongs to. Local sends
+        // and connection attempts leave the time alone, so they cannot make an old gap look recent.
         recovery_state_.last_activity_ms = clock_.now_ms();
     }
     if (recovery_store_.save(config_.session_id, recovery_state_)) {
+        recovery_state_saved_ = true;
         return true;
     }
     // Carrying on would leave a saved position that a restart trusts but that does not match what happened.
@@ -1324,7 +1369,7 @@ TwimeSession::OutboundResult TwimeSession::send_encoded(std::vector<std::byte> b
     if (out_sequence_number != nullptr) {
         *out_sequence_number = transport_sequence;
     }
-    if (consumes_sequence && !persist_recovery_state()) {
+    if (consumes_sequence && !persist_recovery_state(false)) {
         return OutboundResult::Failed;
     }
 

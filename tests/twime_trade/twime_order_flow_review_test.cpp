@@ -421,6 +421,44 @@ void repeated_leg_reports_are_ignored() {
             "a repeated leg report must be ignored");
 }
 
+void fill_before_relisting_still_links() {
+    // Third review, finding 3: a fill that arrives before the relisted order's acceptance must not stop the link.
+    OrderFlowFixture fx;
+    auto params = fx.buy();
+    params.time_in_force = TwimeOrderTimeInForce::GTD;
+    params.expire_date_ns = 1'800'000'000'000'000'000ULL;
+    const auto order = fx.flow.submit_new_order(params);
+    fx.inject(accepted(order.cl_ord_id, 700, 20));
+    fx.inject(make_message("EmptyBook", {{"TradingSessionID", TwimeFieldValue::signed_integer(20)}}));
+    fx.inject(make_message("ExecutionSingleReport", {{"ClOrdID", TwimeFieldValue::unsigned_integer(order.cl_ord_id)},
+                                                     {"OrderID", TwimeFieldValue::signed_integer(701)},
+                                                     {"LastQty", TwimeFieldValue::unsigned_integer(1)},
+                                                     {"OrderQty", TwimeFieldValue::unsigned_integer(4)},
+                                                     {"TrdMatchID", TwimeFieldValue::signed_integer(950)},
+                                                     {"Flags", TwimeFieldValue::unsigned_integer(0)},
+                                                     {"TradingSessionID", TwimeFieldValue::signed_integer(21)}}));
+    static_cast<void>(fx.flow.drain_events());
+    fx.inject(accepted(order.cl_ord_id, 701, 21));
+    const auto* successor = fx.flow.find_order(701);
+    require(fx.flow.find_request(order.cl_ord_id)->result_order_id == 701 && successor->prev_order_id == 700,
+            "the relisted order must be linked to its predecessor");
+    require(successor->filled_qty == 1 && successor->leaves_qty == 4, "and keep the fill that came first");
+    require(has_event(fx.flow.drain_events(), TwimeOrderFlowEventType::OrderRelisted), "the relisting is published");
+    fx.inject(accepted(order.cl_ord_id, 701, 21));
+    require(fx.flow.counters().repeated_responses == 1, "a second acceptance for 701 is a repeat");
+}
+
+void repeated_leg_reports_of_unseen_orders_are_ignored() {
+    // Third review, finding 7.
+    OrderFlowFixture fx;
+    const auto leg = execution(903, 1, 0, 881, kFlagMultiLegTrade);
+    fx.inject(leg);
+    fx.inject(leg);
+    require(fx.flow.counters().leg_executions == 1 && fx.flow.counters().duplicate_executions_ignored == 1,
+            "a repeated leg report must be ignored even before its order is known");
+    require(fx.flow.find_order(903) == nullptr, "a leg report alone must not create an order");
+}
+
 } // namespace
 
 int main() {
@@ -440,6 +478,8 @@ int main() {
         replayed_acceptance_does_not_retire_the_relisted_order();
         account_must_be_seven_real_characters();
         repeated_leg_reports_are_ignored();
+        fill_before_relisting_still_links();
+        repeated_leg_reports_of_unseen_orders_are_ignored();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

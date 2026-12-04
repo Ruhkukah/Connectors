@@ -249,7 +249,11 @@ void TwimeLiveSessionRunner::append_operator_log(std::string line) {
 
 void TwimeLiveSessionRunner::persist_snapshot() {
     // Only the session writes recovery positions; the runner adds its health figures to what the session saved.
-    // Before the session has saved anything there is nothing to add to, and writing here would invent a position.
+    // Until this runner's session has saved under its own ownership, the runner writes nothing: no position of
+    // its own, no health figures over an earlier run's, and no claim on the folder's writer lock.
+    if (!session_.recovery_state_saved()) {
+        return;
+    }
     auto snapshot = persistence_store_.load(config_.session.session_id);
     if (!snapshot.has_value() || snapshot->recovery_state.untrusted) {
         return;

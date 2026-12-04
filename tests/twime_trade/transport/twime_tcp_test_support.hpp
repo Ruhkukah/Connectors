@@ -55,14 +55,24 @@ inline transport::TwimeTransportPollResult poll_transport_until(
     return last_result;
 }
 
+// Polls until the predicate holds. The local server sends from its own thread, so the wait is bounded by time,
+// with a short sleep between polls, not by a count of polls that a fast read path can use up in microseconds.
 inline void pump_session_until(moex::twime_trade::TwimeSession& session,
                                const std::function<bool(const moex::twime_trade::TwimeSession&)>& predicate,
-                               int max_polls = 128) {
-    for (int attempt = 0; attempt < max_polls; ++attempt) {
+                               std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
         if (predicate(session)) {
             return;
         }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
         session.poll_transport();
+        if (predicate(session)) {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     moex::twime_sbe::test::require(false, "session did not reach the expected condition");
 }

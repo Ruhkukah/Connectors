@@ -81,6 +81,10 @@ Section numbers below refer to the TWIME specification of 3 April 2026
 - An acceptance or replace confirmation for an order already known changes
   nothing that has happened since: fills stay, the remaining quantity from the
   latest fill stays, and nothing is published again (`repeated_responses`).
+  An order that a fill created before its acceptance is still linked as a
+  relisting when its first acceptance arrives.
+- Technical leg reports are de-duplicated by their own trade id, also for an
+  order not seen yet, and never change the order's quantities.
 - `OrderMassCancelRequest` sends `ClOrdLinkID` 0 when no link filter is wanted;
   a non-zero value overrides side, group and security (section 4.1.8). The
   instrument types (`SecurityType`) must be given explicitly.
@@ -109,6 +113,14 @@ Section numbers below refer to the TWIME specification of 3 April 2026
 - A missed range is requested in rounds of at most the per-request limit (10,
   or 1000 in full-recovery mode) until it is complete. A range above
   `max_recovery_backlog_messages` (default 10000) faults instead.
+- With `auto_request_retransmit_on_gap` off, a gap is still recorded: the
+  session stays `Recovering`, orders wait, and later live messages are held
+  back. An operator asks for the range; a request must start at the next
+  missing message and stay within the missing range, otherwise it is refused.
+- A recovery that makes no progress (no request answered, no missing message
+  received) for `recovery_progress_timeout_ms` (default 30 s; zero disables)
+  faults with `RecoveryStalled` and the missing range, even while heartbeats
+  keep arriving. The next session asks again from the saved position.
 - Exactly the `Count` messages after a `Retransmission` belong to the
   requested range; the exchange holds new messages until the request is done
   (section 3.2.4). Live messages that arrive before processing starts are held
@@ -137,10 +149,11 @@ Section numbers below refer to the TWIME specification of 3 April 2026
   - That stop is saved (`reconciliation_required`). Every later attempt, in
     this process or a new one, stops before connecting, until a person has
     reconciled the orders and removed or replaced the saved state.
-  - The confirmation time (`last_activity_ms`) moves only when the exchange
-    confirms the position: an accepted `EstablishmentAck` or a message
-    processed on an established connection. A connection attempt does not
-    move it, so a retry cannot make an old gap look recent.
+  - The confirmation time (`last_activity_ms`) moves only on something the
+    exchange sent: an accepted `EstablishmentAck`, a numbered message processed,
+    or its `Terminate`. Connection attempts and the client's own orders do not
+    move it, so neither a retry nor an order sent across the reset boundary
+    can make an old gap look recent.
 
 ## Persistence
 
@@ -149,8 +162,13 @@ Section numbers below refer to the TWIME specification of 3 April 2026
 - A position of zero or of the UInt64 null value (section 2.1.1) is never
   saved, loads as untrusted, and stops the connect.
 - Only the session writes positions. The live runner adds its health figures
-  to the snapshot the session saved, and writes nothing before the session has
-  saved one.
+  to the snapshot the session saved, and writes nothing (and takes no lock)
+  until its own session has saved in this process.
+- The session's saves go through `TwimePersistentRecoveryStateStore`, which
+  refuses to write when the saved recovery state is no longer the one it last
+  loaded or saved: a session cannot undo a position or a stop that another
+  writer saved after the session read the file. The session then faults with
+  `RecoveryStateUnusable` and sends nothing.
 - `TwimeSessionConfig::session_id` is also the key the state is saved under;
   its default stays `twime_fake_session` so saved state is found after an
   upgrade.
@@ -168,6 +186,31 @@ Section numbers below refer to the TWIME specification of 3 April 2026
   cannot write it back over a newer one. It has to load again.
 - A file a person has moved away after it was found unreadable no longer blocks
   saves.
+- The writer keeps using what it has in memory: a file edited or removed while
+  a writer runs is not noticed, and the writer's next save replaces it. Change
+  saved state only with every writer for the folder stopped, and never remove
+  the `.writer.lock` file to force a handoff.
+
+## Clearing a reconciliation stop
+
+A session that stopped with `MessageCounterResetAmbiguous` or
+`RecoveryStateUnusable` does not connect again on its own. To clear it:
+
+1. Stop the runner, its automatic reconnect, and every other writer of the
+   state folder.
+2. Keep a copy of the state file and the session's logs.
+3. Reconcile the login's orders, trades, positions and outstanding requests
+   for the affected period against an independent source (for example
+   PLAZA II), and note the last confirmed message and why the next position
+   was chosen.
+4. Either install a replacement state file that was checked offline, or remove
+   the file. Removing it makes the next session start at whatever number the
+   exchange acknowledges, skipping any messages before it; do that only as a
+   deliberate fresh start after step 3.
+5. Restart, and check that a fresh process reads the expected state.
+
+An offline tool that does steps 2 and 4 under the writer lock is not part of
+this change.
 - Writes go through a temporary file and a rename; a failed write or rename is
   reported and the temporary file removed. There is no `fsync`, so a crash of
   the process cannot leave a truncated file but a power loss can.
@@ -221,7 +264,9 @@ Section numbers below refer to the TWIME specification of 3 April 2026
   the unfilled balance just cancelled is not stated in the field table.
 - `SecurityType` 0 in a mass cancel is not given a meaning by the
   specification, so it is refused locally.
-- Client codes are assumed to be letters and digits only.
+- Client codes are assumed to be letters and digits only; neither the
+  specifications nor the FAQ and connection guide give the full alphabet.
+  Check the assigned TEST account passes before using it.
 
 The exact echo of `RequestTimestamp` is settled by the specification: the
 Russian text of section 3.1.6 defines it as the sending time taken from the
@@ -248,6 +293,18 @@ The re-review of a49ec815 reported ten more problems, all fixed and covered by
 - the UInt64 null value was accepted as a position;
 - seven padding bytes passed as an account;
 - a store could not save again after its damaged file was removed.
+
+The third review, of 4ea39bfd, reported seven more, all fixed with cases in
+the same two test files:
+
+- a session could write back a position another writer had moved on from,
+  clearing its stop, during a normal `Connect`;
+- with automatic requests off, a gap returned the session to `Active` at once;
+- a fill before a relisted order's acceptance stopped the link;
+- an order sent across the reset boundary moved the confirmation time;
+- heartbeats could keep a stalled recovery waiting forever;
+- a runner that never started could write health figures and take the lock;
+- a repeated leg report for an order not seen yet was published twice.
 
 ## Deliberately deferred
 
