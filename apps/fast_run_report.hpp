@@ -154,17 +154,30 @@ class Receipt {
         return snapshots_joined_ ? "joined" : "left";
     }
 
+    // Runner exit status: 0 PASS, kIdleExit IDLE, 1 anything else.
+    static constexpr int kIdleExit = 3; // 2 is left to usage errors
+
     int finish(const Health& h, bool verify, const char* stop_reason) const {
         const bool dual_feed =
             feeds_.size() == 4 && std::all_of(received_.begin(), received_.end(), [](auto n) { return n > 0; });
-        const bool healthy = io_ok_ && dual_feed && !invalid_first_incrementals_ && h.applied && h.instruments &&
-                             first_sync_ms_ && h.batch_complete && !h.needs_snapshot && !h.waiting_for_gap &&
-                             !h.unsynced && !h.malformed && !h.unknown_templates && !h.unkeyed && !h.unknown_changes &&
-                             !h.unknown_deletes && !h.rejected && !h.precision &&
-                             (!h.ladder_required || (h.ladder_printed && h.watched_synced));
+        // Both legs heard, every instrument whole at the end, and nothing wrong seen.
+        const bool clean = io_ok_ && dual_feed && !invalid_first_incrementals_ && h.instruments && h.batch_complete &&
+                           !h.needs_snapshot && !h.waiting_for_gap && !h.unsynced && !h.malformed &&
+                           !h.unknown_templates && !h.unkeyed && !h.unknown_changes && !h.unknown_deletes &&
+                           !h.rejected && !h.precision;
+        const bool healthy =
+            clean && h.applied && first_sync_ms_ && (!h.ladder_required || (h.ladder_printed && h.watched_synced));
+        // IDLE: the same, except the market sent no update to apply, so the run proves the
+        // book was built and held but not that live updates decode. Not a pass. An empty
+        // book prints no ladder, so only the watched instrument's sync is required.
+        const bool idle =
+            !healthy && clean && !h.applied && book_synced_ms_ && (!h.ladder_required || h.watched_synced);
         std::printf(
             "RESULT {\"verdict\":\"%s\",\"stop_reason\":\"%s\",\"io_ok\":%s,\"all_four_legs\":%s,\"first_sync_ms\":",
-            healthy ? "PASS" : "FAIL", stop_reason, io_ok_ ? "true" : "false", dual_feed ? "true" : "false");
+            healthy ? "PASS"
+            : idle  ? "IDLE"
+                    : "FAIL",
+            stop_reason, io_ok_ ? "true" : "false", dual_feed ? "true" : "false");
         print_ms(first_sync_ms_);
         std::fputs(",\"book_synced_ms\":", stdout);
         print_ms(book_synced_ms_);
@@ -195,7 +208,9 @@ class Receipt {
                     invalid_first_incrementals_, h.waiting_for_gap ? "true" : "false",
                     synced_since_ ? (finished - *synced_since_) / std::uint64_t{1'000'000} : std::uint64_t{0},
                     h.snapshot_packets, h.dormant, h.market, h.precision);
-        return io_ok_ && h.applied && (!verify || healthy) ? 0 : 1;
+        if (io_ok_ && h.applied && (!verify || healthy))
+            return 0;
+        return idle ? kIdleExit : 1;
     }
 
     [[nodiscard]] std::optional<std::uint64_t> synced_since() const {

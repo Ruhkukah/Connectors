@@ -15,6 +15,9 @@ import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
 MOSCOW = ZoneInfo("Europe/Moscow")
+# Runner and launcher exit status per verdict. IDLE: every book was built and held in
+# sync to the deadline with nothing wrong, but the market sent no update to apply.
+EXIT_CODES = {"PASS": 0, "IDLE": 3, "FAIL": 1}  # 2 is argparse usage errors
 ROLES = ("incr-a", "incr-b", "snap-a", "snap-b")
 
 
@@ -145,13 +148,13 @@ def main():
             records = [json.loads(line[7:]) for line in log if line.startswith("RESULT ")]
         if len(records) != 1:
             raise ValueError("runner did not produce exactly one final receipt")
-        if not isinstance(records[0], dict) or records[0].get("verdict") not in ("PASS", "FAIL"):
+        if not isinstance(records[0], dict) or records[0].get("verdict") not in EXIT_CODES:
             raise ValueError("invalid runner receipt")
         result = records[0]
         # Either process can reach the same absolute deadline first. A late read
         # of an early exit must never certify a scheduled run.
         deadline_reached = result.get("stop_reason") == "deadline" and time.time() >= stop_epoch
-        if not deadline_reached or child.returncode != 0:
+        if not deadline_reached or child.returncode != EXIT_CODES[result["verdict"]]:
             result["verdict"] = "FAIL"
     except (OSError, ValueError) as error:
         result.update(verdict="FAIL", error=str(error))
@@ -163,7 +166,7 @@ def main():
         result["runner_exit"] = child.returncode
     (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(result["verdict"])
-    return int(result["verdict"] != "PASS")
+    return EXIT_CODES[result["verdict"]]
 
 
 if __name__ == "__main__":

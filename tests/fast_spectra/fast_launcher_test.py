@@ -164,6 +164,22 @@ def main():
                          "while True: signal.pause()\n", 3, 0)
         assert terminated["deadline_reached"] and not terminated["interrupted"] and terminated["runner_exit"] == 0
         assert terminated["stop_reason"] == "deadline" and terminated["verdict"] == "PASS"
+        # IDLE counts only with the runner's matching exit status at the deadline.
+        def deadline_runner(verdict, status):
+            return ("import json, signal, sys, time\n"
+                    "deadline = int(sys.argv[sys.argv.index('--stop-epoch') + 1])\n"
+                    "def stop(*args):\n"
+                    "    reason = 'deadline' if time.time() >= deadline else 'signal'\n"
+                    f"    print('RESULT ' + json.dumps({{'verdict': '{verdict}', 'stop_reason': reason}}))\n"
+                    f"    sys.exit({status})\n"
+                    "signal.signal(signal.SIGTERM, stop)\n"
+                    "while True: signal.pause()\n")
+        idle = run(deadline_runner("IDLE", 3), 3, 3)
+        assert idle["verdict"] == "IDLE" and idle["deadline_reached"] and idle["runner_exit"] == 3
+        mismatched = run(deadline_runner("IDLE", 0), 3, 1)
+        assert mismatched["verdict"] == "FAIL" and mismatched["runner_exit"] == 0
+        early_idle = run('import sys\nprint(\'RESULT {"verdict":"IDLE","stop_reason":"deadline"}\')\nsys.exit(3)\n', 30, 1)
+        assert early_idle["verdict"] == "FAIL" and not early_idle["deadline_reached"]
         check_disconnects(binary, argv, root)
         config.write_text(config.read_text().replace('type="Test"', 'type="Production"'))
         assert subprocess.run([*argv, "--stop-msk", "2099-12-01T13:00:00", "--dry-command"],

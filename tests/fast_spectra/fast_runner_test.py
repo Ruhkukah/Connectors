@@ -93,6 +93,21 @@ for exe, opts, traffic in [(spectra, ["--security-id", "42", "--depth", "20"], s
         args = [exe, *opts, "--incr-a", "239.255.84.1:12345", "--interface", "127.0.0.1", "--stop-epoch", value]
         rejected = subprocess.run(args, capture_output=True, timeout=2, text=True)
         assert rejected.returncode == 2 and "socket " not in rejected.stdout, rejected
+# A quiet market: every book is built from snapshots and held, and both incremental legs
+# carry only heartbeats. The run is IDLE (exit 3), not PASS, and not a plain FAIL.
+idle = [(inc, packets["asts_idle"][0])]
+for start, end in zip(packets["asts_cycle"], packets["asts_end"]):
+    idle.extend([(snap, start), (snap, end)])
+idle_opts = ["--market", "curr", "--kind", "orders", "--symbol", "USD", "--board", "CETS", "--depth", "20"]
+status, result, output = run(asts, idle_opts, idle, deadline=int(time.time()) + 2)
+assert status == 3 and result["verdict"] == "IDLE" and result["applied"] == 0, output
+assert result["book_synced_ms"] is not None and result["first_sync_ms"] is None, output
+assert result["all_four_legs"] and result["unsynced"] == 0 and result["watched_synced"], output
+# Without the B incremental leg the same quiet run is a FAIL.
+status, result, output = run(asts, idle_opts, [((0,), packets["asts_idle"][0])] + idle[1:],
+                             deadline=int(time.time()) + 2)
+assert status == 1 and result["verdict"] == "FAIL" and not result["all_four_legs"], output
+
 status, result, output = run(spectra, [], [(snap, packets["spectra_snapshot"][0]),
                                            ((0,), packets["spectra_reset"][0]), ((0,), packets["spectra_book"][0])])
 assert status and result["applied"] == 41 and not result["all_four_legs"], output
