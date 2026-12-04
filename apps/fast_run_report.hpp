@@ -110,14 +110,15 @@ class Receipt {
     }
 
     template <class Stream> bool update(Stream& stream, std::uint64_t now, bool publishable) {
-        const bool synced = publishable && stream.instruments() && !stream.needs_snapshot() && !stream.unsynced();
-        if (synced) {
+        // The stream's reorder timer declares losses. An open fragment alone can
+        // last arbitrarily long on a quiet feed while the book stays in sync.
+        if (!stream.instruments() || stream.needs_snapshot() || stream.unsynced()) {
+            synced_since_.reset();
+        } else if (publishable) {
             if (!first_sync_ms_)
                 first_sync_ms_ = (now - started_) / 1'000'000;
             if (!synced_since_)
                 synced_since_ = now;
-        } else {
-            synced_since_.reset();
         }
         if (snapshots_joined_ == stream.needs_snapshot() || (!stream.needs_snapshot() && !stream.instruments()))
             return true;
@@ -189,6 +190,16 @@ class Receipt {
                     synced_since_ ? (finished - *synced_since_) / std::uint64_t{1'000'000} : std::uint64_t{0},
                     h.snapshot_packets, h.dormant, h.market, h.precision);
         return io_ok_ && h.applied && (!verify || healthy) ? 0 : 1;
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> synced_since() const {
+        return synced_since_;
+    }
+    [[nodiscard]] std::optional<std::uint64_t> first_sync_ms() const {
+        return first_sync_ms_;
+    }
+    [[nodiscard]] std::uint64_t started() const {
+        return started_;
     }
 
   private:
