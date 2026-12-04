@@ -24,6 +24,9 @@ struct TwimeRuntimeArmState {
     bool prod_armed{false};
     bool test_network_armed{false};
     bool test_session_armed{false};
+    // Sending orders on a TEST session (TwimeManualOperatorGate::validate_test_order_send). Off by default; the
+    // session arms alone never allow an order.
+    bool test_order_send_armed{false};
 };
 
 struct TwimeTestNetworkGateConfig {

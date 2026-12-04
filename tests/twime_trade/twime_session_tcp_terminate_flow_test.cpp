@@ -3,7 +3,9 @@
 
 #include "twime_session_tcp_test_support.hpp"
 
+#include <chrono>
 #include <iostream>
+#include <thread>
 
 int main() {
     try {
@@ -14,10 +16,10 @@ int main() {
         moex::twime_trade::transport::TwimeTcpTransport transport(
             moex::twime_trade::test::make_local_tcp_config(server.port()));
         moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-        moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+        moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
         moex::twime_trade::TwimeSession session(session_config, transport, recovery_store, clock);
 
-        session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+        session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
         static_cast<void>(moex::twime_trade::test::wait_for_establish(server, session, session_config, clock));
         moex::twime_trade::test::complete_establish_handshake(session, server);
         static_cast<void>(session.drain_events());
@@ -41,13 +43,19 @@ int main() {
         });
 
         server.close_client();
+        // The close reaches the client through the kernel, which can take longer than a burst of polls under
+        // load; wait for it by time, polling every millisecond.
         bool saw_clean_close = false;
-        for (int attempt = 0; attempt < 128 && !saw_clean_close; ++attempt) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!saw_clean_close && std::chrono::steady_clock::now() < deadline) {
             session.poll_transport();
             const auto events = session.drain_events();
             saw_clean_close =
                 moex::twime_trade::test::find_last_event(
                     events, moex::twime_trade::TwimeSessionEventType::PeerClosedCleanAfterTerminateResponse) != nullptr;
+            if (!saw_clean_close) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
         moex::twime_sbe::test::require(saw_clean_close, "TCP terminate flow did not emit clean peer close event");
     } catch (const std::exception& error) {

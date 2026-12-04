@@ -1,0 +1,15 @@
+scenario_id: twime_order_business_reject
+title: Synthetic TWIME new order rejected by BusinessMessageReject
+metadata:
+  owner: phase2g
+  mode: fake_transport
+steps:
+  - step_id: establish
+    action: connect and inject EstablishmentAck
+    expected: session becomes Active
+  - step_id: new_order
+    action: submit a day NewOrderSingle through the order flow
+    expected: request is sent with ClOrdID 1 and awaits its response
+  - step_id: reject
+    action: inject BusinessMessageReject for ClOrdID 1
+    expected: request is closed as RejectedBusiness and no order is tracked

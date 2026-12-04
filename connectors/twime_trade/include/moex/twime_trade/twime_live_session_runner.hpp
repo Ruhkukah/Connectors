@@ -21,6 +21,9 @@ struct TwimeLiveSessionPolicy {
     std::uint32_t max_reconnect_attempts{3};
     std::uint32_t establish_deadline_ms{10000};
     std::uint32_t graceful_terminate_timeout_ms{3000};
+    // Moves the session clock forward to wall-clock time at start, so protocol timestamps (Establish,
+    // RetransmitRequest) are nanoseconds since the Unix epoch. The clock then advances monotonically.
+    bool align_session_clock_to_wall_time{true};
 };
 
 struct TwimeLiveSessionConfig {
@@ -41,14 +44,20 @@ class TwimeLiveSessionRunner {
     using TimeSource = std::function<TimePoint()>;
 
     TwimeLiveSessionRunner(TwimeLiveSessionConfig config, TwimeSessionPersistenceStore& persistence_store,
-                           TwimeFakeClock& session_clock);
+                           TwimeSessionClock& session_clock);
 
     void set_time_source(TimeSource time_source);
+    // Milliseconds since the Unix epoch; defaults to the system clock.
+    using WallClockSource = std::function<std::uint64_t()>;
+    void set_wall_clock_source(WallClockSource wall_clock_source);
 
     [[nodiscard]] TwimeLiveSessionRunResult start();
     [[nodiscard]] TwimeLiveSessionRunResult poll_once();
     [[nodiscard]] TwimeLiveSessionRunResult request_stop();
     [[nodiscard]] TwimeLiveSessionRunResult stop_if_needed();
+    // Closes the TCP connection at once, with no Terminate, as a lost link would, and saves the session's
+    // position. For tests of what the exchange does when a client drops; the runner does nothing more after it.
+    [[nodiscard]] TwimeLiveSessionRunResult abort_connection();
 
     [[nodiscard]] bool reconnect_due() const noexcept;
     [[nodiscard]] const TwimeSessionHealthSnapshot& health_snapshot() const noexcept;
@@ -57,12 +66,17 @@ class TwimeLiveSessionRunner {
     [[nodiscard]] const std::vector<std::string>& operator_log_lines() const noexcept;
     [[nodiscard]] const std::vector<std::string>& cert_log_lines() const noexcept;
     [[nodiscard]] const TwimeSession& session() const noexcept;
-    [[nodiscard]] bool ready_for_application_order_flow() const noexcept;
+    // True while the session is Active and order sending is armed for TEST
+    // (TwimeManualOperatorGate::validate_test_order_send). False by default.
+    [[nodiscard]] bool ready_for_application_order_flow() const;
+    // The session for an application layer (TwimeOrderFlow) to attach to and send through, or null unless order
+    // sending is armed for TEST. The runner keeps driving the session.
+    [[nodiscard]] TwimeSession* order_entry_session();
     [[nodiscard]] bool establish_deadline_expired() const noexcept;
 
   private:
     [[nodiscard]] TimePoint now() const;
-    void sync_fake_clock();
+    void sync_session_clock();
     void refresh_health();
     void append_operator_log(std::string line);
     void persist_snapshot();
@@ -77,11 +91,14 @@ class TwimeLiveSessionRunner {
     TwimeLiveSessionConfig config_;
     TwimeSessionPersistenceStore& persistence_store_;
     TwimePersistentRecoveryStateStore recovery_store_;
-    TwimeFakeClock& session_clock_;
+    TwimeSessionClock& session_clock_;
     transport::TwimeTcpTransport transport_;
     TwimeSession session_;
     TimeSource time_source_{};
+    WallClockSource wall_clock_source_{};
     TimePoint last_time_point_{};
+    // The health figures last written by persist_snapshot; an unchanged set is not written again.
+    std::optional<TwimeSessionPersistenceSnapshot> last_persisted_health_;
     bool has_last_time_point_{false};
     TwimeSessionHealthSnapshot health_{};
     TwimeSessionMetrics metrics_{};

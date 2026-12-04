@@ -2,6 +2,7 @@
 
 #include "twime_generated_metadata.hpp"
 
+#include <utility>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -285,12 +286,21 @@ TwimeDecodeError encode_field_value(const TwimeFieldMetadata& field, const Twime
         if (value.kind == TwimeValueKind::Signed) {
             switch (type.primitive_type) {
             case TwimePrimitiveType::Int8:
+                if (!std::in_range<std::int8_t>(value.signed_value)) {
+                    return TwimeDecodeError::InvalidFieldValue;
+                }
                 store_le<std::int8_t>(static_cast<std::int8_t>(value.signed_value), out_bytes);
                 return TwimeDecodeError::Ok;
             case TwimePrimitiveType::Int16:
+                if (!std::in_range<std::int16_t>(value.signed_value)) {
+                    return TwimeDecodeError::InvalidFieldValue;
+                }
                 store_le<std::int16_t>(static_cast<std::int16_t>(value.signed_value), out_bytes);
                 return TwimeDecodeError::Ok;
             case TwimePrimitiveType::Int32:
+                if (!std::in_range<std::int32_t>(value.signed_value)) {
+                    return TwimeDecodeError::InvalidFieldValue;
+                }
                 store_le<std::int32_t>(static_cast<std::int32_t>(value.signed_value), out_bytes);
                 return TwimeDecodeError::Ok;
             case TwimePrimitiveType::Int64:
@@ -303,12 +313,21 @@ TwimeDecodeError encode_field_value(const TwimeFieldMetadata& field, const Twime
         if (value.kind == TwimeValueKind::Unsigned) {
             switch (type.primitive_type) {
             case TwimePrimitiveType::UInt8:
+                if (!std::in_range<std::uint8_t>(value.unsigned_value)) {
+                    return TwimeDecodeError::InvalidFieldValue;
+                }
                 store_le<std::uint8_t>(static_cast<std::uint8_t>(value.unsigned_value), out_bytes);
                 return TwimeDecodeError::Ok;
             case TwimePrimitiveType::UInt16:
+                if (!std::in_range<std::uint16_t>(value.unsigned_value)) {
+                    return TwimeDecodeError::InvalidFieldValue;
+                }
                 store_le<std::uint16_t>(static_cast<std::uint16_t>(value.unsigned_value), out_bytes);
                 return TwimeDecodeError::Ok;
             case TwimePrimitiveType::UInt32:
+                if (!std::in_range<std::uint32_t>(value.unsigned_value)) {
+                    return TwimeDecodeError::InvalidFieldValue;
+                }
                 store_le<std::uint32_t>(static_cast<std::uint32_t>(value.unsigned_value), out_bytes);
                 return TwimeDecodeError::Ok;
             case TwimePrimitiveType::UInt64:
@@ -322,6 +341,9 @@ TwimeDecodeError encode_field_value(const TwimeFieldMetadata& field, const Twime
     }
     case TwimeFieldKind::DeltaMillisecs:
         if (value.kind != TwimeValueKind::DeltaMillisecs && value.kind != TwimeValueKind::Unsigned) {
+            return TwimeDecodeError::InvalidFieldValue;
+        }
+        if (!std::in_range<std::uint32_t>(value.unsigned_value)) {
             return TwimeDecodeError::InvalidFieldValue;
         }
         store_le<std::uint32_t>(static_cast<std::uint32_t>(value.unsigned_value), out_bytes);
@@ -342,7 +364,7 @@ TwimeDecodeError encode_field_value(const TwimeFieldMetadata& field, const Twime
         if (value.kind != TwimeValueKind::String) {
             return TwimeDecodeError::InvalidStringEncoding;
         }
-        if (value.string_length > type.fixed_length) {
+        if (value.string_truncated || value.string_length > type.fixed_length) {
             return TwimeDecodeError::InvalidStringEncoding;
         }
         std::fill(out_bytes.begin(), out_bytes.end(), std::byte{0});
@@ -365,13 +387,17 @@ TwimeDecodeError encode_field_value(const TwimeFieldMetadata& field, const Twime
                 return TwimeDecodeError::InvalidEnumValue;
             }
             wire_value = enum_value->wire_value;
-        } else if (value.kind == TwimeValueKind::Unsigned) {
-            wire_value = static_cast<std::int64_t>(value.unsigned_value);
-            if (type.enum_metadata != nullptr && find_enum_value_by_wire(*type.enum_metadata, wire_value) == nullptr) {
+        } else if (value.kind == TwimeValueKind::Unsigned || value.kind == TwimeValueKind::Signed) {
+            // A numeric value must be one of the schema's values: anything else would be truncated to the
+            // one-byte wire type and could turn into a different valid value (257 into Buy).
+            wire_value = value.kind == TwimeValueKind::Signed ? value.signed_value
+                                                              : static_cast<std::int64_t>(value.unsigned_value);
+            if (value.kind == TwimeValueKind::Unsigned && !std::in_range<std::int64_t>(value.unsigned_value)) {
                 return TwimeDecodeError::InvalidEnumValue;
             }
-        } else if (value.kind == TwimeValueKind::Signed) {
-            wire_value = value.signed_value;
+            if (type.enum_metadata == nullptr || find_enum_value_by_wire(*type.enum_metadata, wire_value) == nullptr) {
+                return TwimeDecodeError::InvalidEnumValue;
+            }
         } else {
             return TwimeDecodeError::InvalidFieldValue;
         }

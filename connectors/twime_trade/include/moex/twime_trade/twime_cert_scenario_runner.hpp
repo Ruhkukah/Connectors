@@ -1,5 +1,6 @@
 #pragma once
 
+#include "moex/twime_trade/twime_order_flow.hpp"
 #include "moex/twime_trade/twime_session.hpp"
 
 #include <cstdint>
@@ -19,16 +20,22 @@ enum class TwimeCertScenarioActionKind {
     CommandHeartbeat,
     CommandTerminate,
     CommandRetransmit,
+    SubmitNewOrder,
+    SubmitCancel,
+    SubmitReplace,
+    SubmitMassCancel,
 };
 
 struct TwimeCertScenarioAction {
     TwimeCertScenarioActionKind kind{TwimeCertScenarioActionKind::Connect};
     moex::twime_sbe::TwimeEncodeRequest message{};
-    std::uint64_t sequence_number{0};
-    bool consumes_sequence{false};
     std::uint64_t advance_ms{0};
     std::uint64_t retransmit_from_seq_no{0};
     std::uint32_t retransmit_count{0};
+    TwimeNewOrderParams new_order{};
+    TwimeCancelOrderParams cancel_order{};
+    TwimeReplaceOrderParams replace_order{};
+    TwimeMassCancelParams mass_cancel{};
 };
 
 struct TwimeCertScenario {
@@ -46,6 +53,7 @@ struct TwimeCertScenarioResult {
     TwimeSessionState final_state{TwimeSessionState::Created};
     std::vector<TwimeSessionEvent> events;
     std::vector<std::string> cert_log_lines;
+    std::vector<TwimeOrderFlowEvent> order_events;
     std::string error_message;
 };
 

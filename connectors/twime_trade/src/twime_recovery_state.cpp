@@ -1,5 +1,7 @@
 #include "moex/twime_trade/twime_recovery_state.hpp"
 
+#include <utility>
+
 #include <algorithm>
 
 namespace moex::twime_trade {
@@ -12,17 +14,18 @@ std::optional<TwimeRecoveryState> TwimeInMemoryRecoveryStateStore::load(std::str
     return found->second;
 }
 
-void TwimeInMemoryRecoveryStateStore::save(std::string_view session_id, const TwimeRecoveryState& state) {
+bool TwimeInMemoryRecoveryStateStore::save(std::string_view session_id, const TwimeRecoveryState& state) {
     states_[std::string(session_id)] = state;
+    return true;
 }
 
 TwimeBoundedJournal::TwimeBoundedJournal(std::size_t capacity) : capacity_(capacity == 0 ? 1 : capacity) {}
 
-void TwimeBoundedJournal::append(const TwimeJournalEntry& entry) {
+void TwimeBoundedJournal::append(TwimeJournalEntry entry) {
     if (entries_.size() == capacity_) {
         entries_.pop_front();
     }
-    entries_.push_back(entry);
+    entries_.push_back(std::move(entry));
 }
 
 std::vector<TwimeJournalEntry> TwimeBoundedJournal::last_n(std::size_t count) const {
@@ -32,7 +35,7 @@ std::vector<TwimeJournalEntry> TwimeBoundedJournal::last_n(std::size_t count) co
     return std::vector<TwimeJournalEntry>(entries_.end() - static_cast<std::ptrdiff_t>(count), entries_.end());
 }
 
-std::span<const TwimeJournalEntry> TwimeBoundedJournal::entries() const noexcept {
+std::span<const TwimeJournalEntry> TwimeBoundedJournal::entries() const {
     scratch_.assign(entries_.begin(), entries_.end());
     return scratch_;
 }

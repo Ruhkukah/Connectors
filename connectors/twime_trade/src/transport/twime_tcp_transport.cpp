@@ -7,8 +7,9 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -63,14 +64,6 @@ TwimeTransportErrorCode map_write_error(int error_code) {
     }
 }
 
-bool has_more_readable_bytes(int native_handle) {
-    int pending = 0;
-    if (::ioctl(native_handle, FIONREAD, &pending) != 0) {
-        return false;
-    }
-    return pending > 0;
-}
-
 } // namespace
 
 TwimeTcpTransport::TwimeTcpTransport(TwimeTcpConfig config) : config_(std::move(config)) {}
@@ -122,6 +115,13 @@ TwimeTransportResult TwimeTcpTransport::open() {
     }
 #endif
 
+    {
+        // Order messages are small and latency-sensitive: never let Nagle hold one back waiting for an ACK.
+        // Best effort, like SO_NOSIGPIPE: a failure here costs latency, not correctness.
+        const int enable = 1;
+        (void)::setsockopt(native_handle, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
+    }
+
     const int flags = ::fcntl(native_handle, F_GETFL, 0);
     if (flags < 0 || ::fcntl(native_handle, F_SETFL, flags | O_NONBLOCK) != 0) {
         ::close(native_handle);
@@ -129,6 +129,7 @@ TwimeTransportResult TwimeTcpTransport::open() {
     }
 
     socket_.reset(native_handle);
+    read_drained_ = false;
     state_ = TwimeTransportState::Opening;
 
     if (::connect(native_handle, reinterpret_cast<const sockaddr*>(&resolved_endpoint.endpoint->address),
@@ -300,68 +301,24 @@ TwimeTransportPollResult TwimeTcpTransport::poll_read(std::span<std::byte> out) 
         };
     }
 
-    pollfd descriptor{};
-    descriptor.fd = socket_.native_handle();
-    descriptor.events = POLLIN | POLLHUP | POLLERR;
-    const int poll_result = ::poll(&descriptor, 1, kPollTimeoutMs);
-    if (poll_result == 0) {
+    // The socket is non-blocking, so recv alone reports data, would-block, close and errors; no poll or
+    // FIONREAD is needed. A read that did not fill the request emptied the kernel buffer, so the caller's
+    // next "anything more?" call is answered without a system call.
+    if (read_drained_) {
+        read_drained_ = false;
         return {
             .status = TwimeTransportStatus::WouldBlock,
             .event = TwimeTransportEvent::ReadWouldBlock,
             .error_code = TwimeTransportErrorCode::None,
         };
     }
-    if (poll_result < 0) {
-        state_ = TwimeTransportState::Faulted;
-        ++metrics_.fault_events;
-        return {
-            .status = TwimeTransportStatus::Fault,
-            .event = TwimeTransportEvent::Fault,
-            .error_code = TwimeTransportErrorCode::ReadFault,
-            .os_error = errno,
-        };
-    }
-    if ((descriptor.revents & POLLHUP) != 0 && (descriptor.revents & POLLIN) == 0) {
-        socket_.close();
-        state_ = TwimeTransportState::Closed;
-        ++metrics_.remote_close_events;
-        return {
-            .status = TwimeTransportStatus::RemoteClosed,
-            .event = TwimeTransportEvent::RemoteClose,
-            .error_code = TwimeTransportErrorCode::RemoteClosed,
-        };
-    }
-    if ((descriptor.revents & POLLERR) != 0 && (descriptor.revents & POLLIN) == 0) {
-        int socket_error = 0;
-        socklen_t socket_error_size = sizeof(socket_error);
-        (void)::getsockopt(socket_.native_handle(), SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_size);
-        if (socket_error == ECONNRESET || socket_error == 0) {
-            socket_.close();
-            state_ = TwimeTransportState::Closed;
-            ++metrics_.remote_close_events;
-            return {
-                .status = TwimeTransportStatus::RemoteClosed,
-                .event = TwimeTransportEvent::RemoteClose,
-                .error_code = TwimeTransportErrorCode::RemoteClosed,
-                .os_error = socket_error,
-            };
-        }
-        state_ = TwimeTransportState::Faulted;
-        ++metrics_.fault_events;
-        return {
-            .status = TwimeTransportStatus::Fault,
-            .event = TwimeTransportEvent::Fault,
-            .error_code = map_read_error(socket_error),
-            .os_error = socket_error,
-        };
-    }
 
-    const auto received = ::recv(socket_.native_handle(), out.data(), static_cast<int>(max_read), 0);
+    const auto received = ::recv(socket_.native_handle(), out.data(), max_read, 0);
     if (received > 0) {
         const auto bytes_read = static_cast<std::size_t>(received);
         metrics_.bytes_read += bytes_read;
         metrics_.max_read_buffer_depth = std::max(metrics_.max_read_buffer_depth, bytes_read);
-        if ((bytes_read < out.size() && bytes_read == max_read) || has_more_readable_bytes(socket_.native_handle())) {
+        if (bytes_read == max_read) {
             ++metrics_.partial_read_events;
             return {
                 .status = TwimeTransportStatus::Ok,
@@ -369,6 +326,7 @@ TwimeTransportPollResult TwimeTcpTransport::poll_read(std::span<std::byte> out) 
                 .bytes_transferred = bytes_read,
             };
         }
+        read_drained_ = true;
         return {
             .status = TwimeTransportStatus::Ok,
             .event = TwimeTransportEvent::BytesRead,
@@ -388,7 +346,7 @@ TwimeTransportPollResult TwimeTcpTransport::poll_read(std::span<std::byte> out) 
     }
 
     const int read_errno = errno;
-    if (is_would_block_error(read_errno)) {
+    if (is_would_block_error(read_errno) || read_errno == EINTR) {
         return {
             .status = TwimeTransportStatus::WouldBlock,
             .event = TwimeTransportEvent::ReadWouldBlock,

@@ -1,5 +1,7 @@
 #include "moex/twime_trade/twime_live_session_runner.hpp"
 
+#include "twime_generated_messages.hpp"
+
 #include "moex/twime_trade/transport/twime_credential_redaction.hpp"
 #include "moex/twime_trade/transport/twime_endpoint_resolver.hpp"
 #include "moex/twime_trade/transport/twime_test_network_gate.hpp"
@@ -14,8 +16,8 @@ std::string state_name(TwimeSessionState state) {
     switch (state) {
     case TwimeSessionState::Created:
         return "Created";
-    case TwimeSessionState::ConnectingFake:
-        return "ConnectingFake";
+    case TwimeSessionState::Connecting:
+        return "Connecting";
     case TwimeSessionState::Establishing:
         return "Establishing";
     case TwimeSessionState::Active:
@@ -42,7 +44,7 @@ bool is_external_endpoint(const transport::TwimeTcpConfig& config) {
 
 TwimeLiveSessionRunner::TwimeLiveSessionRunner(TwimeLiveSessionConfig config,
                                                TwimeSessionPersistenceStore& persistence_store,
-                                               TwimeFakeClock& session_clock)
+                                               TwimeSessionClock& session_clock)
     : config_(std::move(config)), persistence_store_(persistence_store), recovery_store_(persistence_store_),
       session_clock_(session_clock), transport_(config_.tcp),
       session_(config_.session, transport_, recovery_store_, session_clock_) {
@@ -52,6 +54,10 @@ TwimeLiveSessionRunner::TwimeLiveSessionRunner(TwimeLiveSessionConfig config,
 void TwimeLiveSessionRunner::set_time_source(TimeSource time_source) {
     time_source_ = std::move(time_source);
     transport_.set_time_source(time_source_);
+}
+
+void TwimeLiveSessionRunner::set_wall_clock_source(WallClockSource wall_clock_source) {
+    wall_clock_source_ = std::move(wall_clock_source);
 }
 
 TwimeLiveSessionRunResult TwimeLiveSessionRunner::start() {
@@ -82,9 +88,20 @@ TwimeLiveSessionRunResult TwimeLiveSessionRunner::start() {
                                     : config_.credentials.source == transport::TwimeCredentialSource::File ? "file"
                                                                                                            : "none"));
 
+    if (config_.policy.align_session_clock_to_wall_time) {
+        const auto wall_ms = wall_clock_source_
+                                 ? wall_clock_source_()
+                                 : static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                                  std::chrono::system_clock::now().time_since_epoch())
+                                                                  .count());
+        if (wall_ms > session_clock_.now_ms()) {
+            session_clock_.advance(wall_ms - session_clock_.now_ms());
+        }
+    }
+
     ++metrics_.reconnect_attempts;
     started_ = true;
-    session_.apply_command({.type = TwimeSessionCommandType::ConnectFake});
+    session_.apply_command({.type = TwimeSessionCommandType::Connect});
     refresh_health();
     return {.ok = true, .message = "live session start requested"};
 }
@@ -94,7 +111,7 @@ TwimeLiveSessionRunResult TwimeLiveSessionRunner::poll_once() {
         return fail("live session runner not started");
     }
 
-    sync_fake_clock();
+    sync_session_clock();
     maybe_attempt_reconnect();
     session_.poll_transport();
     session_.on_timer_tick();
@@ -135,6 +152,15 @@ TwimeLiveSessionRunResult TwimeLiveSessionRunner::request_stop() {
     }
     refresh_health();
     return {.ok = true, .message = "stop requested"};
+}
+
+TwimeLiveSessionRunResult TwimeLiveSessionRunner::abort_connection() {
+    stop_requested_ = true;
+    transport_.close();
+    append_operator_log("connection closed without Terminate on operator request");
+    refresh_health();
+    persist_snapshot();
+    return {.ok = true, .message = "connection closed without Terminate"};
 }
 
 TwimeLiveSessionRunResult TwimeLiveSessionRunner::stop_if_needed() {
@@ -187,8 +213,16 @@ const TwimeSession& TwimeLiveSessionRunner::session() const noexcept {
     return session_;
 }
 
-bool TwimeLiveSessionRunner::ready_for_application_order_flow() const noexcept {
-    return false;
+bool TwimeLiveSessionRunner::ready_for_application_order_flow() const {
+    return session_.state() == TwimeSessionState::Active &&
+           TwimeManualOperatorGate::validate_test_order_send(config_.tcp, config_.tcp.runtime_arm_state).allowed;
+}
+
+TwimeSession* TwimeLiveSessionRunner::order_entry_session() {
+    if (!TwimeManualOperatorGate::validate_test_order_send(config_.tcp, config_.tcp.runtime_arm_state).allowed) {
+        return nullptr;
+    }
+    return &session_;
 }
 
 bool TwimeLiveSessionRunner::establish_deadline_expired() const noexcept {
@@ -200,7 +234,7 @@ TwimeLiveSessionRunner::TimePoint TwimeLiveSessionRunner::now() const {
     return time_source_ ? time_source_() : std::chrono::steady_clock::now();
 }
 
-void TwimeLiveSessionRunner::sync_fake_clock() {
+void TwimeLiveSessionRunner::sync_session_clock() {
     const auto current = now();
     if (!has_last_time_point_) {
         last_time_point_ = current;
@@ -221,12 +255,46 @@ void TwimeLiveSessionRunner::refresh_health() {
 }
 
 void TwimeLiveSessionRunner::append_operator_log(std::string line) {
+    // A long-running session logs a line per heartbeat; keep the most recent lines only.
+    constexpr std::size_t kMaxOperatorLogLines = 16384;
+    if (operator_log_lines_.size() >= kMaxOperatorLogLines * 2) {
+        operator_log_lines_.erase(operator_log_lines_.begin(),
+                                  operator_log_lines_.begin() + static_cast<std::ptrdiff_t>(kMaxOperatorLogLines));
+    }
     operator_log_lines_.push_back(std::move(line));
 }
 
 void TwimeLiveSessionRunner::persist_snapshot() {
-    persistence_store_.save(config_.session.session_id,
-                            make_twime_session_persistence_snapshot(health_, session_.recovery_state()));
+    // Only the session writes recovery positions; the runner adds its health figures to what the session saved.
+    // Until this runner's session has saved under its own ownership, the runner writes nothing: no position of
+    // its own, no health figures over an earlier run's, and no claim on the folder's writer lock.
+    if (!session_.recovery_state_saved()) {
+        return;
+    }
+    // Most polls change none of the figures the runner adds; skip the load, copies and comparison then.
+    const auto current = make_twime_session_persistence_snapshot(health_, {});
+    if (last_persisted_health_.has_value() && last_persisted_health_->reject_seen == current.reject_seen &&
+        last_persisted_health_->last_reject_code == current.last_reject_code &&
+        last_persisted_health_->active_keepalive_interval_ms == current.active_keepalive_interval_ms &&
+        last_persisted_health_->reconnect_attempt_count == current.reconnect_attempt_count &&
+        last_persisted_health_->last_transition_time_ms == current.last_transition_time_ms) {
+        return;
+    }
+    auto snapshot = persistence_store_.load(config_.session.session_id);
+    if (!snapshot.has_value() || snapshot->recovery_state.untrusted) {
+        return;
+    }
+    const auto health = make_twime_session_persistence_snapshot(health_, snapshot->recovery_state);
+    snapshot->reject_seen = health.reject_seen;
+    snapshot->last_reject_code = health.last_reject_code;
+    snapshot->active_keepalive_interval_ms = health.active_keepalive_interval_ms;
+    snapshot->reconnect_attempt_count = health.reconnect_attempt_count;
+    snapshot->last_transition_time_ms = health.last_transition_time_ms;
+    if (!persistence_store_.save(config_.session.session_id, *snapshot)) {
+        append_operator_log("session snapshot could not be saved");
+        return;
+    }
+    last_persisted_health_ = current;
 }
 
 TwimeLiveSessionRunResult TwimeLiveSessionRunner::fail(std::string message) {
@@ -241,16 +309,17 @@ void TwimeLiveSessionRunner::handle_session_events(std::span<const TwimeSessionE
         switch (event.type) {
         case TwimeSessionEventType::OutboundMessage:
             append_operator_log("outbound " + event.message_name);
-            if (event.message_name == "Establish") {
+            if (event.template_id == static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::Establish)) {
                 establish_sent_seen_ = true;
                 establish_started_ms_ = session_clock_.now_ms();
             }
             break;
         case TwimeSessionEventType::InboundMessage:
-            if (event.message_name == "EstablishmentAck") {
+            if (event.template_id == static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::EstablishmentAck)) {
                 transport_open_seen_ = true;
                 append_operator_log("EstablishmentAck received");
-            } else if (event.message_name == "EstablishmentReject") {
+            } else if (event.template_id ==
+                       static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::EstablishmentReject)) {
                 append_operator_log("EstablishmentReject received");
             }
             break;
@@ -268,6 +337,9 @@ void TwimeLiveSessionRunner::handle_session_events(std::span<const TwimeSessionE
             break;
         case TwimeSessionEventType::Faulted:
             append_operator_log("session faulted: " + event.summary);
+            break;
+        case TwimeSessionEventType::InboundSilenceTimeout:
+            append_operator_log("inbound silence timeout after " + std::to_string(event.reason_code) + "ms");
             break;
         case TwimeSessionEventType::PeerClosed:
         case TwimeSessionEventType::PeerClosedCleanAfterTerminateResponse:
@@ -305,7 +377,7 @@ void TwimeLiveSessionRunner::maybe_attempt_reconnect() {
     reconnect_scheduled_ = false;
     append_operator_log("Attempting reconnect");
     ++metrics_.reconnect_attempts;
-    session_.apply_command({.type = TwimeSessionCommandType::ConnectFake});
+    session_.apply_command({.type = TwimeSessionCommandType::Connect});
 }
 
 TwimeLiveSessionRunResult TwimeLiveSessionRunner::validate_operator_arms() const {

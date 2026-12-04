@@ -25,6 +25,8 @@ logs, certification logs, or broker latency/topology data. See
   development in the native connector surface.
 - TWIME SBE codec, framing, session/recovery state, TCP transport, guarded TEST
   session runner, health, persistence, and certification scenarios.
+- TWIME offline order flow (new, cancel, replace, mass cancel) with fail-closed
+  request tracking, on fake and loopback transports only.
 - Synthetic native C ABI V1/V2, the TEST-only persistent serial-order C ABI V3
   and .NET SafeHandle adapter, ABI policy tests, and optional AlorEngine
   shadow-replay harness.

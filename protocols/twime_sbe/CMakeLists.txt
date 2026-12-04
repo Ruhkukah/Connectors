@@ -9,6 +9,7 @@ add_library(moex_twime_sbe STATIC
     src/twime_codec.cpp
     src/twime_frame_assembler.cpp
     src/twime_cert_log_formatter.cpp
+    src/twime_sample_messages.cpp
     generated/twime_generated_metadata.cpp)
 
 set_target_properties(moex_twime_sbe PROPERTIES

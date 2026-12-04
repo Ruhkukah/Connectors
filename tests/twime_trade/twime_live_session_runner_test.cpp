@@ -14,7 +14,7 @@ int main() {
         moex::twime_trade::test::ScopedEnvVar env("MOEX_TWIME_TEST_CREDENTIALS", "LOGIN");
         auto config = moex::twime_trade::test::make_live_session_config(server.port(), "phase2f_live_runner");
         TwimeInMemorySessionPersistenceStore persistence;
-        TwimeFakeClock clock(0);
+        TwimeSessionClock clock(0);
         moex::twime_trade::test::ManualRunnerClock runner_clock;
 
         TwimeLiveSessionRunner runner(config, persistence, clock);
@@ -52,8 +52,16 @@ int main() {
             }
         });
 
+        // The session clock starts at zero here; the runner must move it to wall-clock time before Establish.
+        constexpr std::uint64_t kWallClockMs = 1'800'000'000'123ULL;
+        runner.set_wall_clock_source([] { return kWallClockMs; });
         const auto start = runner.start();
         moex::twime_sbe::test::require(start.ok, "live session runner start must succeed for localhost");
+        moex::twime_sbe::test::require(clock.now_ms() >= kWallClockMs,
+                                       "runner must align the session clock to wall-clock time at start");
+        moex::twime_sbe::test::require(runner.session().recovery_state().last_establishment_id ==
+                                           kWallClockMs * 1'000'000ULL,
+                                       "Establish timestamp must be wall-clock nanoseconds since the epoch");
 
         moex::twime_trade::test::pump_runner_until(runner, runner_clock, [](const TwimeLiveSessionRunner& candidate) {
             return candidate.health_snapshot().state == TwimeSessionState::Active;

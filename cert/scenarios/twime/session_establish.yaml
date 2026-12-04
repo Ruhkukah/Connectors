@@ -5,7 +5,7 @@ metadata:
   mode: fake_transport
 steps:
   - step_id: connect_fake
-    action: issue ConnectFake command
+    action: issue Connect command
     expected: Establish emitted and session enters Establishing
   - step_id: inject_ack
     action: inject EstablishmentAck through fake transport

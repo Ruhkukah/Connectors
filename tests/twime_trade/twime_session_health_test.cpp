@@ -10,12 +10,12 @@ int main() {
 
         TwimeFakeTransport transport;
         TwimeInMemoryRecoveryStateStore recovery_store;
-        TwimeFakeClock clock(1000);
+        TwimeSessionClock clock(1000);
         TwimeSessionConfig config;
         config.credentials = "LOGIN";
 
         TwimeSession session(config, transport, recovery_store, clock);
-        session.apply_command({.type = TwimeSessionCommandType::ConnectFake});
+        session.apply_command({.type = TwimeSessionCommandType::Connect});
         auto events = session.drain_events();
 
         moex::twime_trade::test::script_message(transport, moex::twime_trade::test::make_request("EstablishmentAck"));

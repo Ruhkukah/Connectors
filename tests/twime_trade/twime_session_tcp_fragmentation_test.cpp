@@ -15,10 +15,10 @@ int main() {
         transport_config.buffer_policy.read_chunk_bytes = 2;
         moex::twime_trade::transport::TwimeTcpTransport transport(transport_config);
         moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-        moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+        moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
         moex::twime_trade::TwimeSession session(session_config, transport, recovery_store, clock);
 
-        session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+        session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
         static_cast<void>(moex::twime_trade::test::wait_for_establish(server, session, session_config, clock));
         moex::twime_trade::test::complete_establish_handshake(session, server, 11, 1);
 

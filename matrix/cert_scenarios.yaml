@@ -75,6 +75,21 @@ scenarios:
   - scenario_id: scenario_twime_fake_business_reject_non_recoverable
     artifact_id: moex_cert_procedure
     title: Synthetic TWIME fake-transport BusinessMessageReject non-recoverable handling
+  - scenario_id: scenario_twime_fake_order_new_accept_fill
+    artifact_id: moex_cert_procedure
+    title: Synthetic TWIME fake-transport new order accept and fill through the order flow
+  - scenario_id: scenario_twime_fake_order_cancel
+    artifact_id: moex_cert_procedure
+    title: Synthetic TWIME fake-transport order cancel through the order flow
+  - scenario_id: scenario_twime_fake_order_replace
+    artifact_id: moex_cert_procedure
+    title: Synthetic TWIME fake-transport order replace through the order flow
+  - scenario_id: scenario_twime_fake_order_mass_cancel
+    artifact_id: moex_cert_procedure
+    title: Synthetic TWIME fake-transport mass cancel through the order flow
+  - scenario_id: scenario_twime_fake_order_business_reject
+    artifact_id: moex_cert_procedure
+    title: Synthetic TWIME fake-transport new order business reject through the order flow
   - scenario_id: scenario_twime_fake_byte_transport
     artifact_id: moex_cert_procedure
     title: Synthetic TWIME fake byte-stream transport fragmentation, batching, and fault handling

@@ -96,6 +96,11 @@ moex_add_twime_case_runner(twime_session_tests tests/twime_trade
     twime_retransmit_request_test twime_retransmit_limit_test twime_retransmission_test
     twime_flood_reject_test twime_business_reject_test twime_cert_scenario_runner_test)
 
+moex_add_twime_case_runner(twime_order_flow_tests tests/twime_trade
+    twime_order_flow_new_order_test twime_order_flow_cancel_replace_test
+    twime_order_flow_reject_test twime_order_flow_uncertain_test twime_inbound_silence_timeout_test
+    twime_order_flow_review_test twime_review_session_test twime_order_flow_limits_test)
+
 moex_add_twime_case_runner(twime_byte_transport_tests tests/twime_trade
     twime_loopback_transport_test=tests/twime_trade/transport/twime_loopback_transport_test.cpp
     twime_transport_partial_read_test=tests/twime_trade/transport/twime_transport_partial_read_test.cpp
@@ -103,7 +108,8 @@ moex_add_twime_case_runner(twime_byte_transport_tests tests/twime_trade
     twime_transport_remote_close_test=tests/twime_trade/transport/twime_transport_remote_close_test.cpp
     twime_transport_fault_injection_test=tests/twime_trade/transport/twime_transport_fault_injection_test.cpp
     twime_session_byte_stream_establish_test twime_session_byte_stream_fragmentation_test
-    twime_session_byte_stream_batched_frames_test)
+    twime_session_byte_stream_batched_frames_test twime_session_reconnect_backlog_test
+    twime_recovery_backlog_test)
 
 moex_add_twime_case_runner(twime_tcp_transport_tests tests/twime_trade/transport
     twime_tcp_transport_connect_test twime_tcp_transport_partial_read_test
@@ -129,7 +135,8 @@ moex_add_twime_case_runner(twime_endpoint_gate_tests tests/twime_trade
 moex_add_twime_case_runner(twime_live_runner_tests tests/twime_trade
     twime_session_health_test twime_session_persistence_test twime_live_session_runner_test
     twime_live_session_reject_test twime_live_session_establish_timeout_test
-    twime_live_session_reconnect_disabled_test twime_live_session_reconnect_enabled_test)
+    twime_live_session_reconnect_disabled_test twime_live_session_reconnect_enabled_test
+    twime_live_order_check_test twime_live_order_script_test)
 
 add_custom_target(twime_codegen_check
     COMMAND "${MOEX_TOOLS_BUILD_DIR}/twime_codegen"
@@ -270,6 +277,8 @@ add_cert_scenario_test(twime_cert_runner_session_establish cert/scenarios/twime/
 add_cert_scenario_test(twime_cert_runner_client_sequence_heartbeat cert/scenarios/twime/client_sequence_heartbeat_null_nextseqno.yaml twime-cert-runner)
 add_cert_scenario_test(twime_cert_runner_terminate_requires_inbound cert/scenarios/twime/terminate_requires_inbound_terminate.yaml twime-cert-runner)
 add_cert_scenario_test(twime_cert_runner_message_counter_reset cert/scenarios/twime/message_counter_reset.yaml twime-cert-runner)
+add_cert_scenario_test(twime_cert_runner_order_new_accept_fill cert/scenarios/twime/order_new_accept_fill.yaml twime-cert-runner)
+add_cert_scenario_test(twime_cert_runner_order_cancel cert/scenarios/twime/order_cancel.yaml twime-cert-runner)
 
 add_test(
     NAME twime_cert_runner_requires_test_network_arm_for_external_endpoint
@@ -312,6 +321,91 @@ add_test(
         --armed-test-network
         --armed-test-session)
 set_tests_properties(twime_cert_runner_requires_credentials_for_live_external_endpoint PROPERTIES WILL_FAIL TRUE)
+
+# The live order check: validate-only runs on a loopback endpoint, so nothing is sent anywhere.
+set(MOEX_TWIME_ORDER_CHECK_ARGS
+    --cl-ord-id-file "${MOEX_TEST_OUTPUT_DIR}/twime-cl-ord-id-moex_twime_order_check_args.mark"
+    --profile-id twime_order_check_cli
+    --endpoint-host 127.0.0.1
+    --endpoint-port 9
+    --scenario-id twime_live_test_order_place_cancel
+    --order-security-id 347990
+    --order-side buy
+    --order-price 101.5
+    --order-account TST0001
+    --validate-only)
+add_test(
+    NAME twime_cert_runner_order_check_requires_order_arm
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_CHECK_ARGS}
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-check-unarmed")
+set_tests_properties(twime_cert_runner_order_check_requires_order_arm PROPERTIES WILL_FAIL TRUE)
+add_test(
+    NAME twime_cert_runner_order_check_validates_plan
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_CHECK_ARGS}
+        --armed-test-order-send
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-check-armed")
+add_test(
+    NAME twime_cert_runner_order_check_refuses_bad_price
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_CHECK_ARGS}
+        --armed-test-order-send
+        --order-price 101.123456
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-check-bad-price")
+set_tests_properties(twime_cert_runner_order_check_refuses_bad_price PROPERTIES WILL_FAIL TRUE)
+add_test(
+    NAME twime_cert_runner_order_flags_need_order_scenario
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        --profile-id twime_order_flags_cli
+        --endpoint-host 127.0.0.1
+        --endpoint-port 9
+        --scenario-id twime_live_test_session_establish
+        --armed-test-order-send
+        --validate-only
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-flags-session")
+set_tests_properties(twime_cert_runner_order_flags_need_order_scenario PROPERTIES WILL_FAIL TRUE)
+set(MOEX_TWIME_ORDER_SCRIPT_ARGS
+    --cl-ord-id-file "${MOEX_TEST_OUTPUT_DIR}/twime-cl-ord-id-moex_twime_order_script_args.mark"
+    --profile-id twime_order_script_cli
+    --endpoint-host 127.0.0.1
+    --endpoint-port 9
+    --scenario-id twime_live_test_order_script
+    --order-script "${MOEX_SOURCE_ROOT}/tests/fixtures/twime/order_script_example.txt"
+    --order-security-id 347990
+    --order-account TST0001
+    --validate-only)
+add_test(
+    NAME twime_cert_runner_order_script_requires_order_arm
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_SCRIPT_ARGS}
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-script-unarmed")
+set_tests_properties(twime_cert_runner_order_script_requires_order_arm PROPERTIES WILL_FAIL TRUE)
+add_test(
+    NAME twime_cert_runner_order_script_validates
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_SCRIPT_ARGS}
+        --armed-test-order-send
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-script-armed")
+add_test(
+    NAME twime_cert_runner_order_script_refuses_single_order_flags
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        ${MOEX_TWIME_ORDER_SCRIPT_ARGS}
+        --armed-test-order-send
+        --order-side buy
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-script-side")
+set_tests_properties(twime_cert_runner_order_script_refuses_single_order_flags PROPERTIES WILL_FAIL TRUE)
+add_test(
+    NAME twime_cert_runner_hold_needs_heartbeat_scenario
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        --profile-id twime_hold_cli
+        --endpoint-host 127.0.0.1
+        --endpoint-port 9
+        --scenario-id twime_live_test_session_establish
+        --hold-ms 1000
+        --validate-only
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-hold-establish")
+set_tests_properties(twime_cert_runner_hold_needs_heartbeat_scenario PROPERTIES WILL_FAIL TRUE)
 
 add_test(
     NAME spec_indexer_local_fixture

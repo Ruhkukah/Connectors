@@ -12,10 +12,10 @@ int main() {
         config.session_id = "byte_stream_fragmentation_test";
         moex::twime_trade::transport::TwimeScriptedTransport transport;
         moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-        moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+        moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
         moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
-        session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+        session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
         static_cast<void>(transport.drain_written_bytes());
 
         auto ack = moex::twime_trade::test::make_request("EstablishmentAck");

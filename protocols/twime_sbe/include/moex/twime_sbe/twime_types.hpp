@@ -60,8 +60,12 @@ struct TwimeFieldValue {
     std::int64_t signed_value{0};
     std::uint64_t unsigned_value{0};
     TwimeDecimal5 decimal5{};
-    std::array<char, 25> string_bytes{};
+    // Holds string field values (at most 25 characters on the wire) and enum and set names, the longest of
+    // which in the schema has 27 characters.
+    std::array<char, 32> string_bytes{};
     std::uint8_t string_length{0};
+    // Set when string() was given more characters than any TWIME string field holds; encoding then fails.
+    bool string_truncated{false};
 
     static TwimeFieldValue signed_integer(std::int64_t value) noexcept;
     static TwimeFieldValue unsigned_integer(std::uint64_t value) noexcept;
@@ -138,6 +142,7 @@ inline TwimeFieldValue TwimeFieldValue::string(std::string_view value) noexcept 
     TwimeFieldValue out;
     out.kind = TwimeValueKind::String;
     out.string_length = static_cast<std::uint8_t>(std::min<std::size_t>(value.size(), out.string_bytes.size()));
+    out.string_truncated = value.size() > out.string_bytes.size();
     std::fill(out.string_bytes.begin(), out.string_bytes.end(), '\0');
     std::copy_n(value.begin(), out.string_length, out.string_bytes.begin());
     return out;

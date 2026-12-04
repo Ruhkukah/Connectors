@@ -1,5 +1,6 @@
 #pragma once
 
+#include "moex/twime_trade/twime_fake_transport.hpp"
 #include "moex/twime_trade/twime_session.hpp"
 #include "moex/twime_trade/transport/twime_tcp_config.hpp"
 
@@ -23,14 +24,8 @@ inline std::vector<std::byte> encode_bytes(const moex::twime_sbe::TwimeEncodeReq
     return bytes;
 }
 
-inline void script_message(TwimeFakeTransport& transport, const moex::twime_sbe::TwimeEncodeRequest& request,
-                           std::uint64_t sequence_number = 0, bool consumes_sequence = false) {
-    const auto bytes = encode_bytes(request);
-    transport.script_inbound_frame(TwimeFakeTransportFrame{
-        .bytes = bytes,
-        .sequence_number = sequence_number,
-        .consumes_sequence = consumes_sequence,
-    });
+inline void script_message(TwimeFakeTransport& transport, const moex::twime_sbe::TwimeEncodeRequest& request) {
+    transport.script_inbound_frame(TwimeFakeTransportFrame{.bytes = encode_bytes(request)});
 }
 
 inline moex::twime_sbe::DecodedTwimeMessage decode_bytes(std::span<const std::byte> bytes) {
@@ -51,6 +46,38 @@ inline const moex::twime_sbe::DecodedTwimeField* find_field(const moex::twime_sb
     return nullptr;
 }
 
+// The exchange's reply header to a RetransmitRequest, as specification 3.1.6 defines it: NextSeqNo is the number
+// of the first retransmitted message, Count the number of messages, RequestTimestamp the request's Timestamp.
+inline moex::twime_sbe::TwimeEncodeRequest
+make_retransmission_reply(const moex::twime_sbe::DecodedTwimeMessage& retransmit_request) {
+    auto reply = make_request("Retransmission");
+    for (auto& field : reply.fields) {
+        if (field.name == "NextSeqNo") {
+            field.value = moex::twime_sbe::TwimeFieldValue::unsigned_integer(
+                find_field(retransmit_request, "FromSeqNo")->value.unsigned_value);
+        } else if (field.name == "Count") {
+            field.value = moex::twime_sbe::TwimeFieldValue::unsigned_integer(
+                find_field(retransmit_request, "Count")->value.unsigned_value);
+        } else if (field.name == "RequestTimestamp") {
+            field.value = moex::twime_sbe::TwimeFieldValue::timestamp(
+                find_field(retransmit_request, "Timestamp")->value.unsigned_value);
+        }
+    }
+    return reply;
+}
+
+// The reply to the last RetransmitRequest the session sent.
+inline moex::twime_sbe::TwimeEncodeRequest make_retransmission_reply(const TwimeSession& session) {
+    const auto entries = session.outbound_journal().entries();
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        if (it->message_name == "RetransmitRequest") {
+            return make_retransmission_reply(decode_bytes(it->bytes));
+        }
+    }
+    moex::twime_sbe::test::require(false, "no RetransmitRequest was sent");
+    return {};
+}
+
 inline const TwimeSessionEvent* find_last_event(const std::vector<TwimeSessionEvent>& events,
                                                 TwimeSessionEventType type) {
     for (auto it = events.rbegin(); it != events.rend(); ++it) {
@@ -59,6 +86,13 @@ inline const TwimeSessionEvent* find_last_event(const std::vector<TwimeSessionEv
         }
     }
     return nullptr;
+}
+
+// The result points into `events`, so a temporary list (such as `session.drain_events()`) would leave it dangling.
+const TwimeSessionEvent* find_last_event(std::vector<TwimeSessionEvent>&& events, TwimeSessionEventType type) = delete;
+
+inline bool has_event(const std::vector<TwimeSessionEvent>& events, TwimeSessionEventType type) {
+    return find_last_event(events, type) != nullptr;
 }
 
 inline void require_state(TwimeSessionState actual, TwimeSessionState expected, const std::string& message) {

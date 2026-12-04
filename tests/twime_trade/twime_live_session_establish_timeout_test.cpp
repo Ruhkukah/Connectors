@@ -16,7 +16,7 @@ int main() {
         auto config = moex::twime_trade::test::make_live_session_config(server.port(), "phase2f_live_timeout");
         config.policy.establish_deadline_ms = 100;
         TwimeInMemorySessionPersistenceStore persistence;
-        TwimeFakeClock clock(0);
+        TwimeSessionClock clock(0);
         moex::twime_trade::test::ManualRunnerClock runner_clock;
 
         TwimeLiveSessionRunner runner(config, persistence, clock);

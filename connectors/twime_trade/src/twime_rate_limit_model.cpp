@@ -1,5 +1,7 @@
 #include "moex/twime_trade/twime_rate_limit_model.hpp"
 
+#include "twime_generated_messages.hpp"
+
 namespace moex::twime_trade {
 
 TwimeRateLimitModel::TwimeRateLimitModel(std::uint32_t max_total_messages_per_window,
@@ -80,7 +82,7 @@ void TwimeRateLimitModel::reset() noexcept {
 
 TwimeOutboundRateClassification
 classify_outbound_message(const moex::twime_sbe::TwimeMessageMetadata& metadata) noexcept {
-    if (metadata.template_id == 5006) {
+    if (metadata.template_id == static_cast<std::uint16_t>(moex::twime_sbe::TwimeTemplateId::Sequence)) {
         return {
             .category = TwimeOutboundRateCategory::SessionHeartbeat,
             .counts_total_rate = true,

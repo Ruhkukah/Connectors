@@ -1,16 +1,26 @@
 #include "moex/twime_trade/twime_cert_scenario_runner.hpp"
+#include "moex/twime_trade/twime_cl_ord_id_store.hpp"
+#include "moex/twime_trade/twime_live_order_check.hpp"
+#include "moex/twime_trade/twime_live_order_script.hpp"
 #include "moex/twime_trade/twime_live_session_runner.hpp"
+#include "moex/twime_trade/twime_manual_operator_gate.hpp"
 #include "moex/twime_trade/twime_session.hpp"
 #include "moex/twime_trade/transport/twime_credential_provider.hpp"
 #include "moex/twime_trade/transport/twime_credential_redaction.hpp"
 #include "moex/twime_trade/transport/twime_endpoint_resolver.hpp"
 #include "moex/twime_trade/transport/twime_test_network_gate.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <sstream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -43,7 +53,28 @@ struct RunnerArgs {
     std::uint32_t graceful_terminate_timeout_ms{3000};
     std::uint32_t connect_timeout_ms{10000};
     std::uint32_t terminate_timeout_ms{3000};
+
+    // twime_live_test_order_place_cancel only. Kept as text and checked together in make_order_check_plan.
+    bool armed_test_order_send{false};
+    std::string order_security_id;
+    std::string order_side;
+    std::string order_price;
+    std::string order_account;
+    std::string order_cl_ord_id;
+    std::uint32_t order_response_timeout_ms{5000};
+    // Both order scenarios: the login's durable ClOrdID mark (TwimeClOrdIdStore). Required.
+    std::string cl_ord_id_file;
+    // twime_live_test_order_script only.
+    std::string order_script;
+    std::uint32_t order_max_quantity{1};
+    // twime_live_test_session_heartbeat: how long to keep the session open once heartbeats flow.
+    std::uint32_t hold_ms{0};
 };
+
+constexpr std::string_view kOrderCheckScenario = "twime_live_test_order_place_cancel";
+constexpr std::string_view kOrderScriptScenario = "twime_live_test_order_script";
+constexpr std::uint32_t kMaxOrderQuantity = 10;
+constexpr std::uint32_t kMaxHoldMs = 3'600'000;
 
 std::string escape_json(std::string_view value) {
     std::string out;
@@ -96,8 +127,8 @@ std::string state_name(moex::twime_trade::TwimeSessionState state) {
     switch (state) {
     case TwimeSessionState::Created:
         return "Created";
-    case TwimeSessionState::ConnectingFake:
-        return "ConnectingFake";
+    case TwimeSessionState::Connecting:
+        return "Connecting";
     case TwimeSessionState::Establishing:
         return "Establishing";
     case TwimeSessionState::Active:
@@ -134,7 +165,92 @@ void write_summary_json(const fs::path& path, const std::vector<std::pair<std::s
 }
 
 bool is_live_session_scenario(std::string_view scenario_id) {
-    return scenario_id.rfind("twime_live_test_session_", 0) == 0;
+    return scenario_id.rfind("twime_live_test_session_", 0) == 0 || scenario_id == kOrderCheckScenario ||
+           scenario_id == kOrderScriptScenario;
+}
+
+bool order_flags_given(const RunnerArgs& args) {
+    return args.armed_test_order_send || !args.order_security_id.empty() || !args.order_side.empty() ||
+           !args.order_price.empty() || !args.order_account.empty() || !args.order_cl_ord_id.empty() ||
+           !args.order_script.empty() || args.order_max_quantity != 1 || !args.cl_ord_id_file.empty();
+}
+
+struct OrderCheckPlan {
+    moex::twime_trade::TwimeNewOrderParams order;
+    std::uint64_t cl_ord_id{0};
+};
+
+// Every field is required; nothing is defaulted except the ClOrdID, which comes from the wall clock in
+// milliseconds so that each run is above the last one.
+std::optional<OrderCheckPlan> make_order_check_plan(const RunnerArgs& args, std::string& error) {
+    OrderCheckPlan plan;
+    try {
+        std::size_t used = 0;
+        const auto security_id = std::stol(args.order_security_id, &used);
+        if (used != args.order_security_id.size() || security_id <= 0 ||
+            security_id > std::numeric_limits<std::int32_t>::max()) {
+            throw std::invalid_argument("security id");
+        }
+        plan.order.security_id = static_cast<std::int32_t>(security_id);
+    } catch (...) {
+        error = "--order-security-id must be a positive SecurityID";
+        return std::nullopt;
+    }
+
+    if (args.order_side == "buy") {
+        plan.order.side = moex::twime_trade::TwimeOrderSide::Buy;
+    } else if (args.order_side == "sell") {
+        plan.order.side = moex::twime_trade::TwimeOrderSide::Sell;
+    } else {
+        error = "--order-side must be buy or sell";
+        return std::nullopt;
+    }
+
+    const auto price = moex::twime_trade::twime_parse_decimal5(args.order_price);
+    if (!price.has_value()) {
+        error = "--order-price must be a decimal price with at most 5 decimals";
+        return std::nullopt;
+    }
+    plan.order.price_mantissa = *price;
+
+    if (args.order_account.size() != 7 ||
+        !std::all_of(args.order_account.begin(), args.order_account.end(),
+                     [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) != 0; })) {
+        error = "--order-account must be the 7-character client code";
+        return std::nullopt;
+    }
+    plan.order.account = args.order_account;
+    plan.order.quantity = 1;
+    plan.order.time_in_force = moex::twime_trade::TwimeOrderTimeInForce::Day;
+
+    if (args.order_cl_ord_id.empty()) {
+        plan.cl_ord_id = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                .count());
+    } else {
+        try {
+            std::size_t used = 0;
+            plan.cl_ord_id = std::stoull(args.order_cl_ord_id, &used);
+            if (used != args.order_cl_ord_id.size() || plan.cl_ord_id == 0) {
+                throw std::invalid_argument("cl_ord_id");
+            }
+        } catch (...) {
+            error = "--order-cl-ord-id must be a positive integer";
+            return std::nullopt;
+        }
+    }
+    return plan;
+}
+
+std::vector<std::pair<std::string, std::string>> order_plan_fields(const OrderCheckPlan& plan) {
+    return {
+        {"security_id", std::to_string(plan.order.security_id)},
+        {"side", plan.order.side == moex::twime_trade::TwimeOrderSide::Buy ? "buy" : "sell"},
+        {"price", moex::twime_trade::twime_format_decimal5(plan.order.price_mantissa)},
+        {"quantity", "1"},
+        {"time_in_force", "Day"},
+        {"order_cl_ord_id", std::to_string(plan.cl_ord_id)},
+    };
 }
 
 std::optional<RunnerArgs> parse_args(int argc, char** argv) {
@@ -255,6 +371,65 @@ std::optional<RunnerArgs> parse_args(int argc, char** argv) {
             args.terminate_timeout_ms = *parsed;
             continue;
         }
+        if (argument == "--armed-test-order-send") {
+            args.armed_test_order_send = true;
+            continue;
+        }
+        if (argument == "--order-security-id" && index + 1 < argc) {
+            args.order_security_id = argv[++index];
+            continue;
+        }
+        if (argument == "--order-side" && index + 1 < argc) {
+            args.order_side = argv[++index];
+            continue;
+        }
+        if (argument == "--order-price" && index + 1 < argc) {
+            args.order_price = argv[++index];
+            continue;
+        }
+        if (argument == "--order-account" && index + 1 < argc) {
+            args.order_account = argv[++index];
+            continue;
+        }
+        if (argument == "--order-cl-ord-id" && index + 1 < argc) {
+            args.order_cl_ord_id = argv[++index];
+            continue;
+        }
+        if (argument == "--cl-ord-id-file" && index + 1 < argc) {
+            args.cl_ord_id_file = argv[++index];
+            continue;
+        }
+        if (argument == "--order-script" && index + 1 < argc) {
+            args.order_script = argv[++index];
+            continue;
+        }
+        if (argument == "--order-max-quantity" && index + 1 < argc) {
+            const auto parsed = parse_u32(argv[++index]);
+            if (!parsed.has_value() || *parsed == 0 || *parsed > kMaxOrderQuantity) {
+                std::cerr << "invalid --order-max-quantity value (1 to " << kMaxOrderQuantity << ")\n";
+                return std::nullopt;
+            }
+            args.order_max_quantity = *parsed;
+            continue;
+        }
+        if (argument == "--hold-ms" && index + 1 < argc) {
+            const auto parsed = parse_u32(argv[++index]);
+            if (!parsed.has_value() || *parsed > kMaxHoldMs) {
+                std::cerr << "invalid --hold-ms value (at most " << kMaxHoldMs << ")\n";
+                return std::nullopt;
+            }
+            args.hold_ms = *parsed;
+            continue;
+        }
+        if (argument == "--order-response-timeout-ms" && index + 1 < argc) {
+            const auto parsed = parse_u32(argv[++index]);
+            if (!parsed.has_value() || *parsed == 0) {
+                std::cerr << "invalid --order-response-timeout-ms value\n";
+                return std::nullopt;
+            }
+            args.order_response_timeout_ms = *parsed;
+            continue;
+        }
         std::cerr << "unknown argument: " << argument << '\n';
         return std::nullopt;
     }
@@ -326,6 +501,360 @@ int run_scenario_mode(const RunnerArgs& args) {
     return 0;
 }
 
+// Moves the first ClOrdID above every one the login's mark file says may have been used. Validation only reads
+// the file; a live run locks it and reserves the first block.
+std::optional<std::uint64_t> durable_first_cl_ord_id(const RunnerArgs& args, std::uint64_t floor,
+                                                     std::unique_ptr<moex::twime_trade::TwimeClOrdIdStore>& store,
+                                                     std::string& error) {
+    if (args.cl_ord_id_file.empty()) {
+        error = "--cl-ord-id-file is required: it keeps the login's ClOrdIDs from repeating across runs";
+        return std::nullopt;
+    }
+    store = std::make_unique<moex::twime_trade::TwimeClOrdIdStore>(args.cl_ord_id_file);
+    const auto first = args.validate_only ? store->peek(floor) : store->start(floor);
+    if (!first.has_value()) {
+        error = "ClOrdID file: " + store->error();
+    }
+    return first;
+}
+
+int run_order_check(const RunnerArgs& args, const moex::twime_trade::transport::TwimeTcpConfig& tcp_config,
+                    const moex::twime_trade::transport::TwimeCredentialConfig& credential_config,
+                    const std::string& credentials, std::vector<std::string> log_lines, const fs::path& log_path,
+                    const fs::path& summary_path) {
+    namespace twime = moex::twime_trade;
+    const auto blocked = [&](const std::string& reason) {
+        log_lines.push_back("order_check_blocked=" + reason);
+        write_lines(log_path, log_lines);
+        write_summary_json(summary_path, {
+                                             {"profile_id", args.profile_id},
+                                             {"mode", "live_test_order"},
+                                             {"scenario_id", std::string(kOrderCheckScenario)},
+                                             {"status", "blocked"},
+                                             {"reason", reason},
+                                             {"log_path", log_path.string()},
+                                         });
+        std::cerr << reason << '\n';
+        return 1;
+    };
+
+    const auto gate =
+        twime::TwimeManualOperatorGate::validate_test_order_send(tcp_config, tcp_config.runtime_arm_state);
+    if (!gate.allowed) {
+        return blocked(gate.reason);
+    }
+    std::string plan_error;
+    auto plan = make_order_check_plan(args, plan_error);
+    if (!plan.has_value()) {
+        return blocked(plan_error);
+    }
+    std::unique_ptr<twime::TwimeClOrdIdStore> cl_ord_id_store;
+    const auto first_cl_ord_id = durable_first_cl_ord_id(args, plan->cl_ord_id, cl_ord_id_store, plan_error);
+    if (!first_cl_ord_id.has_value()) {
+        return blocked(plan_error);
+    }
+    plan->cl_ord_id = *first_cl_ord_id;
+
+    log_lines.push_back("[TEST-ORDER-SEND-ARMED]");
+    std::string plan_line = "order_plan";
+    for (const auto& [key, value] : order_plan_fields(*plan)) {
+        plan_line += " " + key + "=" + value;
+    }
+    log_lines.push_back(plan_line);
+
+    if (args.validate_only) {
+        log_lines.push_back("validate_only=true");
+        write_lines(log_path, log_lines);
+        std::vector<std::pair<std::string, std::string>> fields{
+            {"profile_id", args.profile_id},
+            {"mode", "live_test_order"},
+            {"scenario_id", std::string(kOrderCheckScenario)},
+            {"status", "validated"},
+        };
+        for (auto& field : order_plan_fields(*plan)) {
+            fields.push_back(std::move(field));
+        }
+        fields.emplace_back("log_path", log_path.string());
+        write_summary_json(summary_path, fields);
+        std::cout << "TWIME order check validated, nothing sent: " << log_path << '\n';
+        return 0;
+    }
+
+    twime::TwimeLiveSessionConfig live_config;
+    live_config.session.session_id = args.profile_id;
+    live_config.session.credentials = credentials.empty() ? "LOGIN" : credentials;
+    live_config.tcp = tcp_config;
+    live_config.credentials = credential_config;
+    // Never reconnects: a second session could not tell what the first one left behind.
+    live_config.policy.reconnect_enabled = false;
+    live_config.policy.establish_deadline_ms = args.establish_deadline_ms;
+    live_config.policy.graceful_terminate_timeout_ms = args.graceful_terminate_timeout_ms;
+
+    twime::TwimeSessionClock clock(0);
+    twime::TwimeFileSessionPersistenceStore persistence_store(args.output_dir / "state");
+    twime::TwimeLiveSessionRunner runner(live_config, persistence_store, clock);
+    twime::TwimeLiveOrderCheck check(
+        {
+            .order = plan->order,
+            .first_cl_ord_id = plan->cl_ord_id,
+            .session_active_timeout_ms = args.connect_timeout_ms,
+            .response_timeout_ms = args.order_response_timeout_ms,
+            .close_timeout_ms = args.terminate_timeout_ms,
+            .cl_ord_id_store = cl_ord_id_store.get(),
+        },
+        runner, clock);
+
+    if (check.start()) {
+        // A backstop for the loop itself; the check's own timeouts end it well before this.
+        const auto hard_stop =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(static_cast<std::uint64_t>(args.connect_timeout_ms) +
+                                      2ULL * args.order_response_timeout_ms + args.terminate_timeout_ms + 10000ULL);
+        while (check.poll_once()) {
+            if (std::chrono::steady_clock::now() >= hard_stop) {
+                log_lines.push_back("order check stopped at its time limit; the connection is closed");
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    const auto& result = check.result();
+    log_lines.insert(log_lines.end(), runner.operator_log_lines().begin(), runner.operator_log_lines().end());
+    log_lines.insert(log_lines.end(), check.log_lines().begin(), check.log_lines().end());
+    log_lines.insert(log_lines.end(), runner.cert_log_lines().begin(), runner.cert_log_lines().end());
+    write_lines(log_path, log_lines);
+
+    const auto elapsed = [](std::uint64_t from_ms, std::uint64_t to_ms) {
+        return from_ms != 0 && to_ms >= from_ms ? std::to_string(to_ms - from_ms) : std::string{};
+    };
+    std::vector<std::pair<std::string, std::string>> fields{
+        {"profile_id", args.profile_id},
+        {"mode", "live_test_order"},
+        {"scenario_id", std::string(kOrderCheckScenario)},
+        {"outcome", std::string(twime::twime_live_order_check_outcome_name(result.outcome))},
+        {"detail", result.detail},
+    };
+    for (auto& field : order_plan_fields(*plan)) {
+        fields.push_back(std::move(field));
+    }
+    fields.insert(fields.end(),
+                  {
+                      {"order_sent", result.order_cl_ord_id != 0 ? "true" : "false"},
+                      {"order_id", std::to_string(result.order_id)},
+                      {"cancel_cl_ord_id", std::to_string(result.cancel_cl_ord_id)},
+                      {"reject_code", std::to_string(result.reject_code)},
+                      {"filled_qty", std::to_string(result.filled_qty)},
+                      {"cancelled_qty", std::to_string(result.cancelled_qty)},
+                      {"refused_submit_status",
+                       result.refused_submit_status.has_value()
+                           ? std::string(twime::twime_order_submit_status_name(*result.refused_submit_status))
+                           : std::string{}},
+                      {"order_answer_ms", elapsed(result.order_sent_ms, result.order_answered_ms)},
+                      {"cancel_answer_ms", elapsed(result.cancel_sent_ms, result.cancel_answered_ms)},
+                      {"session_closed_cleanly", result.session_closed_cleanly ? "true" : "false"},
+                      {"final_state", state_name(runner.session().state())},
+                      {"bytes_read", std::to_string(runner.health_snapshot().bytes_read)},
+                      {"bytes_written", std::to_string(runner.health_snapshot().bytes_written)},
+                      {"log_path", log_path.string()},
+                  });
+    write_summary_json(summary_path, fields);
+
+    if (result.outcome != twime::TwimeLiveOrderCheckOutcome::PlacedAndCancelled) {
+        std::cerr << "TWIME order check outcome " << twime::twime_live_order_check_outcome_name(result.outcome) << ": "
+                  << result.detail << '\n';
+        return 1;
+    }
+    std::cout << "TWIME order check placed and cancelled one order: " << log_path << '\n';
+    return 0;
+}
+
+int run_order_script(const RunnerArgs& args, const moex::twime_trade::transport::TwimeTcpConfig& tcp_config,
+                     const moex::twime_trade::transport::TwimeCredentialConfig& credential_config,
+                     const std::string& credentials, std::vector<std::string> log_lines, const fs::path& log_path,
+                     const fs::path& summary_path) {
+    namespace twime = moex::twime_trade;
+    const auto blocked = [&](const std::string& reason) {
+        log_lines.push_back("order_script_blocked=" + reason);
+        write_lines(log_path, log_lines);
+        write_summary_json(summary_path, {
+                                             {"profile_id", args.profile_id},
+                                             {"mode", "live_test_order_script"},
+                                             {"scenario_id", std::string(kOrderScriptScenario)},
+                                             {"status", "blocked"},
+                                             {"reason", reason},
+                                             {"log_path", log_path.string()},
+                                         });
+        std::cerr << reason << '\n';
+        return 1;
+    };
+
+    const auto gate =
+        twime::TwimeManualOperatorGate::validate_test_order_send(tcp_config, tcp_config.runtime_arm_state);
+    if (!gate.allowed) {
+        return blocked(gate.reason);
+    }
+    if (!args.order_side.empty() || !args.order_price.empty()) {
+        return blocked("--order-side and --order-price belong to " + std::string(kOrderCheckScenario) +
+                       "; the script states each order");
+    }
+    if (args.order_script.empty()) {
+        return blocked("--order-script is required");
+    }
+    std::ifstream script_file(args.order_script);
+    if (!script_file) {
+        return blocked("cannot read --order-script " + args.order_script);
+    }
+    std::stringstream script_text;
+    script_text << script_file.rdbuf();
+    const auto parsed = twime::twime_parse_order_script(script_text.str());
+    if (!parsed.error.empty()) {
+        return blocked("order script: " + parsed.error);
+    }
+
+    // The same checks as the one-order check for the fields they share.
+    RunnerArgs plan_args = args;
+    plan_args.order_side = "buy";
+    plan_args.order_price = "1";
+    std::string plan_error;
+    const auto plan = make_order_check_plan(plan_args, plan_error);
+    if (!plan.has_value()) {
+        return blocked(plan_error);
+    }
+    std::unique_ptr<twime::TwimeClOrdIdStore> cl_ord_id_store;
+    const auto first_cl_ord_id = durable_first_cl_ord_id(args, plan->cl_ord_id, cl_ord_id_store, plan_error);
+    if (!first_cl_ord_id.has_value()) {
+        return blocked(plan_error);
+    }
+
+    twime::TwimeLiveOrderScriptConfig config{
+        .security_id = plan->order.security_id,
+        .account = plan->order.account,
+        .steps = parsed.steps,
+        .first_cl_ord_id = *first_cl_ord_id,
+        .max_quantity = args.order_max_quantity,
+        .max_steps = 200,
+        .session_active_timeout_ms = args.connect_timeout_ms,
+        .response_timeout_ms = args.order_response_timeout_ms,
+        .close_timeout_ms = args.terminate_timeout_ms,
+        .cl_ord_id_store = cl_ord_id_store.get(),
+    };
+    for (const auto& step : config.steps) {
+        if (step.action == twime::TwimeScriptAction::New && step.quantity > config.max_quantity) {
+            return blocked("quantity above --order-max-quantity " + std::to_string(config.max_quantity) + ": " +
+                           step.text);
+        }
+    }
+
+    log_lines.push_back("[TEST-ORDER-SEND-ARMED]");
+    log_lines.push_back("order_script security_id=" + std::to_string(config.security_id) +
+                        " steps=" + std::to_string(config.steps.size()) +
+                        " first_cl_ord_id=" + std::to_string(config.first_cl_ord_id) +
+                        " max_quantity=" + std::to_string(config.max_quantity));
+    for (std::size_t i = 0; i < config.steps.size(); ++i) {
+        log_lines.push_back("order_script_step " + std::to_string(i + 1) + ": " + config.steps[i].text);
+    }
+
+    if (args.validate_only) {
+        log_lines.push_back("validate_only=true");
+        write_lines(log_path, log_lines);
+        write_summary_json(summary_path, {
+                                             {"profile_id", args.profile_id},
+                                             {"mode", "live_test_order_script"},
+                                             {"scenario_id", std::string(kOrderScriptScenario)},
+                                             {"status", "validated"},
+                                             {"security_id", std::to_string(config.security_id)},
+                                             {"steps", std::to_string(config.steps.size())},
+                                             {"first_cl_ord_id", std::to_string(config.first_cl_ord_id)},
+                                             {"log_path", log_path.string()},
+                                         });
+        std::cout << "TWIME order script validated, nothing sent: " << log_path << '\n';
+        return 0;
+    }
+
+    twime::TwimeLiveSessionConfig live_config;
+    live_config.session.session_id = args.profile_id;
+    live_config.session.credentials = credentials.empty() ? "LOGIN" : credentials;
+    live_config.tcp = tcp_config;
+    live_config.credentials = credential_config;
+    // Never reconnects: a second session could not tell what the first one left behind.
+    live_config.policy.reconnect_enabled = false;
+    live_config.policy.establish_deadline_ms = args.establish_deadline_ms;
+    live_config.policy.graceful_terminate_timeout_ms = args.graceful_terminate_timeout_ms;
+
+    twime::TwimeSessionClock clock(0);
+    twime::TwimeFileSessionPersistenceStore persistence_store(args.output_dir / "state");
+    twime::TwimeLiveSessionRunner runner(live_config, persistence_store, clock);
+    twime::TwimeLiveOrderScript script(config, runner, clock);
+
+    if (script.start()) {
+        // A backstop for the loop itself: every step, a clean-up cancel for each order, settling and the close.
+        const std::uint64_t per_request = 2ULL * args.order_response_timeout_ms + config.settle_timeout_ms;
+        const auto hard_stop =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(static_cast<std::uint64_t>(args.connect_timeout_ms) +
+                                      per_request * config.steps.size() + args.terminate_timeout_ms + 10000ULL);
+        while (script.poll_once()) {
+            if (std::chrono::steady_clock::now() >= hard_stop) {
+                log_lines.push_back("order script stopped at its time limit; the connection is closed");
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    const auto& result = script.result();
+    log_lines.insert(log_lines.end(), runner.operator_log_lines().begin(), runner.operator_log_lines().end());
+    log_lines.insert(log_lines.end(), script.log_lines().begin(), script.log_lines().end());
+    log_lines.insert(log_lines.end(), runner.cert_log_lines().begin(), runner.cert_log_lines().end());
+    write_lines(log_path, log_lines);
+
+    std::vector<std::pair<std::string, std::string>> fields{
+        {"profile_id", args.profile_id},
+        {"mode", "live_test_order_script"},
+        {"scenario_id", std::string(kOrderScriptScenario)},
+        {"outcome", result.passed ? "passed" : "failed"},
+        {"detail", result.detail},
+        {"security_id", std::to_string(config.security_id)},
+        {"first_cl_ord_id", std::to_string(config.first_cl_ord_id)},
+    };
+    for (std::size_t i = 0; i < result.steps.size(); ++i) {
+        const auto& step = result.steps[i];
+        const auto prefix = "step_" + std::to_string(i + 1);
+        fields.emplace_back(prefix, step.text);
+        fields.emplace_back(prefix + "_outcome", std::string(twime::twime_script_step_outcome_name(step.outcome)));
+        fields.emplace_back(prefix + "_observed", step.observed);
+        fields.emplace_back(prefix + "_cl_ord_id", std::to_string(step.cl_ord_id));
+        fields.emplace_back(prefix + "_order_id", std::to_string(step.order_id));
+        fields.emplace_back(prefix + "_answer_ms", std::to_string(step.answer_ms));
+    }
+    std::string resting;
+    for (const auto id : result.orders_possibly_resting) {
+        resting += (resting.empty() ? "" : " ") + std::to_string(id);
+    }
+    fields.insert(fields.end(), {
+                                    {"cleanup_cancels_sent", std::to_string(result.cleanup_cancels_sent)},
+                                    {"cleanup_cancels_confirmed", std::to_string(result.cleanup_cancels_confirmed)},
+                                    {"orders_possibly_resting", resting},
+                                    {"outcome_unknown", result.outcome_unknown ? "true" : "false"},
+                                    {"bought_qty", std::to_string(result.bought_qty)},
+                                    {"sold_qty", std::to_string(result.sold_qty)},
+                                    {"net_position", std::to_string(result.net_position)},
+                                    {"session_closed_cleanly", result.session_closed_cleanly ? "true" : "false"},
+                                    {"final_state", state_name(runner.session().state())},
+                                    {"bytes_read", std::to_string(runner.health_snapshot().bytes_read)},
+                                    {"bytes_written", std::to_string(runner.health_snapshot().bytes_written)},
+                                    {"log_path", log_path.string()},
+                                });
+    write_summary_json(summary_path, fields);
+    if (!result.passed) {
+        std::cerr << "TWIME order script failed: " << result.detail << '\n';
+        return 1;
+    }
+    std::cout << "TWIME order script passed: " << log_path << '\n';
+    return 0;
+}
+
 int run_profile_mode(const RunnerArgs& args) {
     namespace transport = moex::twime_trade::transport;
 
@@ -340,6 +869,7 @@ int run_profile_mode(const RunnerArgs& args) {
         args.block_private_nonlocal_networks_by_default;
     tcp_config.runtime_arm_state.test_network_armed = args.armed_test_network;
     tcp_config.runtime_arm_state.test_session_armed = args.armed_test_session;
+    tcp_config.runtime_arm_state.test_order_send_armed = args.armed_test_order_send;
 
     const auto validation =
         transport::TwimeTestNetworkGate(tcp_config.runtime_arm_state, tcp_config).validate_before_open();
@@ -412,6 +942,51 @@ int run_profile_mode(const RunnerArgs& args) {
         return 1;
     }
 
+    const bool order_check = scenario_id == kOrderCheckScenario;
+    const bool order_script = scenario_id == kOrderScriptScenario;
+    if (order_flags_given(args) && !order_check && !order_script) {
+        const std::string reason = "order flags apply only to scenarios " + std::string(kOrderCheckScenario) + " and " +
+                                   std::string(kOrderScriptScenario);
+        write_lines(log_path, log_lines);
+        write_summary_json(summary_path, {
+                                             {"profile_id", args.profile_id},
+                                             {"mode", "live_test_session"},
+                                             {"status", "blocked"},
+                                             {"reason", reason},
+                                             {"log_path", log_path.string()},
+                                         });
+        std::cerr << reason << '\n';
+        return 1;
+    }
+    if (order_check && (!args.order_script.empty() || args.order_max_quantity != 1)) {
+        const std::string reason =
+            "--order-script and --order-max-quantity belong to " + std::string(kOrderScriptScenario);
+        write_lines(log_path, log_lines);
+        write_summary_json(summary_path, {
+                                             {"profile_id", args.profile_id},
+                                             {"mode", "live_test_order"},
+                                             {"status", "blocked"},
+                                             {"reason", reason},
+                                             {"log_path", log_path.string()},
+                                         });
+        std::cerr << reason << '\n';
+        return 1;
+    }
+    if (args.hold_ms != 0 && scenario_id != "twime_live_test_session_heartbeat") {
+        std::cerr << "--hold-ms applies only to twime_live_test_session_heartbeat\n";
+        return 1;
+    }
+    if (order_script) {
+        return run_order_script(args, tcp_config, credential_config,
+                                credentials.has_value() ? credentials->credentials : std::string{},
+                                std::move(log_lines), log_path, summary_path);
+    }
+    if (order_check) {
+        return run_order_check(args, tcp_config, credential_config,
+                               credentials.has_value() ? credentials->credentials : std::string{}, std::move(log_lines),
+                               log_path, summary_path);
+    }
+
     if (args.validate_only) {
         log_lines.push_back("validate_only=true");
         write_lines(log_path, log_lines);
@@ -435,7 +1010,7 @@ int run_profile_mode(const RunnerArgs& args) {
     live_config.policy.establish_deadline_ms = args.establish_deadline_ms;
     live_config.policy.graceful_terminate_timeout_ms = args.graceful_terminate_timeout_ms;
 
-    moex::twime_trade::TwimeFakeClock clock(0);
+    moex::twime_trade::TwimeSessionClock clock(0);
     moex::twime_trade::TwimeFileSessionPersistenceStore persistence_store(args.output_dir / "state");
     moex::twime_trade::TwimeLiveSessionRunner runner(live_config, persistence_store, clock);
 
@@ -503,10 +1078,36 @@ int run_profile_mode(const RunnerArgs& args) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
+    // Keeps a heartbeat session open for --hold-ms; any state other than Active ends the hold as a failure.
+    std::uint64_t hold_heartbeats_sent = 0;
+    std::uint64_t hold_heartbeats_received = 0;
+    if (success && args.hold_ms != 0) {
+        const auto hold_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(args.hold_ms);
+        const auto sent_before = runner.health_snapshot().heartbeat_sent;
+        const auto received_before = runner.health_snapshot().heartbeat_received;
+        while (std::chrono::steady_clock::now() < hold_end) {
+            const auto poll_result = runner.poll_once();
+            if (!poll_result.ok) {
+                failure_reason = "during the hold: " + poll_result.message;
+                success = false;
+                break;
+            }
+            if (runner.health_snapshot().state != moex::twime_trade::TwimeSessionState::Active) {
+                failure_reason = "the session left Active during the hold: " +
+                                 std::string(state_name(runner.health_snapshot().state));
+                success = false;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        hold_heartbeats_sent = runner.health_snapshot().heartbeat_sent - sent_before;
+        hold_heartbeats_received = runner.health_snapshot().heartbeat_received - received_before;
+    }
+
     const bool stop_after_active = scenario_id == "twime_live_test_session_establish" ||
                                    scenario_id == "twime_live_test_session_heartbeat" ||
                                    scenario_id == "twime_live_test_session_terminate";
-    if (success && stop_after_active) {
+    if (stop_after_active && (success || args.hold_ms != 0)) {
         (void)runner.request_stop();
         const auto terminate_deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(args.terminate_timeout_ms);
@@ -533,6 +1134,9 @@ int run_profile_mode(const RunnerArgs& args) {
                                          {"mode", live_session ? "live_test_session" : "test_endpoint_connect"},
                                          {"scenario_id", scenario_id},
                                          {"final_state", state_name(runner.health_snapshot().state)},
+                                         {"hold_ms", std::to_string(args.hold_ms)},
+                                         {"hold_heartbeats_sent", std::to_string(hold_heartbeats_sent)},
+                                         {"hold_heartbeats_received", std::to_string(hold_heartbeats_received)},
                                          {"bytes_read", std::to_string(runner.health_snapshot().bytes_read)},
                                          {"bytes_written", std::to_string(runner.health_snapshot().bytes_written)},
                                          {"log_path", log_path.string()},

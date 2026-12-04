@@ -12,10 +12,10 @@ int main() {
             config.keepalive_interval_ms = 2000;
             moex::twime_trade::TwimeFakeTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
-            session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+            session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
             moex::twime_sbe::test::require(session.state() == moex::twime_trade::TwimeSessionState::Establishing,
                                            "session did not enter Establishing");
             moex::twime_sbe::test::require(session.outbound_journal().size() == 1, "Establish was not journaled");
@@ -61,11 +61,12 @@ int main() {
                                                        .last_establishment_id = 1'715'000'000'000'000'001ULL,
                                                        .recovery_epoch = 3,
                                                        .last_clean_shutdown = false,
+                                                       .last_activity_ms = 1'715'000'000,
                                                    });
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
-            session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+            session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
 
             auto ack = moex::twime_trade::test::make_request("EstablishmentAck");
             for (auto& field : ack.fields) {
@@ -104,10 +105,10 @@ int main() {
                                                        .recovery_epoch = 4,
                                                        .last_clean_shutdown = false,
                                                    });
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
-            session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+            session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
 
             auto ack = moex::twime_trade::test::make_request("EstablishmentAck");
             for (auto& field : ack.fields) {
@@ -138,10 +139,10 @@ int main() {
                                                        .recovery_epoch = 5,
                                                        .last_clean_shutdown = false,
                                                    });
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
-            session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+            session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
 
             auto ack = moex::twime_trade::test::make_request("EstablishmentAck");
             for (auto& field : ack.fields) {

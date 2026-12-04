@@ -54,4 +54,22 @@ TwimeManualOperatorGate::validate_session_start(const transport::TwimeTcpConfig&
     return {.allowed = true};
 }
 
+TwimeManualOperatorGateResult
+TwimeManualOperatorGate::validate_test_order_send(const transport::TwimeTcpConfig& config,
+                                                  const transport::TwimeRuntimeArmState& arm_state) {
+    if (config.environment != transport::TwimeTcpEnvironment::Test || arm_state.prod_armed) {
+        return blocked(transport::TwimeTransportErrorCode::EnvironmentBlocked,
+                       "TWIME orders may be sent only on a TEST session");
+    }
+    const auto session_gate = validate_session_start(config, arm_state);
+    if (!session_gate.allowed) {
+        return session_gate;
+    }
+    if (!arm_state.test_order_send_armed) {
+        return blocked(transport::TwimeTransportErrorCode::LocalOnlyViolation,
+                       "sending TWIME orders on TEST requires --armed-test-order-send");
+    }
+    return {.allowed = true};
+}
+
 } // namespace moex::twime_trade

@@ -46,6 +46,8 @@ class TwimeTcpTransport final : public ITwimeByteTransport {
     std::function<TimePoint()> time_source_{};
     TimePoint last_open_attempt_{};
     bool has_last_open_attempt_{false};
+    // Set after a short read: the kernel buffer was empty at that moment.
+    bool read_drained_{false};
 };
 
 } // namespace moex::twime_trade::transport

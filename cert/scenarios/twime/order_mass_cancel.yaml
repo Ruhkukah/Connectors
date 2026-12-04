@@ -1,0 +1,15 @@
+scenario_id: twime_order_mass_cancel
+title: Synthetic TWIME mass cancel
+metadata:
+  owner: phase2g
+  mode: fake_transport
+steps:
+  - step_id: establish
+    action: connect and inject EstablishmentAck
+    expected: session becomes Active
+  - step_id: mass_cancel
+    action: submit OrderMassCancelRequest for one futures instrument
+    expected: request is sent with ClOrdID 1
+  - step_id: mass_cancel_response
+    action: inject OrderMassCancelResponse
+    expected: request is Accepted with the affected-order count

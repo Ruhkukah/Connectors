@@ -1,0 +1,18 @@
+scenario_id: twime_order_new_accept_fill
+title: Synthetic TWIME new day order accepted and filled
+metadata:
+  owner: phase2g
+  mode: fake_transport
+steps:
+  - step_id: establish
+    action: connect and inject EstablishmentAck
+    expected: session becomes Active
+  - step_id: new_order
+    action: submit a day NewOrderSingle through the order flow
+    expected: request is sent with ClOrdID 1 and awaits its response
+  - step_id: accept
+    action: inject NewOrderSingleResponse
+    expected: request is Accepted and the order is tracked as Active
+  - step_id: fill
+    action: inject ExecutionSingleReport with zero remaining quantity
+    expected: order is tracked as Filled

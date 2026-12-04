@@ -88,6 +88,8 @@ inline void pump_runner_until(TwimeLiveSessionRunner& runner, ManualRunnerClock&
 
 inline std::filesystem::path temp_state_dir(std::string_view name) {
     const auto path = std::filesystem::path(MOEX_SOURCE_ROOT) / "build" / "test-output" / std::string(name);
+    // Start empty: a state file left by an earlier run would change what the test sees.
+    std::filesystem::remove_all(path);
     std::filesystem::create_directories(path);
     return path;
 }

@@ -14,10 +14,10 @@ int main() {
         moex::twime_trade::transport::TwimeTcpTransport transport(
             moex::twime_trade::test::make_local_tcp_config(server.port()));
         moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-        moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+        moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
         moex::twime_trade::TwimeSession session(session_config, transport, recovery_store, clock);
 
-        session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+        session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
         const auto establish_bytes =
             moex::twime_trade::test::wait_for_establish(server, session, session_config, clock);
         const auto decoded = moex::twime_trade::test::decode_streamed_frames(establish_bytes);

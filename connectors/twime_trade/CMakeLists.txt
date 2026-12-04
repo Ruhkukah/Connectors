@@ -1,8 +1,12 @@
 add_library(moex_twime_trade STATIC
     src/twime_cert_scenario_runner.cpp
+    src/twime_cl_ord_id_store.cpp
     src/twime_fake_transport.cpp
+    src/twime_live_order_check.cpp
+    src/twime_live_order_script.cpp
     src/twime_live_session_runner.cpp
     src/twime_manual_operator_gate.cpp
+    src/twime_order_flow.cpp
     src/twime_rate_limit_model.cpp
     src/twime_recovery_state.cpp
     src/twime_sequence_state.cpp

@@ -11,7 +11,7 @@ Implemented in Phase 2B:
 - fake transport with scripted inbound frames and peer-close events
 - TWIME session states:
   - `Created`
-  - `ConnectingFake`
+  - `Connecting`
   - `Establishing`
   - `Active`
   - `Terminating`
@@ -87,7 +87,7 @@ Phase 2B currently models these session-level messages:
 
 Modeled behavior:
 
-- `ConnectFake` emits `Establish` from config and enters `Establishing`
+- `Connect` emits `Establish` from config and enters `Establishing`
 - outbound client `Sequence` heartbeats encode `NextSeqNo=null`
 - inbound server `Sequence` may carry `NextSeqNo` and can trigger synthetic gap detection
 - `EstablishmentAck.NextSeqNo` initializes or reconciles the next expected inbound application message number
@@ -109,7 +109,7 @@ Modeled behavior:
 - fake recovery returns to `Active` only after the expected retransmitted application messages have been processed
 - `FloodReject`, `SessionReject`, and `BusinessMessageReject` are surfaced as deterministic session/application events
 - `BusinessMessageReject` is surfaced but marked non-recoverable in journal metadata
-- repeated `ConnectFake` attempts are rejected for `1000 ms` after the previous establish attempt in the fake clock model
+- repeated `Connect` attempts are rejected for `1000 ms` after the previous establish attempt in the fake clock model
 
 ## Fake Clock and Timers
 
@@ -118,7 +118,7 @@ There are no wall-clock timers in Phase 2B.
 Time is modeled with:
 
 ```cpp
-TwimeFakeClock clock;
+TwimeSessionClock clock;
 clock.advance(milliseconds);
 session.on_timer_tick();
 ```

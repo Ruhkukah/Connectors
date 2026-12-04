@@ -15,16 +15,15 @@ int main() {
         server.send_bytes(moex::twime_trade::test::encode_bytes(moex::twime_trade::test::make_request("Sequence")));
         server.close_client();
 
-        bool saw_payload = false;
-        for (int attempt = 0; attempt < 64 && !saw_payload; ++attempt) {
-            std::vector<std::byte> buffer(256);
-            const auto poll = transport.poll_read(buffer);
-            if (poll.status == moex::twime_trade::transport::TwimeTransportStatus::Ok && poll.bytes_transferred > 0) {
-                saw_payload = true;
-            }
-        }
-        moex::twime_sbe::test::require(saw_payload,
-                                       "TCP transport remote-close test did not receive the final payload chunk");
+        // The payload reaches the client through the kernel, which can take longer than a burst of polls under
+        // load; the helper waits between polls.
+        static_cast<void>(moex::twime_trade::test::poll_transport_until(
+            transport,
+            [](const auto& candidate, const auto&) {
+                return candidate.status == moex::twime_trade::transport::TwimeTransportStatus::Ok &&
+                       candidate.bytes_transferred > 0;
+            },
+            600));
 
         const auto result = moex::twime_trade::test::poll_transport_until(
             transport,

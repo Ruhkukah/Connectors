@@ -13,16 +13,16 @@ int main() {
             moex::twime_trade::transport::TwimeScriptedTransport transport;
             transport.set_max_write_size(5);
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
-            session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+            session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
             moex::twime_trade::test::require_state(session.state(), moex::twime_trade::TwimeSessionState::Establishing,
                                                    "byte-stream session did not enter Establishing");
 
             const auto written = transport.drain_written_bytes();
             const auto outbound_messages = moex::twime_trade::test::decode_streamed_frames(written);
-            moex::twime_sbe::test::require(outbound_messages.size() == 1, "ConnectFake must emit one Establish frame");
+            moex::twime_sbe::test::require(outbound_messages.size() == 1, "Connect must emit one Establish frame");
             moex::twime_sbe::test::require(outbound_messages.front().metadata->name == "Establish",
                                            "first outbound byte-stream frame must be Establish");
 
@@ -54,10 +54,10 @@ int main() {
             config.session_id = "byte_stream_remote_close_test";
             moex::twime_trade::transport::TwimeScriptedTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
-            session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+            session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
             static_cast<void>(transport.drain_written_bytes());
 
             auto ack = moex::twime_trade::test::make_request("EstablishmentAck");
@@ -86,10 +86,10 @@ int main() {
             config.session_id = "byte_stream_fault_test";
             moex::twime_trade::transport::TwimeScriptedTransport transport;
             moex::twime_trade::TwimeInMemoryRecoveryStateStore recovery_store;
-            moex::twime_trade::TwimeFakeClock clock(1'715'000'000);
+            moex::twime_trade::TwimeSessionClock clock(1'715'000'000);
             moex::twime_trade::TwimeSession session(config, transport, recovery_store, clock);
 
-            session.apply_command({moex::twime_trade::TwimeSessionCommandType::ConnectFake});
+            session.apply_command({moex::twime_trade::TwimeSessionCommandType::Connect});
             static_cast<void>(transport.drain_written_bytes());
             transport.queue_read_fault();
             session.poll_transport();
