@@ -114,11 +114,18 @@ class Receipt {
         // last arbitrarily long on a quiet feed while the book stays in sync.
         if (!stream.instruments() || stream.needs_snapshot() || stream.unsynced()) {
             synced_since_.reset();
-        } else if (publishable) {
-            if (!first_sync_ms_)
-                first_sync_ms_ = (now - started_) / 1'000'000;
-            if (!synced_since_)
-                synced_since_ = now;
+        } else {
+            // Every instrument is whole, whether or not an update has been applied yet.
+            // On a quiet feed this can come long before first_sync_ms.
+            if (!book_synced_ms_)
+                book_synced_ms_ = (now - started_) / 1'000'000;
+            // first_sync_ms and the continuous clock also need an applied update.
+            if (publishable) {
+                if (!first_sync_ms_)
+                    first_sync_ms_ = (now - started_) / 1'000'000;
+                if (!synced_since_)
+                    synced_since_ = now;
+            }
         }
         if (snapshots_joined_ == stream.needs_snapshot() || (!stream.needs_snapshot() && !stream.instruments()))
             return true;
@@ -158,10 +165,9 @@ class Receipt {
         std::printf(
             "RESULT {\"verdict\":\"%s\",\"stop_reason\":\"%s\",\"io_ok\":%s,\"all_four_legs\":%s,\"first_sync_ms\":",
             healthy ? "PASS" : "FAIL", stop_reason, io_ok_ ? "true" : "false", dual_feed ? "true" : "false");
-        if (first_sync_ms_)
-            std::printf("%" PRIu64, *first_sync_ms_);
-        else
-            std::printf("null");
+        print_ms(first_sync_ms_);
+        std::fputs(",\"book_synced_ms\":", stdout);
+        print_ms(book_synced_ms_);
         std::printf(
             ",\"applied\":%" PRIu64 ",\"instruments\":%zu,\"unsynced\":%zu,\"needs_snapshot\":%s,"
             "\"malformed\":%" PRIu64 ",\"unknown_templates\":%" PRIu64 ",\"unkeyed\":%" PRIu64 ",\"gaps\":%" PRIu64
@@ -198,11 +204,20 @@ class Receipt {
     [[nodiscard]] std::optional<std::uint64_t> first_sync_ms() const {
         return first_sync_ms_;
     }
+    [[nodiscard]] std::optional<std::uint64_t> book_synced_ms() const {
+        return book_synced_ms_;
+    }
     [[nodiscard]] std::uint64_t started() const {
         return started_;
     }
 
   private:
+    static void print_ms(const std::optional<std::uint64_t>& ms) {
+        if (ms)
+            std::printf("%" PRIu64, *ms);
+        else
+            std::fputs("null", stdout);
+    }
     bool io_error() {
         std::fprintf(stderr, "%s\n", receiver_.error().c_str());
         io_ok_ = false;
@@ -213,7 +228,7 @@ class Receipt {
     std::vector<std::uint64_t> received_, last_packet_ns_;
     moex::fast::UdpReceiver receiver_;
     std::uint64_t started_{now_ns()}, invalid_first_incrementals_{};
-    std::optional<std::uint64_t> first_sync_ms_, synced_since_;
+    std::optional<std::uint64_t> first_sync_ms_, book_synced_ms_, synced_since_;
     bool verify_;
     bool snapshots_joined_{true}, io_ok_{true};
 };
