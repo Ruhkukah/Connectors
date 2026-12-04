@@ -15,7 +15,7 @@ namespace {
 #define REQUIRE(condition)                                                                                             \
     do {                                                                                                               \
         if (!(condition))                                                                                              \
-            throw std::runtime_error(std::string(__func__) + ":" + std::to_string(__LINE__) + ": " #condition);       \
+            throw std::runtime_error(std::string(__func__) + ":" + std::to_string(__LINE__) + ": " #condition);        \
     } while (false)
 
 // Only what Receipt::update reads from a stream.
@@ -47,7 +47,7 @@ struct Fixture {
     }
 };
 
-// An open fragment (or a held reordered packet) for less than the grace period is
+// An open fragment (or a held reordered packet) is
 // ordinary traffic: the clock keeps its original start.
 void brief_hold_keeps_clock() {
     Fixture f;
@@ -58,25 +58,23 @@ void brief_hold_keeps_clock() {
         REQUIRE(f.step(1, false));
         REQUIRE(f.step(1, true));
     }
-    REQUIRE(f.step(1, false)); // one long fragment wait, still inside the grace period
+    REQUIRE(f.step(1, false));
     REQUIRE(f.step(899, false));
     REQUIRE(f.step(1, true));
     REQUIRE(f.receipt.synced_since() == since);
 }
 
-// Nothing complete to publish for longer than the grace period does restart the clock,
-// from the moment publication resumes.
-void long_hold_restarts_clock() {
+// A quiet feed may leave a healthy incremental message open across many polls.
+void long_fragment_keeps_clock() {
     Fixture f;
     REQUIRE(f.step(10, true));
     const auto since = f.receipt.synced_since();
+    REQUIRE(since && *since == f.t);
     REQUIRE(f.step(1, false));
-    REQUIRE(f.step(600, false));
+    REQUIRE(f.step(5000, false));
     REQUIRE(f.receipt.synced_since() == since);
-    REQUIRE(f.step(600, false)); // 1.2 s on hold
-    REQUIRE(!f.receipt.synced_since());
-    REQUIRE(f.step(5, true));
-    REQUIRE(f.receipt.synced_since() && *f.receipt.synced_since() == f.t);
+    REQUIRE(f.step(1, true));
+    REQUIRE(f.receipt.synced_since() == since);
 }
 
 // A real loss of sync restarts the clock at once, whatever the publish state.
@@ -126,7 +124,7 @@ void empty_stream_is_not_synced() {
 int main() {
     try {
         brief_hold_keeps_clock();
-        long_hold_restarts_clock();
+        long_fragment_keeps_clock();
         lost_sync_restarts_clock();
         first_sync_needs_publication();
         empty_stream_is_not_synced();
