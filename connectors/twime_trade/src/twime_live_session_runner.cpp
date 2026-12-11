@@ -259,8 +259,10 @@ void TwimeLiveSessionRunner::sync_session_clock() {
     if (delta.count() > 0) {
         session_clock_.advance(static_cast<std::uint64_t>(delta.count()));
         // Move by exactly what was counted, keeping the sub-millisecond rest for the next call. Setting it to
-        // `current` dropped that rest on every ~1 ms poll, and the session clock ran about 10% slow on TEST
-        // (a 60 s wait took 65.8 s; heartbeats meant for every 1000 ms went out about every 1100 ms).
+        // `current` dropped that rest on every poll. With the order script's ~1 ms polls the session clock ran
+        // about 10% slow on TEST (a 60 s wait took 65.8 s). Heartbeat holds poll every 10 ms and were not
+        // measurably affected (about 505 ms between heartbeats before and after); the 9 Dec MissedHeartbeat
+        // was fixed separately by sending heartbeats at half the keepalive interval.
         last_time_point_ += delta;
     }
 }

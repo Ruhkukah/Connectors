@@ -137,7 +137,8 @@ moex_add_twime_case_runner(twime_live_runner_tests tests/twime_trade
     twime_session_health_test twime_session_persistence_test twime_live_session_runner_test
     twime_live_session_reject_test twime_live_session_establish_timeout_test
     twime_live_session_reconnect_disabled_test twime_live_session_reconnect_enabled_test
-    twime_live_order_check_test twime_live_order_script_test twime_live_session_clock_test)
+    twime_live_order_check_test twime_live_order_script_test twime_live_session_clock_test
+    twime_heartbeat_gaps_test)
 
 add_custom_target(twime_codegen_check
     COMMAND "${MOEX_TOOLS_BUILD_DIR}/twime_codegen"
@@ -326,6 +327,7 @@ set_tests_properties(twime_cert_runner_requires_credentials_for_live_external_en
 # The live order check: validate-only runs on a loopback endpoint, so nothing is sent anywhere.
 set(MOEX_TWIME_ORDER_CHECK_ARGS
     --cl-ord-id-file "${MOEX_TEST_OUTPUT_DIR}/twime-cl-ord-id-moex_twime_order_check_args.mark"
+    --cl-ord-id-file-create
     --profile-id twime_order_check_cli
     --endpoint-host 127.0.0.1
     --endpoint-port 9
@@ -368,6 +370,7 @@ add_test(
 set_tests_properties(twime_cert_runner_order_flags_need_order_scenario PROPERTIES WILL_FAIL TRUE)
 set(MOEX_TWIME_ORDER_SCRIPT_ARGS
     --cl-ord-id-file "${MOEX_TEST_OUTPUT_DIR}/twime-cl-ord-id-moex_twime_order_script_args.mark"
+    --cl-ord-id-file-create
     --profile-id twime_order_script_cli
     --endpoint-host 127.0.0.1
     --endpoint-port 9
@@ -388,6 +391,23 @@ add_test(
         ${MOEX_TWIME_ORDER_SCRIPT_ARGS}
         --armed-test-order-send
         --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-script-armed")
+# A missing ClOrdID mark file stops the run unless --cl-ord-id-file-create says it is the login's first.
+add_test(
+    NAME twime_cert_runner_order_script_refuses_missing_mark
+    COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+        --cl-ord-id-file "${MOEX_TEST_OUTPUT_DIR}/twime-cl-ord-id-never-created.mark"
+        --profile-id twime_order_script_cli
+        --endpoint-host 127.0.0.1
+        --endpoint-port 9
+        --scenario-id twime_live_test_order_script
+        --order-script "${MOEX_SOURCE_ROOT}/tests/fixtures/twime/order_script_example.txt"
+        --order-security-id 347990
+        --order-account TST0001
+        --validate-only
+        --armed-test-order-send
+        --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-script-missing-mark")
+set_tests_properties(twime_cert_runner_order_script_refuses_missing_mark PROPERTIES
+    PASS_REGULAR_EXPRESSION "does not exist; a lost, restored or alternate mark file could repeat ClOrdIDs")
 add_test(
     NAME twime_cert_runner_order_script_refuses_single_order_flags
     COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"

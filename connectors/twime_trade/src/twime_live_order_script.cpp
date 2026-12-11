@@ -1008,7 +1008,10 @@ void TwimeLiveOrderScript::begin_cleanup(std::string reason) {
     }
     cleanup_order_id_ = 0;
     if (!cleanup_queue_.empty()) {
-        log("clean-up: " + std::to_string(cleanup_queue_.size()) + " order(s) still rest" +
+        // Clean-up only ever cancels this script's own resting orders (own_orders_), one OrderCancelRequest each;
+        // these requests are not in the written script, so the log says so.
+        log("clean-up (beyond the written script): " + std::to_string(cleanup_queue_.size()) +
+            " of this script's own order(s) still rest" +
             (reason.empty() ? std::string{} : " after: " + reason));
     }
     advance_cleanup();
@@ -1055,7 +1058,7 @@ void TwimeLiveOrderScript::advance_cleanup() {
         cleanup_order_id_ = id;
         pending_cl_ord_id_ = submitted.cl_ord_id;
         deadline_ms_ = now + config_.response_timeout_ms;
-        log("clean-up cancel sent: ClOrdID " + std::to_string(submitted.cl_ord_id) + ", OrderID " + std::to_string(id));
+        log("clean-up cancel sent (beyond the written script): ClOrdID " + std::to_string(submitted.cl_ord_id) + ", OrderID " + std::to_string(id));
         return;
     }
     close();

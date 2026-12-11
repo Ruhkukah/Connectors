@@ -1,6 +1,7 @@
 #include "moex/twime_trade/twime_cert_scenario_runner.hpp"
 #include "moex/twime_trade/twime_cl_ord_id_store.hpp"
 #include "moex/twime_trade/twime_live_order_check.hpp"
+#include "moex/twime_trade/twime_heartbeat_gaps.hpp"
 #include "moex/twime_trade/twime_live_order_script.hpp"
 #include "moex/twime_trade/twime_live_session_runner.hpp"
 #include "moex/twime_trade/twime_manual_operator_gate.hpp"
@@ -64,6 +65,9 @@ struct RunnerArgs {
     std::uint32_t order_response_timeout_ms{5000};
     // Both order scenarios: the login's durable ClOrdID mark (TwimeClOrdIdStore). Required.
     std::string cl_ord_id_file;
+    // Allows a ClOrdID mark file that does not exist yet: only for a login's very first order run. Without it a
+    // missing mark file stops the run, because a lost, restored or alternate file could repeat ClOrdIDs.
+    bool cl_ord_id_file_create{false};
     // twime_live_test_order_script only.
     std::string order_script;
     std::uint32_t order_max_quantity{1};
@@ -177,7 +181,8 @@ bool is_live_session_scenario(std::string_view scenario_id) {
 bool order_flags_given(const RunnerArgs& args) {
     return args.armed_test_order_send || !args.order_security_id.empty() || !args.order_side.empty() ||
            !args.order_price.empty() || !args.order_account.empty() || !args.order_cl_ord_id.empty() ||
-           !args.order_script.empty() || args.order_max_quantity != 1 || !args.cl_ord_id_file.empty();
+           !args.order_script.empty() || args.order_max_quantity != 1 || !args.cl_ord_id_file.empty() ||
+           args.cl_ord_id_file_create;
 }
 
 struct OrderCheckPlan {
@@ -404,6 +409,10 @@ std::optional<RunnerArgs> parse_args(int argc, char** argv) {
             args.cl_ord_id_file = argv[++index];
             continue;
         }
+        if (argument == "--cl-ord-id-file-create") {
+            args.cl_ord_id_file_create = true;
+            continue;
+        }
         if (argument == "--order-script" && index + 1 < argc) {
             args.order_script = argv[++index];
             continue;
@@ -540,6 +549,18 @@ std::optional<std::uint64_t> durable_first_cl_ord_id(const RunnerArgs& args, std
                                                      std::string& error) {
     if (args.cl_ord_id_file.empty()) {
         error = "--cl-ord-id-file is required: it keeps the login's ClOrdIDs from repeating across runs";
+        return std::nullopt;
+    }
+    std::error_code exists_error;
+    const bool mark_exists = fs::exists(args.cl_ord_id_file, exists_error);
+    if (exists_error) {
+        error = "cannot check the ClOrdID file " + args.cl_ord_id_file + ": " + exists_error.message();
+        return std::nullopt;
+    }
+    if (!mark_exists && !args.cl_ord_id_file_create) {
+        error = "the ClOrdID file " + args.cl_ord_id_file +
+                " does not exist; a lost, restored or alternate mark file could repeat ClOrdIDs. "
+                "Only for a login's first order run, add --cl-ord-id-file-create";
         return std::nullopt;
     }
     store = std::make_unique<moex::twime_trade::TwimeClOrdIdStore>(args.cl_ord_id_file);
@@ -1127,6 +1148,15 @@ int run_profile_mode(const RunnerArgs& args) {
     // Keeps a heartbeat session open for --hold-ms; any state other than Active ends the hold as a failure.
     std::uint64_t hold_heartbeats_sent = 0;
     std::uint64_t hold_heartbeats_received = 0;
+    // Gaps between heartbeats during the hold, ours and the exchange's, measured at the loop's 10 ms poll.
+    moex::twime_trade::TwimeHeartbeatGaps sent_gaps;
+    moex::twime_trade::TwimeHeartbeatGaps received_gaps;
+    const auto hold_start = std::chrono::steady_clock::now();
+    const auto hold_ms_now = [&hold_start] {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - hold_start)
+                .count());
+    };
     if (success && args.hold_ms != 0) {
         const auto hold_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(args.hold_ms);
         const auto sent_before = runner.health_snapshot().heartbeat_sent;
@@ -1151,6 +1181,8 @@ int run_profile_mode(const RunnerArgs& args) {
                 success = false;
                 break;
             }
+            sent_gaps.observe(hold_ms_now(), runner.health_snapshot().heartbeat_sent);
+            received_gaps.observe(hold_ms_now(), runner.health_snapshot().heartbeat_received);
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         hold_heartbeats_sent = runner.health_snapshot().heartbeat_sent - sent_before;
@@ -1190,6 +1222,13 @@ int run_profile_mode(const RunnerArgs& args) {
                                          {"hold_ms", std::to_string(args.hold_ms)},
                                          {"hold_heartbeats_sent", std::to_string(hold_heartbeats_sent)},
                                          {"hold_heartbeats_received", std::to_string(hold_heartbeats_received)},
+                                         {"hold_sent_gap_max_ms", std::to_string(sent_gaps.max_ms())},
+                                         {"hold_sent_gap_p99_ms", std::to_string(sent_gaps.percentile_ms(0.99))},
+                                         {"hold_sent_gaps_above_900_ms", std::to_string(sent_gaps.count_above(900))},
+                                         {"hold_received_gap_max_ms", std::to_string(received_gaps.max_ms())},
+                                         {"hold_received_gap_p99_ms",
+                                          std::to_string(received_gaps.percentile_ms(0.99))},
+                                         {"hold_gap_resolution_ms", "10"},
                                          {"bytes_read", std::to_string(runner.health_snapshot().bytes_read)},
                                          {"bytes_written", std::to_string(runner.health_snapshot().bytes_written)},
                                          {"log_path", log_path.string()},
