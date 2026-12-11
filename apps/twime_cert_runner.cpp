@@ -69,11 +69,16 @@ struct RunnerArgs {
     std::uint32_t order_max_quantity{1};
     // twime_live_test_session_heartbeat: how long to keep the session open once heartbeats flow.
     std::uint32_t hold_ms{0};
+    // KeepaliveInterval sent in Establish (certification step 1.1 uses 10000); MOEX accepts 1000 to 60000.
+    std::uint32_t keepalive_ms{1000};
+    // twime_live_test_session_heartbeat with --hold-ms: one operator RetransmitRequest once Active (step 2.8).
+    std::uint64_t retransmit_from{0};
+    std::uint32_t retransmit_count{0};
 };
 
 constexpr std::string_view kOrderCheckScenario = "twime_live_test_order_place_cancel";
 constexpr std::string_view kOrderScriptScenario = "twime_live_test_order_script";
-constexpr std::uint32_t kMaxOrderQuantity = 10;
+constexpr std::uint32_t kMaxOrderQuantity = 1000; // iceberg orders on TEST need 1000 lots; each run still sets its own --order-max-quantity
 constexpr std::uint32_t kMaxHoldMs = 3'600'000;
 
 std::string escape_json(std::string_view value) {
@@ -421,6 +426,33 @@ std::optional<RunnerArgs> parse_args(int argc, char** argv) {
             args.hold_ms = *parsed;
             continue;
         }
+        if (argument == "--keepalive-ms" && index + 1 < argc) {
+            const auto parsed = parse_u32(argv[++index]);
+            if (!parsed.has_value() || *parsed < 1000 || *parsed > 60000) {
+                std::cerr << "invalid --keepalive-ms value (1000 to 60000)\n";
+                return std::nullopt;
+            }
+            args.keepalive_ms = *parsed;
+            continue;
+        }
+        if (argument == "--retransmit-from" && index + 1 < argc) {
+            const auto parsed = parse_u32(argv[++index]);
+            if (!parsed.has_value() || *parsed == 0) {
+                std::cerr << "invalid --retransmit-from value\n";
+                return std::nullopt;
+            }
+            args.retransmit_from = *parsed;
+            continue;
+        }
+        if (argument == "--retransmit-count" && index + 1 < argc) {
+            const auto parsed = parse_u32(argv[++index]);
+            if (!parsed.has_value() || *parsed == 0 || *parsed > 10) {
+                std::cerr << "invalid --retransmit-count value (1 to 10)\n";
+                return std::nullopt;
+            }
+            args.retransmit_count = *parsed;
+            continue;
+        }
         if (argument == "--order-response-timeout-ms" && index + 1 < argc) {
             const auto parsed = parse_u32(argv[++index]);
             if (!parsed.has_value() || *parsed == 0) {
@@ -582,6 +614,7 @@ int run_order_check(const RunnerArgs& args, const moex::twime_trade::transport::
 
     twime::TwimeLiveSessionConfig live_config;
     live_config.session.session_id = args.profile_id;
+    live_config.session.keepalive_interval_ms = args.keepalive_ms;
     live_config.session.credentials = credentials.empty() ? "LOGIN" : credentials;
     live_config.tcp = tcp_config;
     live_config.credentials = credential_config;
@@ -774,6 +807,7 @@ int run_order_script(const RunnerArgs& args, const moex::twime_trade::transport:
 
     twime::TwimeLiveSessionConfig live_config;
     live_config.session.session_id = args.profile_id;
+    live_config.session.keepalive_interval_ms = args.keepalive_ms;
     live_config.session.credentials = credentials.empty() ? "LOGIN" : credentials;
     live_config.tcp = tcp_config;
     live_config.credentials = credential_config;
@@ -789,11 +823,17 @@ int run_order_script(const RunnerArgs& args, const moex::twime_trade::transport:
 
     if (script.start()) {
         // A backstop for the loop itself: every step, a clean-up cancel for each order, settling and the close.
+        // Wait steps add their own length, or the backstop would close the connection with orders resting.
         const std::uint64_t per_request = 2ULL * args.order_response_timeout_ms + config.settle_timeout_ms;
+        std::uint64_t waits_ms = 0;
+        for (const auto& step : config.steps) {
+            waits_ms += step.wait_ms;
+        }
         const auto hard_stop =
             std::chrono::steady_clock::now() +
             std::chrono::milliseconds(static_cast<std::uint64_t>(args.connect_timeout_ms) +
-                                      per_request * config.steps.size() + args.terminate_timeout_ms + 10000ULL);
+                                      per_request * config.steps.size() + waits_ms + args.terminate_timeout_ms +
+                                      10000ULL);
         while (script.poll_once()) {
             if (std::chrono::steady_clock::now() >= hard_stop) {
                 log_lines.push_back("order script stopped at its time limit; the connection is closed");
@@ -976,6 +1016,11 @@ int run_profile_mode(const RunnerArgs& args) {
         std::cerr << "--hold-ms applies only to twime_live_test_session_heartbeat\n";
         return 1;
     }
+    if ((args.retransmit_from != 0) != (args.retransmit_count != 0) ||
+        (args.retransmit_from != 0 && args.hold_ms == 0)) {
+        std::cerr << "--retransmit-from and --retransmit-count go together, with --hold-ms\n";
+        return 1;
+    }
     if (order_script) {
         return run_order_script(args, tcp_config, credential_config,
                                 credentials.has_value() ? credentials->credentials : std::string{},
@@ -1002,6 +1047,7 @@ int run_profile_mode(const RunnerArgs& args) {
 
     moex::twime_trade::TwimeLiveSessionConfig live_config;
     live_config.session.session_id = args.profile_id;
+    live_config.session.keepalive_interval_ms = args.keepalive_ms;
     live_config.session.credentials = credentials.has_value() ? credentials->credentials : "LOGIN";
     live_config.tcp = tcp_config;
     live_config.credentials = credential_config;
@@ -1085,7 +1131,14 @@ int run_profile_mode(const RunnerArgs& args) {
         const auto hold_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(args.hold_ms);
         const auto sent_before = runner.health_snapshot().heartbeat_sent;
         const auto received_before = runner.health_snapshot().heartbeat_received;
-        while (std::chrono::steady_clock::now() < hold_end) {
+        if (args.retransmit_from != 0) {
+            const auto asked = runner.request_retransmit(args.retransmit_from, args.retransmit_count);
+            if (!asked.ok) {
+                failure_reason = "RetransmitRequest: " + asked.message;
+                success = false;
+            }
+        }
+        while (success && std::chrono::steady_clock::now() < hold_end) {
             const auto poll_result = runner.poll_once();
             if (!poll_result.ok) {
                 failure_reason = "during the hold: " + poll_result.message;

@@ -227,6 +227,7 @@ class TwimeSession {
     void fault(TwimeSessionEvent event);
     void send_terminate();
     void send_heartbeat();
+    [[nodiscard]] std::uint64_t heartbeat_send_interval_ms() const noexcept;
     void request_retransmit_by_command(std::uint64_t from_seq_no, std::uint32_t count);
     void send_retransmit_request(std::uint64_t from_seq_no, std::uint32_t count);
 

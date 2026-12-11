@@ -140,6 +140,20 @@ TwimeLiveSessionRunResult TwimeLiveSessionRunner::poll_once() {
     return {.ok = true, .message = "poll completed"};
 }
 
+TwimeLiveSessionRunResult TwimeLiveSessionRunner::request_retransmit(std::uint64_t from_seq_no, std::uint32_t count) {
+    if (session_.state() != TwimeSessionState::Active) {
+        return fail("RetransmitRequest needs an Active session");
+    }
+    if (from_seq_no == 0 || count == 0) {
+        return fail("RetransmitRequest needs FromSeqNo and Count above 0");
+    }
+    session_.apply_command(
+        {.type = TwimeSessionCommandType::RequestRetransmit, .from_seq_no = from_seq_no, .count = count});
+    append_operator_log("operator RetransmitRequest FromSeqNo=" + std::to_string(from_seq_no) +
+                        " Count=" + std::to_string(count));
+    return {.ok = true, .message = "retransmit requested"};
+}
+
 TwimeLiveSessionRunResult TwimeLiveSessionRunner::request_stop() {
     stop_requested_ = true;
     if (session_.state() == TwimeSessionState::Active || session_.state() == TwimeSessionState::Recovering ||
@@ -244,7 +258,10 @@ void TwimeLiveSessionRunner::sync_session_clock() {
     const auto delta = std::chrono::duration_cast<std::chrono::milliseconds>(current - last_time_point_);
     if (delta.count() > 0) {
         session_clock_.advance(static_cast<std::uint64_t>(delta.count()));
-        last_time_point_ = current;
+        // Move by exactly what was counted, keeping the sub-millisecond rest for the next call. Setting it to
+        // `current` dropped that rest on every ~1 ms poll, and the session clock ran about 10% slow on TEST
+        // (a 60 s wait took 65.8 s; heartbeats meant for every 1000 ms went out about every 1100 ms).
+        last_time_point_ += delta;
     }
 }
 

@@ -15,6 +15,8 @@ constexpr std::size_t kAccountLength = 7;
 constexpr std::int64_t kMaxPriceMantissa = 9'999'999'999'999'999;
 // How long an accepted day order is watched for an immediate trade before the next step.
 constexpr std::uint64_t kDaySettleMs = 300;
+// OrdRejReason MOEX gives a FOK order it cannot fill completely.
+constexpr std::int64_t kTwimeRejectFokNotFullyMatched = 4103;
 
 bool session_ended(TwimeSessionState state) noexcept {
     return state == TwimeSessionState::Terminated || state == TwimeSessionState::Rejected ||
@@ -92,8 +94,9 @@ std::optional<TwimeScriptExpect> parse_expect(std::string_view text, std::int32_
 }
 
 // Day and GTD orders may rest in the book; IOC and FOK never do.
+// BOC (book or cancel) rests like a day order unless it would trade at once, when it is cancelled instead.
 bool can_rest(TwimeOrderTimeInForce tif) noexcept {
-    return tif == TwimeOrderTimeInForce::Day || tif == TwimeOrderTimeInForce::GTD;
+    return tif == TwimeOrderTimeInForce::Day || tif == TwimeOrderTimeInForce::GTD || tif == TwimeOrderTimeInForce::BOC;
 }
 
 bool expect_fits(TwimeScriptAction action, TwimeScriptExpect expect, TwimeOrderTimeInForce tif) {
@@ -106,7 +109,7 @@ bool expect_fits(TwimeScriptAction action, TwimeScriptExpect expect, TwimeOrderT
             return can_rest(tif);
         }
         if (expect == TwimeScriptExpect::NotFilled) {
-            return !can_rest(tif);
+            return !can_rest(tif) || tif == TwimeOrderTimeInForce::BOC;
         }
         return expect == TwimeScriptExpect::Filled;
     case TwimeScriptAction::Cancel:
@@ -114,10 +117,12 @@ bool expect_fits(TwimeScriptAction action, TwimeScriptExpect expect, TwimeOrderT
     case TwimeScriptAction::Replace:
         return expect == TwimeScriptExpect::Replaced;
     case TwimeScriptAction::MassCancel:
+    case TwimeScriptAction::MassCancelByLimit:
         return expect == TwimeScriptExpect::MassCancelled;
     case TwimeScriptAction::CancelId:
         return expect == TwimeScriptExpect::Cancelled;
     case TwimeScriptAction::Disconnect:
+    case TwimeScriptAction::Wait:
         return false;
     }
     return false;
@@ -283,6 +288,8 @@ TwimeOrderScriptParseResult twime_parse_order_script(std::string_view text) {
                 step.time_in_force = TwimeOrderTimeInForce::IOC;
             } else if (arguments[3] == "fok") {
                 step.time_in_force = TwimeOrderTimeInForce::FOK;
+            } else if (arguments[3] == "boc") {
+                step.time_in_force = TwimeOrderTimeInForce::BOC;
             } else if (arguments[3].substr(0, 4) == "gtd:") {
                 const auto date = parse_date_ns(arguments[3].substr(4));
                 if (!date.has_value()) {
@@ -325,6 +332,22 @@ TwimeOrderScriptParseResult twime_parse_order_script(std::string_view text) {
                 return fail("cancel-id needs a positive exchange OrderID");
             }
             step.order_id = order_id;
+        } else if (verb == "wait") {
+            step.action = TwimeScriptAction::Wait;
+            std::uint32_t seconds = 0;
+            if (arguments.size() == 1) {
+                const auto [end, error] =
+                    std::from_chars(arguments[0].data(), arguments[0].data() + arguments[0].size(), seconds);
+                if (error != std::errc{} || end != arguments[0].data() + arguments[0].size()) {
+                    seconds = 0;
+                }
+            }
+            if (seconds == 0 || seconds > 120 || !options.empty()) {
+                return fail("wait takes a number of seconds, 1 to 120, and nothing else");
+            }
+            step.wait_ms = seconds * 1000;
+            parsed.steps.push_back(std::move(step));
+            continue;
         } else if (verb == "disconnect") {
             step.action = TwimeScriptAction::Disconnect;
             if (!arguments.empty() || !options.empty()) {
@@ -335,8 +358,20 @@ TwimeOrderScriptParseResult twime_parse_order_script(std::string_view text) {
             continue;
         } else if (verb == "mass-cancel") {
             step.action = TwimeScriptAction::MassCancel;
+            if (arguments.size() == 1 && arguments[0] == "all-futures") {
+                step.mass_all_types = kTwimeSecurityTypeFuture;
+            } else if (arguments.size() == 1 && arguments[0] == "all-options") {
+                step.mass_all_types = kTwimeSecurityTypeOption;
+            } else if (arguments.size() == 1 && arguments[0] == "all-multilegs") {
+                step.mass_all_types = kTwimeSecurityTypeMultileg;
+            } else if (!arguments.empty()) {
+                return fail("mass-cancel takes nothing (the script's instrument), all-futures, all-options or "
+                            "all-multilegs");
+            }
+        } else if (verb == "mass-cancel-by-limit") {
+            step.action = TwimeScriptAction::MassCancelByLimit;
             if (!arguments.empty()) {
-                return fail("mass-cancel takes no values; it covers the script's instrument and account only");
+                return fail("mass-cancel-by-limit takes no values");
             }
         } else {
             return fail("unknown request " + std::string(verb));
@@ -360,6 +395,40 @@ TwimeOrderScriptParseResult twime_parse_order_script(std::string_view text) {
                     return fail("qty must be a positive whole number");
                 }
                 step.quantity = *quantity;
+            } else if (key == "qty" && step.action == TwimeScriptAction::Replace) {
+                const auto quantity = parse_count(value);
+                if (!quantity.has_value() || *quantity == 0) {
+                    return fail("qty must be a positive whole number");
+                }
+                step.replace_quantity = *quantity;
+            } else if (key == "flags" &&
+                       (step.action == TwimeScriptAction::New || step.action == TwimeScriptAction::Cancel ||
+                        step.action == TwimeScriptAction::CancelId || step.action == TwimeScriptAction::Replace)) {
+                if (value == "nocheck") {
+                    step.client_flags = kTwimeClientFlagDontCheckLimits;
+                } else if (value == "ncc") {
+                    step.client_flags = kTwimeClientFlagNccRequest;
+                } else if (value == "nocheck+ncc") {
+                    step.client_flags = kTwimeClientFlagDontCheckLimits | kTwimeClientFlagNccRequest;
+                } else {
+                    return fail("flags must be nocheck, ncc or nocheck+ncc");
+                }
+            } else if (key == "display" && step.action == TwimeScriptAction::New) {
+                const auto quantity = parse_count(value);
+                if (!quantity.has_value() || *quantity == 0) {
+                    return fail("display must be a positive whole number");
+                }
+                step.display_qty = *quantity;
+            } else if (key == "variance" && step.action == TwimeScriptAction::New) {
+                const auto quantity = parse_count(value);
+                if (!quantity.has_value()) {
+                    return fail("variance must be a whole number");
+                }
+                step.display_variance_qty = *quantity;
+            } else if (key == "iceberg" && step.action == TwimeScriptAction::New && value == "x") {
+                step.iceberg_extended = true;
+            } else if (key == "iceberg" && step.action == TwimeScriptAction::CancelId && value == "yes") {
+                step.display_qty = 1;
             } else if (key == "account" && step.action == TwimeScriptAction::New) {
                 if (value.size() != kAccountLength || !alphanumeric(value)) {
                     return fail("account must be 7 letters or digits");
@@ -374,6 +443,19 @@ TwimeOrderScriptParseResult twime_parse_order_script(std::string_view text) {
         }
         if (!expect_given) {
             return fail("every step needs expect=");
+        }
+        if (step.action == TwimeScriptAction::New) {
+            const bool iceberg = step.display_qty != 0;
+            if (!iceberg && (step.display_variance_qty != 0 || step.iceberg_extended)) {
+                return fail("variance= and iceberg=x need display=");
+            }
+            if (iceberg && (step.display_qty > step.quantity || step.display_variance_qty >= step.display_qty)) {
+                return fail("display must not exceed qty, and variance must be below display");
+            }
+            if (iceberg && !step.iceberg_extended && step.time_in_force != TwimeOrderTimeInForce::Day &&
+                step.time_in_force != TwimeOrderTimeInForce::GTD) {
+                return fail("an iceberg order is day or gtd unless iceberg=x is given");
+            }
         }
         if (!expect_fits(step.action, step.expect, step.time_in_force)) {
             return fail("expect=" + std::string(twime_script_expect_name(step.expect)) + " does not fit this request");
@@ -407,6 +489,9 @@ std::optional<std::string> TwimeLiveOrderScript::configuration_problem() const {
     }
     for (const auto& step : config_.steps) {
         if (step.action == TwimeScriptAction::New && (step.quantity == 0 || step.quantity > config_.max_quantity)) {
+            return "quantity above the allowed " + std::to_string(config_.max_quantity) + ": " + step.text;
+        }
+        if (step.replace_quantity > config_.max_quantity) {
             return "quantity above the allowed " + std::to_string(config_.max_quantity) + ": " + step.text;
         }
         if (step.price_mantissa < 0 || step.price_mantissa > kMaxPriceMantissa) {
@@ -493,6 +578,10 @@ const TwimeOrderFlow* TwimeLiveOrderScript::order_flow() const noexcept {
 
 const TwimeTrackedOrder* TwimeLiveOrderScript::order_of(std::int64_t order_id) const {
     return flow_ && order_id != 0 ? flow_->find_order(order_id) : nullptr;
+}
+
+bool TwimeLiveOrderScript::is_iceberg(std::int64_t order_id) const {
+    return std::find(iceberg_orders_.begin(), iceberg_orders_.end(), order_id) != iceberg_orders_.end();
 }
 
 bool TwimeLiveOrderScript::resting(const TwimeTrackedOrder& order) noexcept {
@@ -626,12 +715,27 @@ void TwimeLiveOrderScript::start_step() {
             .time_in_force = step.time_in_force,
             .expire_date_ns = step.expire_date_ns,
             .account = step.account.empty() ? config_.account : step.account,
+            .client_flags = step.client_flags,
+            .iceberg = step.display_qty != 0 ? std::optional<TwimeIcebergParams>(TwimeIcebergParams{
+                                                   .display_qty = step.display_qty,
+                                                   .display_variance_qty = step.display_variance_qty,
+                                                   .extended = step.iceberg_extended,
+                                               })
+                                             : std::nullopt,
         });
         break;
     case TwimeScriptAction::CancelId:
-        submitted = flow_->submit_cancel(
-            {.order_id = step.order_id, .security_id = config_.security_id, .account = config_.account});
+        submitted = flow_->submit_cancel({.order_id = step.order_id,
+                                          .security_id = config_.security_id,
+                                          .account = config_.account,
+                                          .client_flags = step.client_flags,
+                                          .iceberg = step.display_qty != 0});
         break;
+    case TwimeScriptAction::Wait:
+        wait_until_ms_ = clock_.now_ms() + step.wait_ms;
+        log("step " + std::to_string(step_index_ + 1) + " wait: " + std::to_string(step.wait_ms / 1000) +
+            " s, sending nothing");
+        return;
     case TwimeScriptAction::Disconnect:
         (void)runner_.abort_connection();
         result_.disconnected = true;
@@ -648,29 +752,43 @@ void TwimeLiveOrderScript::start_step() {
             finish_step(TwimeScriptStepOutcome::NotSent, "order " + step.label + " has no OrderID (never accepted)");
             return;
         }
+        const bool iceberg = is_iceberg(label->second);
         if (step.action == TwimeScriptAction::Cancel) {
-            submitted = flow_->submit_cancel(
-                {.order_id = label->second, .security_id = config_.security_id, .account = config_.account});
+            submitted = flow_->submit_cancel({.order_id = label->second,
+                                              .security_id = config_.security_id,
+                                              .account = config_.account,
+                                              .client_flags = step.client_flags,
+                                              .iceberg = iceberg});
+        } else if (iceberg && step.replace_quantity != 0) {
+            finish_step(TwimeScriptStepOutcome::NotSent, "an iceberg order's quantity cannot be replaced");
+            return;
         } else {
             const auto* order = order_of(label->second);
+            const bool change_quantity = step.replace_quantity != 0;
             submitted = flow_->submit_replace({
                 .order_id = label->second,
                 .security_id = config_.security_id,
                 .price_mantissa = step.price_mantissa,
-                .quantity = order != nullptr ? order->order_qty : 1,
-                .mode = TwimeOrderReplaceMode::DontChangeOrderQty,
+                .quantity = change_quantity ? step.replace_quantity : (order != nullptr ? order->order_qty : 1),
+                .mode = change_quantity ? TwimeOrderReplaceMode::ChangeOrderQty
+                                        : TwimeOrderReplaceMode::DontChangeOrderQty,
                 .account = config_.account,
+                .client_flags = step.client_flags,
+                .iceberg = iceberg,
             });
         }
         break;
     }
     case TwimeScriptAction::MassCancel:
         submitted = flow_->submit_mass_cancel({
-            .security_id = config_.security_id,
+            .security_id = step.mass_all_types != 0 ? std::nullopt : std::optional<std::int32_t>(config_.security_id),
             .side = TwimeMassCancelSide::AllOrders,
-            .security_type_mask = kTwimeSecurityTypeFuture,
+            .security_type_mask = step.mass_all_types != 0 ? step.mass_all_types : kTwimeSecurityTypeFuture,
             .account = config_.account,
         });
+        break;
+    case TwimeScriptAction::MassCancelByLimit:
+        submitted = flow_->submit_mass_cancel_by_bf_limit(config_.account);
         break;
     }
     if (held_back(submitted)) {
@@ -693,6 +811,15 @@ void TwimeLiveOrderScript::check_step() {
     const auto& step = config_.steps[step_index_];
     auto& step_result = result_.steps[step_index_];
     const auto now = clock_.now_ms();
+    if (step.action == TwimeScriptAction::Wait) {
+        if (session_ended(runner_.session().state())) {
+            finish_step(TwimeScriptStepOutcome::Unexpected, "the session ended during the wait");
+        } else if (now >= wait_until_ms_) {
+            finish_step(TwimeScriptStepOutcome::AsExpected,
+                        "waited " + std::to_string(step.wait_ms / 1000) + " s");
+        }
+        return;
+    }
     const auto* request = flow_->find_request(pending_cl_ord_id_);
     if (request == nullptr) {
         finish_step(TwimeScriptStepOutcome::Unknown, "the request record is missing");
@@ -722,10 +849,16 @@ void TwimeLiveOrderScript::check_step() {
         if (step_result.answer_ms == 0) {
             step_result.answer_ms = now - sent_ms_;
         }
-        const auto observed = "rejected, reason " + std::to_string(request->reject_code);
-        finish_step(step.expect == TwimeScriptExpect::Rejected ? TwimeScriptStepOutcome::AsExpected
-                                                               : TwimeScriptStepOutcome::Unexpected,
-                    observed);
+        // MOEX refuses a FOK it cannot fill completely with reason 4103 ("The FOK order has not been fully
+        // matched") rather than cancelling it, so for a FOK that refusal means "not filled".
+        const bool fok_not_matched = step.action == TwimeScriptAction::New &&
+                                     step.time_in_force == TwimeOrderTimeInForce::FOK &&
+                                     request->reject_code == kTwimeRejectFokNotFullyMatched;
+        const auto observed = fok_not_matched ? "not filled: FOK refused, reason 4103 (not fully matched)"
+                                              : "rejected, reason " + std::to_string(request->reject_code);
+        const bool expected = step.expect == TwimeScriptExpect::Rejected ||
+                              (fok_not_matched && step.expect == TwimeScriptExpect::NotFilled);
+        finish_step(expected ? TwimeScriptStepOutcome::AsExpected : TwimeScriptStepOutcome::Unexpected, observed);
         return;
     }
     case TwimeOrderRequestState::Accepted:
@@ -745,6 +878,9 @@ void TwimeLiveOrderScript::check_step() {
         if (order_id != 0 && labels_.find(step.label) == labels_.end()) {
             labels_[step.label] = order_id;
             own_orders_.push_back(order_id);
+            if (step.display_qty != 0) {
+                iceberg_orders_.push_back(order_id);
+            }
             step_result.order_id = order_id;
         }
         const auto* order = order_of(order_id);
@@ -797,6 +933,7 @@ void TwimeLiveOrderScript::check_step() {
         return;
     }
     case TwimeScriptAction::Disconnect:
+    case TwimeScriptAction::Wait:
         return;
     case TwimeScriptAction::Replace: {
         const auto new_id = request->result_order_id;
@@ -806,6 +943,9 @@ void TwimeLiveOrderScript::check_step() {
             return;
         }
         if (new_id != 0 && new_id != labels_[step.label]) {
+            if (is_iceberg(labels_[step.label])) {
+                iceberg_orders_.push_back(new_id);
+            }
             labels_[step.label] = new_id;
             own_orders_.push_back(new_id);
         }
@@ -815,6 +955,7 @@ void TwimeLiveOrderScript::check_step() {
                         twime_format_decimal5(order != nullptr ? order->price_mantissa : 0));
         return;
     }
+    case TwimeScriptAction::MassCancelByLimit:
     case TwimeScriptAction::MassCancel: {
         affected_orders_ = request->total_affected_orders;
         if (settle_deadline_ms_ == 0) {
@@ -897,8 +1038,10 @@ void TwimeLiveOrderScript::advance_cleanup() {
             break;
         }
         const auto id = cleanup_queue_.front();
-        const auto submitted =
-            flow_->submit_cancel({.order_id = id, .security_id = config_.security_id, .account = config_.account});
+        const auto submitted = flow_->submit_cancel({.order_id = id,
+                                                     .security_id = config_.security_id,
+                                                     .account = config_.account,
+                                                     .iceberg = is_iceberg(id)});
         if (held_back(submitted)) {
             return;
         }

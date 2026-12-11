@@ -56,6 +56,22 @@ inline constexpr std::uint8_t kTwimeSecurityTypeFuture = 0x01;
 inline constexpr std::uint8_t kTwimeSecurityTypeOption = 0x02;
 inline constexpr std::uint8_t kTwimeSecurityTypeMultileg = 0x04;
 
+// ClientFlagsSet bits for the client_flags of a new order, cancel or replace.
+// Do not check the limits (options): the exchange marks the order with the DontCheckLimits flag.
+inline constexpr std::uint8_t kTwimeClientFlagDontCheckLimits = 0x01;
+// The request is made on behalf of the National Clearing Centre; only a clearing member's login may send it.
+inline constexpr std::uint8_t kTwimeClientFlagNccRequest = 0x02;
+
+// An iceberg order shows only part of its quantity in the book.
+struct TwimeIcebergParams {
+    // The quantity shown at a time. Required, at least 1 and at most the order quantity.
+    std::uint32_t display_qty{0};
+    // The shown quantity varies by up to this much from one shown part to the next; zero: it does not vary.
+    std::uint32_t display_variance_qty{0};
+    // Send NewOrderIcebergX, which carries TimeInForce, instead of NewOrderIceberg (Day or GTD only).
+    bool extended{false};
+};
+
 // Prices are Decimal5 mantissas (price * 100000). Accounts are the 7-character client code.
 struct TwimeNewOrderParams {
     std::int32_t security_id{0};
@@ -66,12 +82,18 @@ struct TwimeNewOrderParams {
     std::uint64_t expire_date_ns{0}; // UTC nanoseconds since the Unix epoch; required for GTD, zero otherwise
     std::int32_t cl_ord_link_id{0};
     std::string account;
+    std::uint8_t client_flags{0}; // kTwimeClientFlag* bits
+    // Present: an iceberg order (NewOrderIceberg, or NewOrderIcebergX when extended).
+    std::optional<TwimeIcebergParams> iceberg;
 };
 
 struct TwimeCancelOrderParams {
     std::int64_t order_id{0};
     std::int32_t security_id{0};
     std::string account;
+    std::uint8_t client_flags{0}; // kTwimeClientFlag* bits
+    // The order is an iceberg order: OrderIcebergCancelRequest is sent.
+    bool iceberg{false};
 };
 
 struct TwimeReplaceOrderParams {
@@ -82,6 +104,10 @@ struct TwimeReplaceOrderParams {
     TwimeOrderReplaceMode mode{TwimeOrderReplaceMode::DontChangeOrderQty};
     std::int32_t cl_ord_link_id{0};
     std::string account;
+    std::uint8_t client_flags{0}; // kTwimeClientFlag* bits
+    // The order is an iceberg order: OrderIcebergReplaceRequest is sent. It changes the price only, so quantity
+    // and mode are not sent.
+    bool iceberg{false};
 };
 
 struct TwimeMassCancelParams {
@@ -292,6 +318,9 @@ class TwimeOrderFlow final : public TwimeApplicationListener {
     TwimeOrderSubmitResult submit_cancel(const TwimeCancelOrderParams& params);
     TwimeOrderSubmitResult submit_replace(const TwimeReplaceOrderParams& params);
     TwimeOrderSubmitResult submit_mass_cancel(const TwimeMassCancelParams& params);
+    // OrderMassCancelByBFLimitRequest: the clearing centre's check of the brokerage firm's collateral, which
+    // cancels the firm's orders when it is not enough. Answered like a mass cancel (OrderMassCancelResponse).
+    TwimeOrderSubmitResult submit_mass_cancel_by_bf_limit(std::string_view account);
 
     // Operator action: declare an Uncertain request as not applied by the exchange. Returns false unless the
     // request exists and is Uncertain.

@@ -30,10 +30,14 @@ enum class TwimeScriptAction {
     Cancel,
     Replace,
     MassCancel,
+    // OrderMassCancelByBFLimitRequest for the script's account (the clearing centre's collateral check).
+    MassCancelByLimit,
     // Cancel an order by its exchange OrderID, such as one an earlier run left resting.
     CancelId,
     // Close the TCP connection at once, with no Terminate and no clean-up, as a lost link would. Last step only.
     Disconnect,
+    // Keep the session open and send nothing for a while, so resting orders can be seen in the market data.
+    Wait,
 };
 
 enum class TwimeScriptExpect {
@@ -67,6 +71,21 @@ struct TwimeScriptStep {
     std::uint64_t expire_date_ns{0};
     // CancelId: the exchange OrderID.
     std::int64_t order_id{0};
+    // New, Cancel, CancelId, Replace: ClientFlags bits (kTwimeClientFlag*).
+    std::uint8_t client_flags{0};
+    // New: non-zero makes it an iceberg order showing this much at a time. CancelId: non-zero says the order is
+    // an iceberg order.
+    std::uint32_t display_qty{0};
+    std::uint32_t display_variance_qty{0};
+    // New iceberg: send NewOrderIcebergX instead of NewOrderIceberg.
+    bool iceberg_extended{false};
+    // Replace: non-zero also changes the quantity to this (Mode ChangeOrderQty).
+    std::uint32_t replace_quantity{0};
+    // MassCancel: zero covers the script's instrument only; otherwise every instrument of these types
+    // (kTwimeSecurityType* bits) on the script's account.
+    std::uint8_t mass_all_types{0};
+    // Wait: how long to send nothing, in milliseconds.
+    std::uint32_t wait_ms{0};
     TwimeScriptExpect expect{TwimeScriptExpect::Accepted};
     // MassCancel: the number of orders the exchange must report as cancelled; negative: not checked.
     std::int32_t expect_affected{-1};
@@ -80,13 +99,18 @@ struct TwimeOrderScriptParseResult {
 };
 
 // One step per line, '#' starts a comment. Prices are decimal (at most 5 decimals).
-//   new <label> buy|sell <price> day|ioc|fok|gtd:YYYY-MM-DD [qty=N] [account=XXXXXXX]
-//       expect=accepted|rejected|filled|not-filled
-//   cancel <label> expect=cancelled|rejected
-//   cancel-id <OrderID> expect=cancelled|rejected
+//   new <label> buy|sell <price> day|ioc|fok|boc|gtd:YYYY-MM-DD [qty=N] [account=XXXXXXX] [flags=F]
+//       [display=N [variance=N] [iceberg=x]]   expect=accepted|rejected|filled|not-filled
+//       display= makes it an iceberg order (day or gtd; iceberg=x sends NewOrderIcebergX, any time in force)
+//   cancel <label> [flags=F] expect=cancelled|rejected
+//   cancel-id <OrderID> [flags=F] [iceberg=yes] expect=cancelled|rejected
 //   disconnect                      (last step only; leaves the script's orders as they are)
-//   replace <label> <price> expect=replaced|rejected
-//   mass-cancel expect=mass-cancelled[:N]|rejected
+//   wait <seconds>                  (1 to 120; sends nothing, so resting orders show in the market data)
+//   replace <label> <price> [qty=N] [flags=F] expect=replaced|rejected
+//   mass-cancel [all-futures|all-options|all-multilegs] expect=mass-cancelled[:N]|rejected
+//       with a value: every instrument of that type on the account, including orders of other runs
+//   mass-cancel-by-limit expect=mass-cancelled[:N]|rejected
+// F is nocheck (do not check limits), ncc (clearing-centre request) or nocheck+ncc.
 [[nodiscard]] TwimeOrderScriptParseResult twime_parse_order_script(std::string_view text);
 [[nodiscard]] std::string_view twime_script_expect_name(TwimeScriptExpect expect) noexcept;
 
@@ -199,6 +223,7 @@ class TwimeLiveOrderScript {
     [[nodiscard]] bool held_back(const TwimeOrderSubmitResult& submitted);
     void stop_without_session(std::string detail);
     [[nodiscard]] const TwimeTrackedOrder* order_of(std::int64_t order_id) const;
+    [[nodiscard]] bool is_iceberg(std::int64_t order_id) const;
     [[nodiscard]] static bool resting(const TwimeTrackedOrder& order) noexcept;
     void log(std::string line);
 
@@ -219,8 +244,12 @@ class TwimeLiveOrderScript {
     std::int64_t answer_order_id_{0};
     std::int32_t affected_orders_{0};
     std::uint64_t settle_deadline_ms_{0};
+    // Wait step: when it ends.
+    std::uint64_t wait_until_ms_{0};
     // label -> current OrderID (a replace moves the label to the new order).
     std::unordered_map<std::string, std::int64_t> labels_;
+    // OrderIDs of this script's iceberg orders: they are cancelled and replaced with their own messages.
+    std::vector<std::int64_t> iceberg_orders_;
     // Every OrderID this script created, in order.
     std::vector<std::int64_t> own_orders_;
     // Clean-up: the cancel in flight and the orders still to go.

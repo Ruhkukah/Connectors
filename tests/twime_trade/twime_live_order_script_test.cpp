@@ -317,6 +317,26 @@ void expected_rejection_passes() {
     require(result.steps[0].observed.find("31") != std::string::npos, "the reason must be reported");
 }
 
+// MOEX refuses a FOK it cannot fill completely with reason 4103 (seen on TEST T1, 10 Dec); that is "not filled".
+void fok_refusal_4103_counts_as_not_filled() {
+    for (const auto& [expect, should_pass] : {std::pair{"not-filled", true}, std::pair{"rejected", true},
+                                              std::pair{"filled", false}}) {
+        Harness harness;
+        TwimeLiveOrderScript script(make_config("new F buy 5200 fok expect=" + std::string(expect) + "\n"),
+                                    *harness.runner, harness.clock);
+        run_case(harness, script, [](moex::test::LocalTcpServer& server) {
+            establish(server);
+            const auto order = expect_message(server, "NewOrderSingle");
+            server.send_bytes(encode_bytes(make_message(
+                "BusinessMessageReject", {{"ClOrdID", TwimeFieldValue::unsigned_integer(cl_ord_id_of(order))},
+                                          {"OrdRejReason", TwimeFieldValue::signed_integer(4103)}})));
+            answer_terminate(server);
+        });
+        require(script.result().passed == should_pass,
+                std::string("FOK refused with 4103, expect=") + expect + ": " + script.result().detail);
+    }
+}
+
 void unanswered_request_is_not_repeated() {
     Harness harness;
     auto config = make_config("new A buy 5200 day expect=accepted\nnew B buy 5190 day expect=accepted\n");
@@ -358,6 +378,90 @@ void new_verbs_parse() {
     };
     for (const auto* text : bad) {
         require(!twime_parse_order_script(text).error.empty(), std::string("must refuse: ") + text);
+    }
+}
+
+void extended_verbs_parse() {
+    const auto good = twime_parse_order_script("new A buy 5200 day qty=2 flags=nocheck expect=accepted\n"
+                                               "replace A 5190 qty=1 flags=ncc expect=replaced\n"
+                                               "cancel A flags=nocheck+ncc expect=rejected\n"
+                                               "new I buy 5200 day qty=2 display=1 expect=accepted\n"
+                                               "new X buy 5200 ioc qty=2 display=1 iceberg=x expect=not-filled\n"
+                                               "cancel-id 77 iceberg=yes flags=ncc expect=cancelled\n"
+                                               "mass-cancel all-futures expect=mass-cancelled\n"
+                                               "mass-cancel all-options expect=mass-cancelled:0\n"
+                                               "mass-cancel-by-limit expect=rejected\n");
+    require(good.error.empty() && good.steps.size() == 9, "extended verbs must parse: " + good.error);
+    require(good.steps[0].client_flags == kTwimeClientFlagDontCheckLimits, "nocheck flag mismatch");
+    require(good.steps[1].replace_quantity == 1 && good.steps[1].client_flags == kTwimeClientFlagNccRequest,
+            "replace qty/flags mismatch");
+    require(good.steps[2].client_flags == 3, "both flags mismatch");
+    require(good.steps[3].display_qty == 1 && !good.steps[3].iceberg_extended, "iceberg mismatch");
+    require(good.steps[4].display_qty == 1 && good.steps[4].iceberg_extended, "iceberg x mismatch");
+    require(good.steps[5].display_qty != 0 && good.steps[5].client_flags == kTwimeClientFlagNccRequest,
+            "cancel-id iceberg mismatch");
+    require(good.steps[6].mass_all_types == kTwimeSecurityTypeFuture, "all-futures mismatch");
+    require(good.steps[7].mass_all_types == kTwimeSecurityTypeOption && good.steps[7].expect_affected == 0,
+            "all-options mismatch");
+    require(good.steps[8].action == TwimeScriptAction::MassCancelByLimit, "mass-cancel-by-limit mismatch");
+
+    const char* bad[] = {
+        "new A buy 5200 day flags=other expect=accepted\n",          // unknown flag
+        "new A buy 5200 day display=2 expect=accepted\n",            // shown part above the quantity
+        "new A buy 5200 day qty=2 variance=1 expect=accepted\n",     // variance without display
+        "new A buy 5200 day qty=2 display=1 variance=1 expect=accepted\n", // variance not below display
+        "new A buy 5200 ioc qty=2 display=1 expect=not-filled\n",    // plain iceberg cannot be IOC
+        "mass-cancel everything expect=mass-cancelled\n",            // unknown scope
+        "mass-cancel-by-limit all expect=mass-cancelled\n",          // takes no values
+        "mass-cancel-by-limit expect=cancelled\n",                   // does not fit
+        "mass-cancel flags=ncc expect=mass-cancelled\n",             // flags do not apply
+    };
+    for (const auto* text : bad) {
+        require(!twime_parse_order_script(text).error.empty(), std::string("must refuse: ") + text);
+    }
+}
+
+void boc_and_multileg_mass_cancel_parse() {
+    const auto good = twime_parse_order_script("new B buy 5200 boc expect=accepted\n"
+                                               "new C buy 5200 boc expect=not-filled\n"
+                                               "new X buy 5200 boc qty=2 display=1 iceberg=x expect=accepted\n"
+                                               "mass-cancel all-multilegs expect=mass-cancelled:0\n");
+    require(good.error.empty(), "boc and all-multilegs must parse: " + good.error);
+    require(good.steps[0].time_in_force == TwimeOrderTimeInForce::BOC, "boc mismatch");
+    require(good.steps[2].iceberg_extended, "BOC iceberg must use the extended form");
+    require(good.steps[3].mass_all_types == kTwimeSecurityTypeMultileg, "multileg mask mismatch");
+    // The plain iceberg message has no TimeInForce, so it cannot carry BOC.
+    require(!twime_parse_order_script("new X buy 5200 boc qty=2 display=1 expect=accepted\n").error.empty(),
+            "a plain BOC iceberg must be refused");
+    require(!twime_parse_order_script("mass-cancel all-spreads expect=mass-cancelled\n").error.empty(),
+            "an unknown mass-cancel scope must be refused");
+}
+
+void wait_keeps_the_order_resting_then_cancels() {
+    Harness harness;
+    TwimeLiveOrderScript script(make_config("new A buy 5200 day expect=accepted\n"
+                                            "wait 1\n"
+                                            "cancel A expect=cancelled\n"),
+                                *harness.runner, harness.clock);
+    std::uint64_t accepted_at_ms = 0;
+    std::uint64_t cancel_at_ms = 0;
+    run_case(harness, script, [&](moex::test::LocalTcpServer& server) {
+        establish(server);
+        const auto order = expect_message(server, "NewOrderSingle");
+        server.send_bytes(accept_new(order, 9001));
+        accepted_at_ms = harness.clock.now_ms();
+        const auto cancel = expect_message(server, "OrderCancelRequest");
+        cancel_at_ms = harness.clock.now_ms();
+        server.send_bytes(cancelled(cl_ord_id_of(cancel), 9001));
+        answer_terminate(server);
+    });
+    const auto& result = script.result();
+    require(result.passed, "wait script must pass: " + result.detail);
+    require(result.steps[1].observed == "waited 1 s", "wait must be reported: " + result.steps[1].observed);
+    require(cancel_at_ms >= accepted_at_ms + 1000, "the cancel must come after the wait");
+    require(script.order_flow()->counters().requests_sent == 2, "the wait sends nothing");
+    for (const auto* bad : {"wait\n", "wait 0\n", "wait 121\n", "wait 5 expect=accepted\n", "wait 1.5\n"}) {
+        require(!twime_parse_order_script(bad).error.empty(), std::string("must refuse: ") + bad);
     }
 }
 
@@ -421,6 +525,7 @@ int main() {
     try {
         scripts_parse_and_refuse_mistakes();
         new_verbs_parse();
+        extended_verbs_parse();
         cancel_by_order_id_then_disconnect();
         quantity_above_limit_is_refused();
         replace_moves_the_label_to_the_new_order();
@@ -428,6 +533,9 @@ int main() {
         ioc_round_trip_ends_flat();
         surprise_stops_the_script_and_cleans_up();
         expected_rejection_passes();
+        fok_refusal_4103_counts_as_not_filled();
+        boc_and_multileg_mass_cancel_parse();
+        wait_keeps_the_order_resting_then_cancels();
         unanswered_request_is_not_repeated();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

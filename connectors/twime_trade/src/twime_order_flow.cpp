@@ -30,6 +30,7 @@ constexpr std::size_t kAccountLength = 7;
 constexpr std::size_t kSecurityGroupLength = 25;
 constexpr std::uint8_t kSecurityTypeKnownBits =
     kTwimeSecurityTypeFuture | kTwimeSecurityTypeOption | kTwimeSecurityTypeMultileg;
+constexpr std::uint8_t kClientFlagKnownBits = kTwimeClientFlagDontCheckLimits | kTwimeClientFlagNccRequest;
 // FlagsSet bit 27: the trade is part of a multileg trade.
 constexpr std::uint64_t kFlagMultiLegTrade = 1ULL << 27;
 
@@ -325,11 +326,51 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_new_order(const TwimeNewOrderParam
     const auto time_in_force = time_in_force_wire(params.time_in_force);
     if (!side || !time_in_force || !valid_security_id(params.security_id) || !valid_quantity(params.quantity) ||
         !valid_price(params.price_mantissa) || params.cl_ord_link_id == kInt32Null || !valid_account(params.account) ||
-        gtd != (params.expire_date_ns != 0) || params.expire_date_ns == kTwimeTimestampNull) {
+        gtd != (params.expire_date_ns != 0) || params.expire_date_ns == kTwimeTimestampNull ||
+        (params.client_flags & ~kClientFlagKnownBits) != 0) {
         return {.status = TwimeOrderSubmitStatus::InvalidParameters};
     }
 
     TwimeEncodeRequest request;
+    if (params.iceberg.has_value()) {
+        const auto& iceberg = *params.iceberg;
+        // NewOrderIceberg has no TimeInForce: it is a Day order, or a multi-day one when ExpireDate is set.
+        const bool day = params.time_in_force == TwimeOrderTimeInForce::Day;
+        if (iceberg.display_qty == 0 || iceberg.display_qty > params.quantity ||
+            iceberg.display_qty == kUInt32Null || iceberg.display_variance_qty == kUInt32Null ||
+            iceberg.display_variance_qty >= iceberg.display_qty || (!iceberg.extended && !day && !gtd)) {
+            return {.status = TwimeOrderSubmitStatus::InvalidParameters};
+        }
+        request.message_name = iceberg.extended ? "NewOrderIcebergX" : "NewOrderIceberg";
+        request.template_id = static_cast<std::uint16_t>(iceberg.extended ? TwimeTemplateId::NewOrderIcebergX
+                                                                          : TwimeTemplateId::NewOrderIceberg);
+        request.fields = {
+            {"ClOrdID", TwimeFieldValue::unsigned_integer(next_cl_ord_id_)},
+            {"ExpireDate", TwimeFieldValue::timestamp(gtd ? params.expire_date_ns : kTwimeTimestampNull)},
+            {"Price", TwimeFieldValue::decimal(params.price_mantissa)},
+            {"SecurityID", TwimeFieldValue::signed_integer(params.security_id)},
+            {"ClOrdLinkID", TwimeFieldValue::signed_integer(params.cl_ord_link_id)},
+            {"DisplayQty", TwimeFieldValue::unsigned_integer(iceberg.display_qty)},
+            {"DisplayVarianceQty", TwimeFieldValue::unsigned_integer(iceberg.display_variance_qty)},
+            {"OrderQty", TwimeFieldValue::unsigned_integer(params.quantity)},
+            {"ComplianceID", TwimeFieldValue::enum_name(config_.compliance_id)},
+        };
+        if (iceberg.extended) {
+            request.fields.push_back({"TimeInForce", TwimeFieldValue::unsigned_integer(*time_in_force)});
+        }
+        request.fields.push_back({"Side", TwimeFieldValue::unsigned_integer(*side)});
+        request.fields.push_back({"ClientFlags", TwimeFieldValue::unsigned_integer(params.client_flags)});
+        request.fields.push_back({"Account", TwimeFieldValue::string(params.account)});
+        return send(
+            TwimeOrderRequestRecord{
+                .cl_ord_id = next_cl_ord_id_,
+                .kind = TwimeOrderRequestKind::NewOrder,
+                .security_id = params.security_id,
+                .price_mantissa = params.price_mantissa,
+                .quantity = params.quantity,
+            },
+            request);
+    }
     request.message_name = "NewOrderSingle";
     request.template_id = static_cast<std::uint16_t>(TwimeTemplateId::NewOrderSingle);
     request.fields = {
@@ -342,7 +383,7 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_new_order(const TwimeNewOrderParam
         {"ComplianceID", TwimeFieldValue::enum_name(config_.compliance_id)},
         {"TimeInForce", TwimeFieldValue::unsigned_integer(*time_in_force)},
         {"Side", TwimeFieldValue::unsigned_integer(*side)},
-        {"ClientFlags", TwimeFieldValue::unsigned_integer(0)},
+        {"ClientFlags", TwimeFieldValue::unsigned_integer(params.client_flags)},
         {"Account", TwimeFieldValue::string(params.account)},
     };
 
@@ -361,7 +402,8 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_cancel(const TwimeCancelOrderParam
     if (const auto refused = precheck(TwimeOrderRequestKind::Cancel)) {
         return {.status = *refused};
     }
-    if (params.order_id <= 0 || !valid_security_id(params.security_id) || !valid_account(params.account)) {
+    if (params.order_id <= 0 || !valid_security_id(params.security_id) || !valid_account(params.account) ||
+        (params.client_flags & ~kClientFlagKnownBits) != 0) {
         return {.status = TwimeOrderSubmitStatus::InvalidParameters};
     }
     if (const auto it = orders_.find(params.order_id); it != orders_.end() && !is_open(it->second.state)) {
@@ -374,13 +416,15 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_cancel(const TwimeCancelOrderParam
     }
 
     TwimeEncodeRequest request;
-    request.message_name = "OrderCancelRequest";
-    request.template_id = static_cast<std::uint16_t>(TwimeTemplateId::OrderCancelRequest);
+    // The two cancel requests have the same fields; an iceberg order is cancelled with its own message.
+    request.message_name = params.iceberg ? "OrderIcebergCancelRequest" : "OrderCancelRequest";
+    request.template_id = static_cast<std::uint16_t>(params.iceberg ? TwimeTemplateId::OrderIcebergCancelRequest
+                                                                    : TwimeTemplateId::OrderCancelRequest);
     request.fields = {
         {"ClOrdID", TwimeFieldValue::unsigned_integer(next_cl_ord_id_)},
         {"OrderID", TwimeFieldValue::signed_integer(params.order_id)},
         {"SecurityID", TwimeFieldValue::signed_integer(params.security_id)},
-        {"ClientFlags", TwimeFieldValue::unsigned_integer(0)},
+        {"ClientFlags", TwimeFieldValue::unsigned_integer(params.client_flags)},
         {"Account", TwimeFieldValue::string(params.account)},
     };
 
@@ -400,7 +444,9 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_replace(const TwimeReplaceOrderPar
     }
     const auto mode = replace_mode_wire(params.mode);
     if (!mode || params.order_id <= 0 || !valid_security_id(params.security_id) || !valid_quantity(params.quantity) ||
-        !valid_price(params.price_mantissa) || params.cl_ord_link_id == kInt32Null || !valid_account(params.account)) {
+        !valid_price(params.price_mantissa) || params.cl_ord_link_id == kInt32Null || !valid_account(params.account) ||
+        (params.client_flags & ~kClientFlagKnownBits) != 0 ||
+        (params.iceberg && params.mode != TwimeOrderReplaceMode::DontChangeOrderQty)) {
         return {.status = TwimeOrderSubmitStatus::InvalidParameters};
     }
     if (const auto it = orders_.find(params.order_id); it != orders_.end() && !is_open(it->second.state)) {
@@ -411,6 +457,31 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_replace(const TwimeReplaceOrderPar
     }
 
     TwimeEncodeRequest request;
+    if (params.iceberg) {
+        request.message_name = "OrderIcebergReplaceRequest";
+        request.template_id = static_cast<std::uint16_t>(TwimeTemplateId::OrderIcebergReplaceRequest);
+        request.fields = {
+            {"ClOrdID", TwimeFieldValue::unsigned_integer(next_cl_ord_id_)},
+            {"OrderID", TwimeFieldValue::signed_integer(params.order_id)},
+            {"Price", TwimeFieldValue::decimal(params.price_mantissa)},
+            {"ClOrdLinkID", TwimeFieldValue::signed_integer(params.cl_ord_link_id)},
+            {"SecurityID", TwimeFieldValue::signed_integer(params.security_id)},
+            {"ComplianceID", TwimeFieldValue::enum_name(config_.compliance_id)},
+            {"ClientFlags", TwimeFieldValue::unsigned_integer(params.client_flags)},
+            {"Account", TwimeFieldValue::string(params.account)},
+        };
+        return send(
+            TwimeOrderRequestRecord{
+                .cl_ord_id = next_cl_ord_id_,
+                .kind = TwimeOrderRequestKind::Replace,
+                .target_order_id = params.order_id,
+                .security_id = params.security_id,
+                .price_mantissa = params.price_mantissa,
+                .quantity = params.quantity,
+                .replace_mode = params.mode,
+            },
+            request);
+    }
     request.message_name = "OrderReplaceRequest";
     request.template_id = static_cast<std::uint16_t>(TwimeTemplateId::OrderReplaceRequest);
     request.fields = {
@@ -422,7 +493,7 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_replace(const TwimeReplaceOrderPar
         {"SecurityID", TwimeFieldValue::signed_integer(params.security_id)},
         {"ComplianceID", TwimeFieldValue::enum_name(config_.compliance_id)},
         {"Mode", TwimeFieldValue::unsigned_integer(*mode)},
-        {"ClientFlags", TwimeFieldValue::unsigned_integer(0)},
+        {"ClientFlags", TwimeFieldValue::unsigned_integer(params.client_flags)},
         {"Account", TwimeFieldValue::string(params.account)},
     };
 
@@ -470,6 +541,31 @@ TwimeOrderSubmitResult TwimeOrderFlow::submit_mass_cancel(const TwimeMassCancelP
             .cl_ord_id = next_cl_ord_id_,
             .kind = TwimeOrderRequestKind::MassCancel,
             .security_id = params.security_id.value_or(0),
+        },
+        request);
+}
+
+TwimeOrderSubmitResult TwimeOrderFlow::submit_mass_cancel_by_bf_limit(std::string_view account) {
+    if (const auto refused = precheck(TwimeOrderRequestKind::MassCancel)) {
+        return {.status = *refused};
+    }
+    if (!valid_account(account)) {
+        return {.status = TwimeOrderSubmitStatus::InvalidParameters};
+    }
+
+    TwimeEncodeRequest request;
+    request.message_name = "OrderMassCancelByBFLimitRequest";
+    request.template_id = static_cast<std::uint16_t>(TwimeTemplateId::OrderMassCancelByBFLimitRequest);
+    request.fields = {
+        {"ClOrdID", TwimeFieldValue::unsigned_integer(next_cl_ord_id_)},
+        {"Account", TwimeFieldValue::string(std::string(account))},
+    };
+
+    // The exchange answers with OrderMassCancelResponse, as for a mass cancel.
+    return send(
+        TwimeOrderRequestRecord{
+            .cl_ord_id = next_cl_ord_id_,
+            .kind = TwimeOrderRequestKind::MassCancel,
         },
         request);
 }
@@ -739,6 +835,8 @@ void TwimeOrderFlow::handle_inbound(const DecodedTwimeMessage& message, std::uin
         });
         return;
     }
+    // An iceberg order's acceptance has the same fields plus the shown part's; OrderQty is the whole quantity.
+    case TwimeTemplateId::NewOrderIcebergResponse:
     case TwimeTemplateId::NewOrderSingleResponse: {
         const auto order_id = signed_or_zero(message, "OrderID");
         const auto order_qty = static_cast<std::uint32_t>(unsigned_or_zero(message, "OrderQty"));

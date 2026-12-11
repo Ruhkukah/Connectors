@@ -28,28 +28,37 @@ int main() {
         session.poll_transport();
         static_cast<void>(session.drain_events());
 
-        // The exchange acknowledged 1500 ms for its own heartbeats; the client still owes one every 1000 ms,
-        // the interval it promised in Establish (TWIME FAQ 4.4).
+        // The exchange acknowledged 1500 ms for its own heartbeats; the client promised one every 1000 ms in
+        // Establish (TWIME FAQ 4.4) and sends at half that, so that a delay on the way cannot make it late.
         moex::twime_sbe::test::require(session.active_keepalive_interval_ms() == 1500,
                                        "the exchange's interval must be recorded");
-        clock.advance(999);
+        clock.advance(499);
         session.on_timer_tick();
         moex::twime_sbe::test::require(session.outbound_journal().size() == 1,
-                                       "heartbeat sent before the client's own keepalive deadline");
+                                       "heartbeat sent before half the client's keepalive interval");
 
         clock.advance(1);
         session.on_timer_tick();
         moex::twime_sbe::test::require(session.outbound_journal().size() == 2,
-                                       "heartbeat not sent at the client's own keepalive deadline");
+                                       "heartbeat not sent at half the client's keepalive interval");
 
-        clock.advance(999);
+        clock.advance(499);
         session.on_timer_tick();
         moex::twime_sbe::test::require(session.outbound_journal().size() == 2,
-                                       "the next heartbeat must wait a full client interval");
+                                       "the next heartbeat must wait half a client interval");
         clock.advance(1);
         session.on_timer_tick();
         moex::twime_sbe::test::require(session.outbound_journal().size() == 3,
-                                       "heartbeats must continue at the client's interval");
+                                       "heartbeats must continue at half the client's interval");
+
+        // A late timer tick must not push the following heartbeat past the promised interval: after a 400 ms
+        // delay the gap between two heartbeats is 900 ms, still inside the 1000 ms promised.
+        clock.advance(900);
+        session.on_timer_tick();
+        moex::twime_sbe::test::require(session.outbound_journal().size() == 4,
+                                       "a delayed tick must still send the heartbeat inside the promised interval");
+        moex::twime_sbe::test::require(session.state() == moex::twime_trade::TwimeSessionState::Active,
+                                       "two heartbeats a second must stay inside the heartbeat rate limit");
 
         const auto heartbeat =
             moex::twime_trade::test::decode_bytes(session.outbound_journal().last_n(1).front().bytes);

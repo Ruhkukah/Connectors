@@ -521,6 +521,13 @@ void TwimeSession::send_terminate() {
     transition_to(TwimeSessionState::Terminating, "awaiting inbound Terminate(Finished)");
 }
 
+std::uint64_t TwimeSession::heartbeat_send_interval_ms() const noexcept {
+    // Half the promised interval: a heartbeat sent a full interval after the last one reaches the exchange late
+    // by every network or scheduling delay, and the exchange then ends the session with MissedHeartbeat. At the
+    // shortest interval allowed (1000 ms) this is two heartbeats a second, inside the limit of three.
+    return std::max<std::uint64_t>(config_.keepalive_interval_ms / 2, 1);
+}
+
 void TwimeSession::send_heartbeat() {
     if (state_ != TwimeSessionState::Active && state_ != TwimeSessionState::Recovering) {
         return;
@@ -530,7 +537,7 @@ void TwimeSession::send_heartbeat() {
         return;
     }
     // The client keeps its own promise from Establish; the exchange's interval only governs what it sends.
-    heartbeat_due_ms_ = clock_.now_ms() + config_.keepalive_interval_ms;
+    heartbeat_due_ms_ = clock_.now_ms() + heartbeat_send_interval_ms();
 }
 
 void TwimeSession::request_retransmit_by_command(std::uint64_t from_seq_no, std::uint32_t count) {
@@ -831,7 +838,7 @@ void TwimeSession::process_inbound_message(const DecodedTwimeMessage& message) {
         }
 
         peer_keepalive_interval_ms_ = static_cast<std::uint32_t>(keepalive);
-        heartbeat_due_ms_ = clock_.now_ms() + config_.keepalive_interval_ms;
+        heartbeat_due_ms_ = clock_.now_ms() + heartbeat_send_interval_ms();
 
         const auto expected_before = sequence_state_.next_expected_inbound_seq();
         const auto ack_next_seq = field_unsigned(message, "NextSeqNo").value_or(expected_before);

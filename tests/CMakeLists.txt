@@ -99,7 +99,8 @@ moex_add_twime_case_runner(twime_session_tests tests/twime_trade
 moex_add_twime_case_runner(twime_order_flow_tests tests/twime_trade
     twime_order_flow_new_order_test twime_order_flow_cancel_replace_test
     twime_order_flow_reject_test twime_order_flow_uncertain_test twime_inbound_silence_timeout_test
-    twime_order_flow_review_test twime_review_session_test twime_order_flow_limits_test)
+    twime_order_flow_review_test twime_review_session_test twime_order_flow_limits_test
+    twime_order_flow_extended_test)
 
 moex_add_twime_case_runner(twime_byte_transport_tests tests/twime_trade
     twime_loopback_transport_test=tests/twime_trade/transport/twime_loopback_transport_test.cpp
@@ -136,7 +137,7 @@ moex_add_twime_case_runner(twime_live_runner_tests tests/twime_trade
     twime_session_health_test twime_session_persistence_test twime_live_session_runner_test
     twime_live_session_reject_test twime_live_session_establish_timeout_test
     twime_live_session_reconnect_disabled_test twime_live_session_reconnect_enabled_test
-    twime_live_order_check_test twime_live_order_script_test)
+    twime_live_order_check_test twime_live_order_script_test twime_live_session_clock_test)
 
 add_custom_target(twime_codegen_check
     COMMAND "${MOEX_TOOLS_BUILD_DIR}/twime_codegen"

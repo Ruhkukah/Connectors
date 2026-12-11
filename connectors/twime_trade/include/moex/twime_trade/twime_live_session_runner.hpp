@@ -58,6 +58,9 @@ class TwimeLiveSessionRunner {
     // Closes the TCP connection at once, with no Terminate, as a lost link would, and saves the session's
     // position. For tests of what the exchange does when a client drops; the runner does nothing more after it.
     [[nodiscard]] TwimeLiveSessionRunResult abort_connection();
+    // Sends one operator RetransmitRequest (certification step 2.8). Only while the session is Active; the
+    // session refuses it (RetransmitRequestRefused) if a retransmission is already running.
+    [[nodiscard]] TwimeLiveSessionRunResult request_retransmit(std::uint64_t from_seq_no, std::uint32_t count);
 
     [[nodiscard]] bool reconnect_due() const noexcept;
     [[nodiscard]] const TwimeSessionHealthSnapshot& health_snapshot() const noexcept;
