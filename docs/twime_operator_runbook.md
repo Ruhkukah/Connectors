@@ -115,19 +115,26 @@ new S sell 5272 ioc expect=filled
 mass-cancel expect=mass-cancelled:2
 ```
 
-- `new <label> buy|sell <price> day|ioc|fok|gtd:YYYY-MM-DD [qty=N]
-  [account=XXXXXXX]` with `expect=accepted|rejected|filled|not-filled`. `qty`
-  above 1 needs `--order-max-quantity` (at most 10); `account=` exists to
-  check a refusal.
-- `cancel <label>` and `replace <label> <price>` act on an earlier order; after
-  a replace the label names the new order.
-- `cancel-id <OrderID> expect=cancelled|rejected` cancels an order by its
-  exchange id, such as one an earlier run left resting.
+- `new <label> buy|sell <price> day|ioc|fok|boc|gtd:YYYY-MM-DD [qty=N]
+  [account=XXXXXXX] [flags=nocheck|ncc|nocheck+ncc] [display=N [variance=N]
+  [iceberg=x]]` with `expect=accepted|rejected|filled|not-filled`. `qty` above
+  1 needs `--order-max-quantity` (at most 1000, for iceberg orders); `account=`
+  exists to check a refusal. `display=` makes an iceberg order (Day or GTD; BOC
+  needs `iceberg=x`). A FOK refused with reason 4103 counts as `not-filled`.
+- `cancel <label> [flags=F]` and `replace <label> <price> [qty=N] [flags=F]`
+  act on an earlier order; after a replace the label names the new order.
+- `cancel-id <OrderID> [flags=F] [iceberg=yes] expect=cancelled|rejected`
+  cancels an order by its exchange id, such as one an earlier run left resting.
+- `wait <seconds>` (1 to 120) sends nothing for that long, for example to keep
+  an order resting; the run's time limit includes every wait.
 - `disconnect`, last step only, closes the connection with no `Terminate` and
   no clean-up, as a lost link would. Its orders stay as they are; the summary
   says so. Pass the run folder's `state` to the next run to reconnect with the
   same numbering.
-- `mass-cancel` covers only the script's instrument and account.
+- `mass-cancel` covers only the script's instrument and account;
+  `mass-cancel all-futures|all-options|all-multilegs` covers every instrument
+  of that kind on the account, and `mass-cancel-by-limit` a whole limit. Leave
+  these broad forms out of any run that does not need them.
 - A script has at most 200 steps. A request held back by flood control is sent
   again once allowed, and given up after `--order-response-timeout-ms`.
 
@@ -136,18 +143,59 @@ login's highest reserved `ClOrdID`, so a later run, or a run after a crash,
 never repeats one; keep one file per login and never delete it. The first
 `ClOrdID` is the larger of the saved mark and the clock in milliseconds. Only
 one process at a time may use the file. `--validate-only` reads it and writes
-nothing.
+nothing. A missing file stops the run, because a lost, restored or alternate
+mark could repeat IDs; only a login's very first order run adds
+`--cl-ord-id-file-create`.
 
 The script sends one request at a time and stops at the first result that
 differs from the expected one, or at the first request with no answer within
 `--order-response-timeout-ms`, which it never repeats. Whenever it stops it
 sends one cancel for each of its own orders still resting, then ends the
-session. The summary has each step's outcome, the clean-up, the quantity bought
+session. These clean-up cancels are the only requests beyond the written
+script; the log marks each one so. The summary has each step's outcome, the clean-up, the quantity bought
 and sold, and any order that may still rest. Only `passed` exits with 0.
 
 `--hold-ms N` keeps a `twime_live_test_session_heartbeat` session open for N
 milliseconds (at most one hour) and fails if it leaves `Active`; the summary
-counts the heartbeats each way.
+counts the heartbeats each way and gives the largest and 99th-percentile gap
+between heartbeats each way (`hold_sent_gap_max_ms` and the rest, measured at
+the hold's 10 ms poll). `--keepalive-ms` sets the interval asked of the
+exchange (default 1000); heartbeats go out at half of it.
+
+## Sealed deployments
+
+`scripts/twime/` runs TEST sessions only from a sealed deployment, so the
+binary, the checks, the command line and the order scripts that ran can be
+proved afterwards:
+
+1. Build from a commit; the build folder holds the runner, `COMMIT` (the full
+   SHA) and `BINARY.sha256`.
+2. On the host, write `twime_ops.conf` from `twime_ops.conf.example` (work
+   folder, login file, the login's one ClOrdID mark, account, endpoints) and a
+   plan of allowed entries, one per line:
+   `order <name> <t0|t1> order-scripts/<file> <SecurityID> <max qty>` or
+   `hold <name> <t0|t1> <hold ms> <keepalive ms>`.
+3. `scripts/twime/seal.sh <build> <seal name> <plan> <twime_ops.conf>` copies
+   the scripts, settings, plan and order scripts into `<build>/seal-<name>/`,
+   writes `MANIFEST` (commit, runner sha256, every file's sha256) and makes the
+   folder read-only. It refuses a build without a commit, a plan marked
+   `DRAFT`, and an existing seal name: new prices mean a new seal.
+4. `GO="<owner's own start message>" TERM_AT=<epoch seconds>
+   <build>/seal-<name>/run.sh <entry>` runs the pre-flight, then the entry with
+   a command line built only from sealed files, and sends TERM at the earlier of
+   `TERM_AT` and the entry's own limit. `DRY_RUN=1` prints the command line and
+   starts nothing. Each run folder's `launch.txt` records the owner's words, the
+   MANIFEST sha256 and the exact command line.
+
+The pre-flight refuses: any sealed file, the runner or the settings differing
+from `MANIFEST`, or a file added to the seal; an endpoint name not resolving to
+its address, or a production address; a login file that is missing, empty or
+not mode 600; a missing ClOrdID mark, or a mark below the ledger
+(`<mark>.ledger`, appended after every order run) or not above a ClOrdID used
+in a recent run; less than 1 GB free; an unsynchronised clock; another TWIME
+runner. Prove flat with a fresh session (`order-scripts/flat.txt`, one entry
+per instrument, expecting 0) and, independently, the FAST ORDERS-LOG showing
+none of the login's orders active.
 
 ## Prohibited in Phase 2F
 

@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Checks scripts/twime: seal.sh, preflight.sh and run.sh refuse every difference from the sealed deployment.
+
+Uses a stand-in runner and DRY_RUN, so nothing is started or sent. usage: twime_operator_scripts_test.py <scripts/twime>
+"""
+
+import hashlib
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPTS = os.path.abspath(sys.argv[1])
+LOGIN = "test-login-secret-7f3a"
+failures = []
+
+
+def sha256(path):
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
+def write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as handle:
+        handle.write(text)
+    if mode is not None:
+        os.chmod(path, mode)
+
+
+def run(args, env_extra=None):
+    env = dict(os.environ)
+    env.pop("GO", None)
+    env.pop("TERM_AT", None)
+    env.update(env_extra or {})
+    done = subprocess.run(["sh"] + args, capture_output=True, text=True, env=env)
+    return done.returncode, done.stdout + done.stderr
+
+
+def expect(name, result, ok, text):
+    code, output = result
+    if (code == 0) != ok or text not in output:
+        failures.append(f"{name}: exit {code}, wanted {'success' if ok else 'failure'} with {text!r}\n{output}")
+    if LOGIN in output:
+        failures.append(f"{name}: printed the login")
+
+
+def unlock(path):
+    for root, dirs, files in os.walk(path):
+        os.chmod(root, 0o755)
+        for f in files:
+            os.chmod(os.path.join(root, f), 0o644 if not f.endswith(".sh") else 0o755)
+
+
+def main():
+    top = tempfile.mkdtemp(prefix="twime-ops-")
+    try:
+        build = os.path.join(top, "build")
+        runner = os.path.join(build, "moex_twime_cert_runner")
+        write(runner, "#!/bin/sh\necho stand-in runner\n", 0o755)
+        write(os.path.join(build, "COMMIT"), "f657bddb2c20a8a06caefbeec8e3e1c305ad031f\n")
+        write(os.path.join(build, "BINARY.sha256"), f"{sha256(runner)}  moex_twime_cert_runner\n")
+        work = os.path.join(top, "work")
+        write(os.path.join(work, "private", "login"), LOGIN + "\n", 0o600)
+        mark = os.path.join(work, "state.mark")
+        write(mark, "reserved_up_to=5000\n")
+        os.makedirs(os.path.join(work, "runs"))
+        conf_text = (
+            f"WORK_DIR={work}\nLOGIN_FILE=private/login\nMARK_FILE=state.mark\nACCOUNT=TST0001\nRUNS_DIR=runs\n"
+            "T0_NAME=localhost\nT0_IP=127.0.0.1\nT0_PORT=59000\nT1_NAME=localhost\nT1_IP=127.0.0.1\nT1_PORT=9000\n"
+            "CHECK_NTP=no\nFORBIDDEN_IPS=\"192.0.2.98 192.0.2.99\"\n"
+        )
+        conf = os.path.join(top, "twime_ops.conf")
+        write(conf, conf_text)
+        plan = os.path.join(top, "test.plan")
+        write(plan, "order pc t1 order-scripts/place-cancel-1lot.txt 4519450 1\n"
+                    "hold h t1 60000 1000\n"
+                    "order flat t1 order-scripts/flat.txt 4519450 1\n")
+        seal = os.path.join(SCRIPTS, "seal.sh")
+
+        # Sealing.
+        expect("seal refuses the DRAFT Monday plan",
+               run([seal, build, "x", os.path.join(SCRIPTS, "plans", "monday.plan"), conf]), False, "marked DRAFT")
+        bad_plan = os.path.join(top, "bad.plan")
+        write(bad_plan, "order pc prod order-scripts/flat.txt 4519450 1\n")
+        expect("seal refuses an unknown environment", run([seal, build, "x", bad_plan, conf]), False, "t0 or t1")
+        write(bad_plan, "order pc t1 order-scripts/flat.txt 4519450 5000\n")
+        expect("seal refuses a quantity over 1000", run([seal, build, "x", bad_plan, conf]), False, "1..1000")
+        write(bad_plan, "order pc t1 ../flat.txt 4519450 1\n")
+        expect("seal refuses a script outside order-scripts", run([seal, build, "x", bad_plan, conf]), False,
+               "order-scripts/<file>")
+        nocommit = os.path.join(top, "nocommit")
+        shutil.copytree(build, nocommit)
+        os.remove(os.path.join(nocommit, "COMMIT"))
+        expect("seal refuses a build with no commit", run([seal, nocommit, "x", plan, conf]), False, "no COMMIT")
+        expect("seal makes a seal", run([seal, build, "t", plan, conf]), True, "SEALED")
+        expect("seal never reuses a name", run([seal, build, "t", plan, conf]), False, "already exists")
+        sealed = os.path.join(build, "seal-t")
+        pre = os.path.join(sealed, "preflight.sh")
+        run_sh = os.path.join(sealed, "run.sh")
+
+        # Pre-flight on an intact seal.
+        expect("preflight passes", run([pre]), True, "PREFLIGHT OK")
+        expect("preflight passes for an entry", run([pre, "pc"]), True, "entry=pc")
+        expect("preflight refuses an entry outside the plan", run([pre, "nope"]), False, "no entry 'nope'")
+
+        # run.sh: the command line comes only from sealed files.
+        term_at = str(int(time.time()) + 600)
+        go = {"GO": "owner: yes", "TERM_AT": term_at, "DRY_RUN": "1"}
+        code, output = run([run_sh, "pc"], go)
+        expect("dry run of an order entry", (code, output), True, "DRY RUN, nothing started")
+        for part in ("--endpoint-host 127.0.0.1 --endpoint-port 9000", "--order-security-id 4519450",
+                     "--order-max-quantity 1", "--cl-ord-id-file state.mark",
+                     f"--order-script {sealed}/order-scripts/place-cancel-1lot.txt", "--armed-test-order-send"):
+            if part not in output:
+                failures.append(f"dry run command line lacks {part!r}\n{output}")
+        code, output = run([run_sh, "h"], go)
+        expect("dry run of a hold entry", (code, output), True, "--hold-ms 60000 --keepalive-ms 1000")
+        if "--armed-test-order-send" in output:
+            failures.append("a hold entry must not arm order sending")
+        expect("run refuses an entry outside the plan", run([run_sh, "nope"], go), False, "no entry 'nope'")
+        expect("run needs GO", run([run_sh, "pc"], {"TERM_AT": term_at, "DRY_RUN": "1"}), False, "GO must quote")
+        expect("run needs TERM_AT", run([run_sh, "pc"], {"GO": "yes", "DRY_RUN": "1"}), False, "TERM_AT must be")
+        expect("run refuses a TERM_AT in the past",
+               run([run_sh, "pc"], {"GO": "yes", "TERM_AT": "1000", "DRY_RUN": "1"}), False, "less than 30 s")
+
+        # Every difference from the seal stops the run.
+        original = open(runner).read()
+        write(runner, original + "# changed\n")
+        expect("preflight refuses a different runner", run([pre]), False, "runner differs")
+        expect("run refuses a different runner", run([run_sh, "pc"], go), False, "runner differs")
+        write(runner, original)
+        unlock(sealed)
+        script = os.path.join(sealed, "order-scripts", "place-cancel-1lot.txt")
+        script_text = open(script).read()
+        write(script, script_text.replace("4750", "4751"))
+        expect("preflight refuses a changed order script", run([pre]), False,
+               "order-scripts/place-cancel-1lot.txt differs")
+        write(script, script_text)
+        write(os.path.join(sealed, "order-scripts", "extra.txt"), "mass-cancel all-futures expect=mass-cancelled\n")
+        expect("preflight refuses an added file", run([pre]), False, "added or removed")
+        os.remove(os.path.join(sealed, "order-scripts", "extra.txt"))
+        conf_sealed = os.path.join(sealed, "twime_ops.conf")
+        write(conf_sealed, conf_text.replace("T1_IP=127.0.0.1", "T1_IP=192.0.2.99"))
+        expect("preflight refuses edited settings", run([pre]), False, "twime_ops.conf differs")
+        write(conf_sealed, conf_text)
+        expect("preflight passes again once restored", run([pre]), True, "PREFLIGHT OK")
+        nomanifest = os.path.join(build, "seal-copy")
+        shutil.copytree(sealed, nomanifest)
+        os.remove(os.path.join(nomanifest, "MANIFEST"))
+        expect("preflight refuses a folder with no MANIFEST", run([os.path.join(nomanifest, "preflight.sh")]), False,
+               "no MANIFEST")
+
+        # A production address is refused even when sealed.
+        write(conf, conf_text.replace("T1_IP=127.0.0.1", "T1_IP=192.0.2.99"))
+        expect("seal of production settings", run([seal, build, "prod", plan, conf]), True, "SEALED")
+        expect("preflight refuses a production address", run([os.path.join(build, "seal-prod", "preflight.sh")]),
+               False, "production address")
+        write(conf, conf_text.replace('FORBIDDEN_IPS="192.0.2.98 192.0.2.99"', 'FORBIDDEN_IPS='))
+        expect("seal of settings with no production list", run([seal, build, "nolist", plan, conf]), True, "SEALED")
+        expect("preflight refuses settings with no production list",
+               run([os.path.join(build, "seal-nolist", "preflight.sh")]), False, "has no FORBIDDEN_IPS")
+        write(conf, conf_text)
+
+        # The login file.
+        login = os.path.join(work, "private", "login")
+        os.chmod(login, 0o644)
+        expect("preflight refuses a readable login file", run([pre]), False, "mode is not 600")
+        os.chmod(login, 0o600)
+
+        # The ClOrdID mark: missing, behind the ledger, or behind a recent run.
+        os.rename(mark, mark + ".away")
+        expect("preflight refuses a missing mark", run([pre]), False, "is missing")
+        os.rename(mark + ".away", mark)
+        write(mark + ".ledger", "2026-12-11T19:00:00Z reserved_up_to=6000 run=runs/x\n")
+        expect("preflight refuses a mark behind the ledger", run([pre]), False, "below the ledger")
+        os.remove(mark + ".ledger")
+        write(os.path.join(work, "runs", "t1-pc-1", "t1-pc-1.cert.log"),
+              "order-script: accepted: ClOrdID 5000, OrderID 1, price 4750\n")
+        expect("preflight refuses a mark not above a used ClOrdID", run([pre]), False, "not above ClOrdID 5000")
+        write(mark, "reserved_up_to=5001\n")
+        expect("preflight passes with the mark ahead", run([pre]), True, "PREFLIGHT OK")
+    finally:
+        for path in (os.path.join(top, "build"),):
+            if os.path.isdir(path):
+                unlock(path)
+        shutil.rmtree(top, ignore_errors=True)
+
+    if failures:
+        print("\n\n".join(failures))
+        return 1
+    print("twime operator scripts: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

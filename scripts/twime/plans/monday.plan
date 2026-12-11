@@ -1,0 +1,11 @@
+# DRAFT: Monday's environment, instrument, prices and order steps are not decided yet. Seal refuses a plan with
+# this line; remove it only once the owner has approved the exact entries below.
+#
+# order <name> <t0|t1> <order script> <security id> <max qty>
+# hold  <name> <t0|t1> <hold ms> <keepalive ms>
+#
+# Run order: hold, place-cancel, then flat as a fresh session. No all-instrument mass cancel (2.7) and no
+# cancel-by-limit (4.1).
+hold hold-30m t1 1800000 1000
+order place-cancel t1 order-scripts/place-cancel-1lot.txt 4519450 1
+order flat-alz6 t1 order-scripts/flat.txt 4519450 1

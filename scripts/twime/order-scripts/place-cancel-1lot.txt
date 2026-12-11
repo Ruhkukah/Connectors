@@ -1,0 +1,5 @@
+# One passive 1-lot buy, then its cancel. Nothing else is sent; if the run stops early, clean-up may cancel only
+# this script's own order and logs it as beyond the written script.
+# The price must sit inside the day's limits and below the best bid: set it from that morning's limits and book.
+new p buy 4750 day expect=accepted
+cancel p expect=cancelled

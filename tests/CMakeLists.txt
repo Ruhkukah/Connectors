@@ -391,6 +391,11 @@ add_test(
         ${MOEX_TWIME_ORDER_SCRIPT_ARGS}
         --armed-test-order-send
         --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-script-armed")
+# The operator scripts (seal, pre-flight, run) refuse every difference from a sealed deployment; nothing is sent.
+add_test(
+    NAME twime_operator_scripts_refuse_unsealed_changes
+    COMMAND "${Python3_EXECUTABLE}" "${MOEX_SOURCE_ROOT}/tests/twime_trade/twime_operator_scripts_test.py"
+        "${MOEX_SOURCE_ROOT}/scripts/twime")
 # A missing ClOrdID mark file stops the run unless --cl-ord-id-file-create says it is the login's first.
 add_test(
     NAME twime_cert_runner_order_script_refuses_missing_mark
