@@ -52,6 +52,7 @@ for line in $LINES; do
             case "$4" in order-scripts/*/* | order-scripts/.*) fail "order scripts sit directly in order-scripts/: $line" ;;
                 order-scripts/?*) ;; *) fail "order scripts are named order-scripts/<file>: $line" ;; esac
             [ -f "$SRC/$4" ] || fail "no order script $4 under $SRC"
+            ! grep -q '^# *DRAFT' "$SRC/$4" || fail "$4 is marked DRAFT; finish it and remove that line first"
             echo "$5" | grep -Eq '^[0-9]+$' || fail "security id must be a number in: $line"
             echo "$6" | grep -Eq '^[0-9]+$' && [ "$6" -ge 1 ] && [ "$6" -le 1000 ] || fail "max qty must be 1..1000 in: $line"
             case " $SCRIPTS " in *" $4 "*) ;; *) SCRIPTS="$SCRIPTS $4" ;; esac

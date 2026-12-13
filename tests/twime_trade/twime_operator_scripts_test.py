@@ -76,14 +76,24 @@ def main():
         conf = os.path.join(top, "twime_ops.conf")
         write(conf, conf_text)
         plan = os.path.join(top, "test.plan")
+        # The test seals its own copy of the scripts so the order script's DRAFT line can be removed.
+        scripts = os.path.join(top, "scripts-twime")
+        shutil.copytree(SCRIPTS, scripts)
+        pc = os.path.join(scripts, "order-scripts", "place-cancel-1lot.txt")
+        write(pc, "".join(l for l in open(pc) if not l.startswith("# DRAFT")))
         write(plan, "order pc t1 order-scripts/place-cancel-1lot.txt 4519450 1\n"
                     "hold h t1 60000 1000\n"
                     "order flat t1 order-scripts/flat.txt 4519450 1\n")
-        seal = os.path.join(SCRIPTS, "seal.sh")
+        seal = os.path.join(scripts, "seal.sh")
 
         # Sealing.
-        expect("seal refuses the DRAFT Monday plan",
-               run([seal, build, "x", os.path.join(SCRIPTS, "plans", "monday.plan"), conf]), False, "marked DRAFT")
+        expect("seal refuses the Monday plan while its price is DRAFT",
+               run([os.path.join(SCRIPTS, "seal.sh"), build, "x", os.path.join(SCRIPTS, "plans", "monday.plan"), conf]),
+               False,
+               "place-cancel-1lot.txt is marked DRAFT")
+        draft_plan = os.path.join(top, "draft.plan")
+        write(draft_plan, "# DRAFT\nhold h t1 60000 1000\n")
+        expect("seal refuses a DRAFT plan", run([seal, build, "x", draft_plan, conf]), False, "the plan is marked DRAFT")
         bad_plan = os.path.join(top, "bad.plan")
         write(bad_plan, "order pc prod order-scripts/flat.txt 4519450 1\n")
         expect("seal refuses an unknown environment", run([seal, build, "x", bad_plan, conf]), False, "t0 or t1")

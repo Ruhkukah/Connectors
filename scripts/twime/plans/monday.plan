@@ -1,5 +1,6 @@
-# DRAFT: Monday's environment, instrument, prices and order steps are not decided yet. Seal refuses a plan with
-# this line; remove it only once the owner has approved the exact entries below.
+# Monday's TWIME TEST run, approved by the owner on 13 Dec as drafted: TEST T1, a 30-minute heartbeat-only hold,
+# one passive 1-lot ALZ6 buy placed and cancelled, then a flat proof in a fresh session. The place-and-cancel
+# price is set on the morning of the run (see that order script); seal.sh refuses until then.
 #
 # order <name> <t0|t1> <order script> <security id> <max qty>
 # hold  <name> <t0|t1> <hold ms> <keepalive ms>
