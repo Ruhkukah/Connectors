@@ -67,6 +67,9 @@ std::string_view order_state_name(OrderState state) noexcept {
     }
     return "Unknown";
 }
+std::string_view cancel_policy_name(CancelPolicy policy) noexcept {
+    return policy == CancelPolicy::SinglePost ? "single" : "retry";
+}
 bool terminal(OrderState state) noexcept {
     return state == OrderState::Filled || state == OrderState::Cancelled || state == OrderState::Rejected;
 }
@@ -534,6 +537,8 @@ void OrderManager::changed(const std::string& key) {
         });
     refresh_exposure(key);
     emit("order", order_json(key, orders_.at(key)));
+    if (!unresolved_cancels_.empty() && terminal(orders_.at(key).state))
+        resolve_unresolved_cancels();
 }
 void OrderManager::prune_completed_cancels(Clock::time_point now) {
     while (!completed_cancel_ids_.empty()) {
@@ -618,6 +623,8 @@ std::string OrderManager::check_risk(const OrderRequest& request, std::size_t ex
                                      AddPathTiming* timing) {
     if (config_.risk.kill_switch)
         return "kill switch enabled";
+    if (cancel_frozen_.contains(request.isin_id))
+        return "unresolved cancellation; new exposure frozen (single-post cancel policy)";
     if (bulk_cancellations_.contains(request.isin_id))
         return "instrument mass cancellation is awaiting definitive reconciliation";
     if (std::any_of(operator_orders_.begin(), operator_orders_.end(),
@@ -737,6 +744,8 @@ OrderManager::Command OrderManager::encode(tr::Plaza2TradeCommandRequest request
         throw std::invalid_argument(result.encoded.validation.field_name + ": " + result.encoded.validation.message);
     if (const auto* cancel = std::get_if<tr::DelOrderRequest>(&request))
         result.target_order_id = cancel->order_id.value_or(0);
+    if (result.encoded.command_kind == Kind::DelOrder || result.encoded.command_kind == Kind::DelUserOrders)
+        result.intent_id = next_intent_id_++;
     if (const auto* move = std::get_if<tr::MoveOrderRequest>(&request))
         result.target_order_id = move->order_id1.value_or(0);
     result.user_id = reserve_user_id();
@@ -807,9 +816,21 @@ void OrderManager::discard_recovery_cancel(ManagedOrder& order) {
                owner->second.ext_id == order.ext_id;
     };
     std::erase_if(cancels_, recovery_for_ext);
-    std::erase_if(pending_, [&](const auto& entry) { return recovery_for_ext(entry.second); });
+    std::vector<Command> posted;
+    std::erase_if(pending_, [&](auto& entry) {
+        if (!recovery_for_ext(entry.second))
+            return false;
+        if (single_post() && entry.second.posted)
+            posted.push_back(std::move(entry.second));
+        return true;
+    });
+    for (auto& command : posted)
+        unresolve_cancel(std::move(command), "superseded_unconfirmed");
 }
 void OrderManager::enqueue_cancel(ManagedOrder& order, bool explicit_retry) {
+    if (single_post() && (covered_by_unresolved(order.request.client_order_id, order.request.isin_id) ||
+                          cancel_outstanding(order.request.client_order_id)))
+        return; // One cancel per order at a time, and never a renewal of an unresolved one.
     if ((order.operator_action_required && !explicit_retry) ||
         (bulk_cancellations_.contains(order.request.isin_id) &&
          !bulk_cancellations_.at(order.request.isin_id).uncertain_exhausted))
@@ -836,6 +857,9 @@ void OrderManager::enqueue_cancel(ManagedOrder& order, bool explicit_retry) {
     changed(key);
 }
 void OrderManager::recovery_cancel(ManagedOrder& order, bool explicit_retry) {
+    if (single_post() && (covered_by_unresolved(order.request.client_order_id, order.request.isin_id) ||
+                          cancel_outstanding(order.request.client_order_id)))
+        return;
     if ((order.operator_action_required && !explicit_retry) || bulk_cancellations_.contains(order.request.isin_id))
         return;
     const auto& key = order.request.client_order_id;
@@ -865,6 +889,8 @@ std::string OrderManager::cancel(std::string_view client_id) {
         return {};
     if (order.order_id <= 0 && order.ext_id_conflict)
         return "identity conflict: resolve via broker/exchange, order_id unknown";
+    if (single_post() && covered_by_unresolved(found->first, order.request.isin_id))
+        return "cancel unresolved; no repost under single-post cancel policy";
     // A deliberate retry preserves the warning until native terminal proof.
     order.cancel_requested = true;
     const auto unsent_move = [&](const Command& cmd) {
@@ -932,6 +958,10 @@ std::string OrderManager::move(std::string_view client_id, std::string price, st
 std::string OrderManager::cancel_all(std::int32_t isin) {
     if (isin <= 0)
         return "cancel-all requires an instrument id";
+    if (single_post() &&
+        (cancellations_pending(isin) || std::any_of(unresolved_cancels_.begin(), unresolved_cancels_.end(),
+                                                    [&](const auto& item) { return item.second.isin_id == isin; })))
+        return "cancel outstanding or unresolved on this instrument; no repost under single-post cancel policy";
     if (!config_.sole_instance) {
         std::string skipped;
         for (auto& [key, order] : orders_) {
@@ -1039,7 +1069,7 @@ void OrderManager::complete_timeout(Command command, Clock::time_point now) {
     }
     if (command.encoded.command_kind == Kind::DelOrder || command.encoded.command_kind == Kind::DelUserOrders) {
         auto& warned = found == orders_.end() ? command.transport_retry_warned : found->second.transport_retry_warned;
-        if (!warned && (found == orders_.end() || !terminal(found->second.state))) {
+        if (!single_post() && !warned && (found == orders_.end() || !terminal(found->second.state))) {
             warned = true;
             emit("transport_retry",
                  "{\"client_order_id\":" + json_string(command.key) + ",\"user_id\":" +
@@ -1098,6 +1128,12 @@ bool cancellation_state_rejection(std::int32_t code) {
 }
 } // namespace
 void OrderManager::retry_cancel(Command command, Clock::time_point now, bool business_rejection) {
+    if (single_post() && command.posted) {
+        auto reason =
+            !command.outcome.empty() ? command.outcome : (command.acknowledged ? "accepted_unconfirmed" : "no_reply");
+        unresolve_cancel(std::move(command), std::move(reason));
+        return;
+    }
     auto found = orders_.find(command.key);
     if (is_bulk_cancel(command) && !bulk_cancellations_.contains(*command.encoded.isin_id))
         return;
@@ -1161,6 +1197,7 @@ void OrderManager::retry_cancel(Command command, Clock::time_point now, bool bus
 }
 void OrderManager::poll(Clock::time_point now, std::int64_t utc_seconds) {
     now_ = now;
+    utc_now_ = utc_seconds;
     prune_completed_cancels(now);
     std::vector<std::uint32_t> expired;
     for (const auto& [id, command] : pending_)
@@ -1255,6 +1292,16 @@ void OrderManager::poll(Clock::time_point now, std::int64_t utc_seconds) {
         if (throttled_)
             emit("throttle", "{\"active\":false,\"queued\":" + std::to_string(queued()) + "}");
         throttled_ = false;
+        if (single_post() && command.posted &&
+            (command.encoded.command_kind == Kind::DelOrder || command.encoded.command_kind == Kind::DelUserOrders)) {
+            // Backstop: a cancel intent reaches the wire at most once.
+            emit("cancel_repost_refused", "{\"intent_id\":" + std::to_string(command.intent_id) +
+                                              ",\"client_order_id\":" + json_string(command.key) + "}");
+            auto refused = std::move(command);
+            queue.erase(selected);
+            unresolve_cancel(std::move(refused), "repost_refused");
+            continue;
+        }
         if (logging_failed_ && add_or_move)
             break;
         if (timing)
@@ -1276,11 +1323,14 @@ void OrderManager::poll(Clock::time_point now, std::int64_t utc_seconds) {
         const auto audit = [&](const Command& submitted) noexcept {
             try {
                 if (result.post_invoked)
-                    emit("command",
-                         "{\"user_id\":" + std::to_string(submitted.user_id) +
-                             ",\"name\":" + json_string(submitted.encoded.command_name) + ",\"client_order_id\":" +
-                             json_string(submitted.key) + ",\"fields\":" + tr::command_fields_json(submitted.encoded) +
-                             ",\"payload_hex\":" + json_string(tr::bytes_to_hex(submitted.encoded.payload)) + "}");
+                    emit("command", "{\"user_id\":" + std::to_string(submitted.user_id) +
+                                        ",\"name\":" + json_string(submitted.encoded.command_name) +
+                                        (submitted.intent_id ? ",\"intent_id\":" + std::to_string(submitted.intent_id)
+                                                             : std::string{}) +
+                                        ",\"client_order_id\":" + json_string(submitted.key) +
+                                        ",\"fields\":" + tr::command_fields_json(submitted.encoded) +
+                                        ",\"payload_hex\":" + json_string(tr::bytes_to_hex(submitted.encoded.payload)) +
+                                        "}");
                 emit("command_result", "{\"user_id\":" + std::to_string(submitted.user_id) + ",\"certainty\":" +
                                            std::to_string(static_cast<int>(result.certainty)) + ",\"error\":" +
                                            json_string(result.validation_error.message +
@@ -1311,6 +1361,7 @@ void OrderManager::poll(Clock::time_point now, std::int64_t utc_seconds) {
         const auto sent_kind = command.encoded.command_kind;
         auto sent = std::move(command);
         queue.erase(selected);
+        sent.posted = true;
         sent.sent_utc_seconds = utc_seconds;
         if (found != orders_.end() && (sent_kind == Kind::AddOrder || sent_kind == Kind::MoveOrder))
             found->second.sent_utc_seconds = utc_seconds;
@@ -1443,6 +1494,7 @@ void OrderManager::on_reply(std::uint32_t id, const tr::Plaza2TradeDecodedReply&
                                                ",\"code\":3,\"acknowledged\":false,\"uncertain_outcomes\":" +
                                                std::to_string(command.uncertain_outcomes) + "}");
         command.wait_for_trading = true;
+        command.outcome = "session_refused:" + std::to_string(reply.code);
         if (found != orders_.end()) {
             found->second.last_error = reply.message;
             changed(found->first);
@@ -1482,6 +1534,8 @@ void OrderManager::on_reply(std::uint32_t id, const tr::Plaza2TradeDecodedReply&
                 refresh_exposure(found->first);
                 prune_terminal();
             }
+        } else if (single_post() && command.posted && command.encoded.command_kind != Kind::MoveOrder) {
+            unresolve_cancel(std::move(command), "flood");
         } else {
             // A flood penalty says the exchange did not process this command.
             // It does not spend the bounded business-rejection retry budget.
@@ -1512,10 +1566,13 @@ void OrderManager::on_reply(std::uint32_t id, const tr::Plaza2TradeDecodedReply&
                 return;
             }
         }
-        if (reply.msgid == 100)
+        if (reply.msgid == 100) {
+            command.outcome = "system_error";
             complete_timeout(std::move(command), now);
-        else if (reply.code != 0)
+        } else if (reply.code != 0) {
+            command.outcome = "rejected:" + std::to_string(reply.code);
             retry_cancel(std::move(command), now, reply.msgid != 100 && reply.code != 0);
+        }
         return;
     }
     auto& order = found->second;
@@ -1601,11 +1658,13 @@ void OrderManager::on_reply(std::uint32_t id, const tr::Plaza2TradeDecodedReply&
         return; // Replication wins over a late non-Add reply.
     if (reply.msgid == 100) {
         order.last_error = reply.message;
+        command.outcome = "system_error";
         complete_timeout(std::move(command), now);
         return;
     }
     if (reply.code != 0) {
         order.last_error = reply.message;
+        command.outcome = "rejected:" + std::to_string(reply.code);
         if (command.encoded.command_kind == Kind::AddOrder) {
             if (order.order_id == 0)
                 order.state = OrderState::Rejected;
@@ -2010,6 +2069,7 @@ void OrderManager::observe_trade_commit(std::uint64_t sequence) {
                 (!exhausted || order.order_id > 0))
                 enqueue_cancel(order, true);
     }
+    resolve_unresolved_cancels();
 }
 void OrderManager::replay_deferred_trades() {
     if (deferred_trades_.empty())
@@ -2087,6 +2147,103 @@ void OrderManager::observe_trades(std::span<const plaza2::private_state::OwnTrad
         else
             deferred_trades_.erase({row.sess_id, row.id_deal});
     }
+}
+bool OrderManager::covered_by_unresolved(const std::string& key, std::int32_t isin) const {
+    return std::any_of(unresolved_cancels_.begin(), unresolved_cancels_.end(), [&](const auto& item) {
+        const auto& command = item.second.command;
+        return is_bulk_cancel(command) ? item.second.isin_id == isin : command.key == key;
+    });
+}
+bool OrderManager::cancel_outstanding(const std::string& key) const {
+    const auto cancel_for = [&](const Command& command) {
+        return command.key == key &&
+               (command.encoded.command_kind == Kind::DelOrder || command.encoded.command_kind == Kind::DelUserOrders);
+    };
+    return std::any_of(cancels_.begin(), cancels_.end(), cancel_for) ||
+           std::any_of(pending_.begin(), pending_.end(), [&](const auto& entry) { return cancel_for(entry.second); });
+}
+void OrderManager::unresolve_cancel(Command command, std::string reason) {
+    const auto found = orders_.find(command.key);
+    const auto isin = command.encoded.isin_id.value_or(found != orders_.end() ? found->second.request.isin_id : 0);
+    const bool bulk = is_bulk_cancel(command);
+    const auto message = "UNRESOLVED cancel (" + reason + "); no repost under single-post cancel policy";
+    std::vector<std::string> covered;
+    for (const auto& [key, order] : orders_)
+        if (!terminal(order.state) && (bulk ? order.request.isin_id == isin : key == command.key))
+            covered.push_back(key);
+    for (const auto& key : covered) {
+        auto& order = orders_.at(key);
+        order.operator_action_required = true;
+        order.last_error = message;
+        changed(key);
+    }
+    if (command.sent_utc_seconds > 0 && found != orders_.end())
+        remember_completed_cancel(command); // a late reply is still correlated and logged
+    emit("unresolved_cancel",
+         "{\"intent_id\":" + std::to_string(command.intent_id) + ",\"user_id\":" + std::to_string(command.user_id) +
+             ",\"client_order_id\":" + json_string(command.key) + ",\"target_order_id\":" +
+             std::to_string(command.target_order_id) + ",\"isin_id\":" + std::to_string(isin) +
+             ",\"bulk\":" + (bulk ? "true" : "false") + ",\"reason\":" + json_string(reason) +
+             ",\"covered_orders\":" + std::to_string(covered.size()) + ",\"operator_action_required\":true}");
+    const auto intent = command.intent_id;
+    unresolved_cancels_[intent] = UnresolvedCancel{.command = std::move(command),
+                                                   .isin_id = isin,
+                                                   .reason = std::move(reason),
+                                                   .since_utc_seconds = utc_now_,
+                                                   .after_commit_sequence = trade_commit_sequence_};
+    if (cancel_frozen_.insert(isin).second)
+        emit("cancel_freeze", "{\"isin_id\":" + std::to_string(isin) + "}");
+    resolve_unresolved_cancels();
+}
+void OrderManager::resolve_unresolved_cancels() {
+    // Only committed exchange evidence settles an unresolved cancel: every
+    // covered order terminal in TRADE replication (and, for a mass cancel, a
+    // TRADE commit after the cancel became unresolved). Nothing is reposted.
+    std::vector<std::uint64_t> resolved;
+    for (const auto& [intent, item] : unresolved_cancels_) {
+        const bool bulk = is_bulk_cancel(item.command);
+        bool done;
+        if (bulk)
+            done = trade_commit_sequence_ > item.after_commit_sequence &&
+                   std::none_of(orders_.begin(), orders_.end(), [&](const auto& entry) {
+                       return entry.second.request.isin_id == item.isin_id && !terminal(entry.second.state);
+                   });
+        else {
+            const auto order = orders_.find(item.command.key);
+            done = order == orders_.end() || terminal(order->second.state);
+        }
+        if (done)
+            resolved.push_back(intent);
+    }
+    for (const auto intent : resolved) {
+        const auto item = unresolved_cancels_.find(intent);
+        const auto isin = item->second.isin_id;
+        if (is_bulk_cancel(item->second.command))
+            if (const auto gate = bulk_cancellations_.find(isin);
+                gate != bulk_cancellations_.end() && gate->second.awaiting_reply)
+                bulk_cancellations_.erase(gate);
+        emit("unresolved_cancel_resolved", "{\"intent_id\":" + std::to_string(intent) +
+                                               ",\"client_order_id\":" + json_string(item->second.command.key) +
+                                               ",\"isin_id\":" + std::to_string(isin) + "}");
+        unresolved_cancels_.erase(item);
+        if (std::none_of(unresolved_cancels_.begin(), unresolved_cancels_.end(),
+                         [&](const auto& other) { return other.second.isin_id == isin; }) &&
+            cancel_frozen_.erase(isin))
+            emit("cancel_freeze_lifted", "{\"isin_id\":" + std::to_string(isin) + "}");
+    }
+}
+std::vector<UnresolvedCancelSnapshot> OrderManager::unresolved_cancels(std::int32_t isin) const {
+    std::vector<UnresolvedCancelSnapshot> result;
+    for (const auto& [intent, item] : unresolved_cancels_)
+        if (!isin || item.isin_id == isin)
+            result.push_back({.intent_id = intent,
+                              .client_order_id = item.command.key,
+                              .reason = item.reason,
+                              .target_order_id = item.command.target_order_id,
+                              .since_utc_seconds = item.since_utc_seconds,
+                              .isin_id = item.isin_id,
+                              .bulk = is_bulk_cancel(item.command)});
+    return result;
 }
 bool OrderManager::cancellations_pending(std::int32_t isin) const noexcept {
     const auto matches = [&](const Command& command) {

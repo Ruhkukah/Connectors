@@ -1,0 +1,268 @@
+#pragma once
+#include "moex/connector_host/order_manager.hpp"
+
+#include <algorithm>
+#include <array>
+#include <map>
+#include <random>
+#include <stdexcept>
+#include <string>
+
+namespace moex::connector_host {
+// Under CancelPolicy::SinglePost every cancel intent reaches the wire at most
+// once. Any outcome other than proven success freezes new exposure on the
+// instrument until committed TRADE replication proves the covered orders
+// terminal. These cases follow the resend paths of the retry policy one by one.
+template <class Fixture> void single_post_cancel_regression() {
+    namespace tr = plaza2_trade;
+    namespace ps = plaza2::private_state;
+    using Kind = tr::Plaza2TradeCommandKind;
+    const auto check = [](bool ok, const std::string& message) {
+        if (!ok)
+            throw std::runtime_error("single-post cancel: " + message);
+    };
+    const auto time = [](std::int64_t ms) { return OrderManager::Clock::time_point{} + std::chrono::milliseconds(ms); };
+    const auto cancels = [](const Fixture& f) {
+        return std::count_if(f.sent.begin(), f.sent.end(),
+                             [](const auto& s) { return s.kind == Kind::DelOrder || s.kind == Kind::DelUserOrders; });
+    };
+    const auto logged = [](const Fixture& f, const std::string& prefix) {
+        return std::any_of(f.log.begin(), f.log.end(), [&](const auto& line) { return line.starts_with(prefix); });
+    };
+    const auto terminal_row = [](std::int64_t id, std::int32_t quantity, std::int64_t executed = 0) {
+        ps::OwnOrderSnapshot row;
+        row.public_order_id = row.private_order_id = id;
+        row.sess_id = 100;
+        row.isin_id = 42;
+        row.client_code = "ABCD001";
+        row.login_from = "owner-login";
+        row.dir = 1;
+        row.public_amount = quantity;
+        row.public_amount_rest = 0;
+        row.public_action = executed ? 2 : 0;
+        row.price = "100";
+        row.from_trade_repl = true;
+        row.trade_repl_commit_sequence = 1;
+        return row;
+    };
+    const auto single = [](Fixture& f) {
+        f.config.reply_timeout = std::chrono::milliseconds(100);
+        f.config.sole_instance = true;
+        f.config.cancel_policy = CancelPolicy::SinglePost;
+    };
+    // A working order "a" with exchange ID 5001 and one cancel posted at 0 ms.
+    const auto working_then_cancel = [&](Fixture& f, OrderManager& m, auto certainty) {
+        check(m.place({.client_order_id = "a", .isin_id = 42, .price = "100", .quantity = 1}).empty(), "seed Add");
+        f.poll(m, 0);
+        m.on_reply(f.sent.back().id, {.msgid = 179, .order_id = 5001}, time(0));
+        check(m.cancel("a").empty(), "first cancel refused");
+        f.certainty = certainty;
+        f.poll(m, 0);
+        f.certainty = decltype(f.certainty)::Posted;
+        check(cancels(f) == 1, "first cancel not posted once");
+    };
+
+    // R1-R3, R5-R7: one post, then unresolved with the outcome as reason.
+    struct Case {
+        const char* name;
+        std::int32_t msgid;
+        std::int32_t code;
+        bool possibly_sent, reply;
+        const char* reason;
+    };
+    for (const auto& c : {Case{"no reply", 0, 0, false, false, "no_reply"},
+                          Case{"possibly sent, no reply", 0, 0, true, false, "no_reply"},
+                          Case{"accepted, no terminal TRADE", 177, 0, false, true, "accepted_unconfirmed"},
+                          Case{"system error 100", 100, 0, false, true, "system_error"},
+                          Case{"business rejection", 177, 17, false, true, "rejected:17"},
+                          Case{"session refused", 177, 3, false, true, "session_refused:3"},
+                          Case{"flood 99", 99, 0, false, true, "flood"}}) {
+        Fixture f;
+        single(f);
+        auto m = f.manager();
+        working_then_cancel(f, m,
+                            c.possibly_sent ? decltype(f.certainty)::PossiblySent : decltype(f.certainty)::Posted);
+        if (c.reply)
+            m.on_reply(f.sent.back().id, {.msgid = c.msgid, .code = c.code, .penalty_remain = 500}, time(10));
+        for (std::int64_t t = 50; t <= 60000; t += 250)
+            f.poll(m, t);
+        const std::string name = c.name;
+        check(cancels(f) == 1, name + ": cancel posted again");
+        const auto open = m.unresolved_cancels(42);
+        check(open.size() == 1 && open.front().reason == c.reason && open.front().client_order_id == "a" &&
+                  open.front().target_order_id == 5001,
+              name + ": unresolved record missing or wrong reason");
+        check(m.cancel_frozen(42) && logged(f, "unresolved_cancel{") && logged(f, "cancel_freeze{"),
+              name + ": instrument not frozen or not alerted");
+        check(!m.place({.client_order_id = "b", .isin_id = 42, .price = "100", .quantity = 1}).empty(),
+              name + ": new exposure admitted on a frozen instrument");
+        check(!m.cancel("a").empty() && !m.cancel_all(42).empty(), name + ": operator renewal not refused");
+        f.poll(m, 61000);
+        check(cancels(f) == 1, name + ": operator renewal reached the wire");
+        const auto row = terminal_row(5001, 1);
+        m.observe_orders(std::span(&row, 1));
+        m.observe_trade_commit(2);
+        check(m.unresolved_cancels(42).empty() && !m.cancel_frozen(42) && logged(f, "unresolved_cancel_resolved{") &&
+                  logged(f, "cancel_freeze_lifted{"),
+              name + ": committed terminal TRADE did not resolve the cancel");
+        f.poll(m, 120000);
+        check(cancels(f) == 1, name + ": resolution posted a cancel");
+    }
+
+    // R8: an uncertain Add gets one recovery mass cancel by ext_id, and never a
+    // second cancel of any kind, even after its identity later becomes known.
+    {
+        Fixture f;
+        single(f);
+        auto m = f.manager();
+        check(m.place({.client_order_id = "u", .isin_id = 42, .price = "100", .quantity = 1}).empty(), "uncertain Add");
+        f.certainty = decltype(f.certainty)::PossiblySent;
+        f.poll(m, 0);
+        f.certainty = decltype(f.certainty)::Posted;
+        const auto add_id = f.sent.front().id;
+        for (std::int64_t t = 50; t <= 10000; t += 250)
+            f.poll(m, t);
+        check(cancels(f) == 1 && f.sent.back().kind == Kind::DelUserOrders, "recovery cancel not posted exactly once");
+        m.on_reply(add_id, {.msgid = 179, .order_id = 6001}, time(10100));
+        for (std::int64_t t = 10200; t <= 30000; t += 250)
+            f.poll(m, t);
+        check(cancels(f) == 1, "late Add identity renewed the unresolved recovery cancel");
+        check(m.cancel_frozen(42), "uncertain recovery cancel did not freeze the instrument");
+    }
+
+    // R4: an uncertain mass cancel is posted once and gets no individual fallback.
+    {
+        Fixture f;
+        single(f);
+        auto m = f.manager();
+        check(m.place({.client_order_id = "k", .isin_id = 42, .price = "100", .quantity = 1}).empty(), "bulk seed");
+        f.poll(m, 0);
+        m.on_reply(f.sent.back().id, {.msgid = 179, .order_id = 7001}, time(0));
+        check(m.cancel_all(42).empty(), "first cancel-all refused");
+        for (std::int64_t t = 0; t <= 60000; t += 250)
+            f.poll(m, t);
+        check(cancels(f) == 1 && f.sent.back().kind == Kind::DelUserOrders, "uncertain mass cancel posted again");
+        const auto open = m.unresolved_cancels(42);
+        check(open.size() == 1 && open.front().bulk && m.cancel_frozen(42), "uncertain mass cancel not unresolved");
+        const auto row = terminal_row(7001, 1);
+        check(m.cancel_frozen(42), "mass cancel resolved before any later TRADE evidence");
+        m.observe_orders(std::span(&row, 1));
+        m.observe_trade_commit(5);
+        check(m.unresolved_cancels(42).empty() && !m.cancel_frozen(42), "mass cancel not resolved by evidence");
+        check(m.place({.client_order_id = "after", .isin_id = 42, .price = "100", .quantity = 1}).empty(),
+              "instrument stayed frozen after resolution");
+    }
+
+    // R9: an accepted mass cancel with a surviving order gets one fallback 461,
+    // and that fallback is itself single-post.
+    {
+        Fixture f;
+        single(f);
+        auto m = f.manager();
+        for (const auto& [key, id] : {std::pair{"s1", 8001}, std::pair{"s2", 8002}}) {
+            check(m.place({.client_order_id = key, .isin_id = 42, .price = "100", .quantity = 1}).empty(), "seed");
+            f.poll(m, 0);
+            m.on_reply(f.sent.back().id, {.msgid = 179, .order_id = id}, time(0));
+        }
+        check(m.cancel_all(42).empty(), "cancel-all refused");
+        f.poll(m, 0);
+        m.on_reply(f.sent.back().id, {.msgid = 186, .num_orders = 1}, time(10), 1);
+        const auto first = terminal_row(8001, 1);
+        m.observe_orders(std::span(&first, 1));
+        m.observe_trade_commit(2);
+        for (std::int64_t t = 100; t <= 60000; t += 250)
+            f.poll(m, t);
+        check(cancels(f) == 2 && f.sent.back().kind == Kind::DelOrder, "survivor fallback not posted exactly once");
+        const auto open = m.unresolved_cancels(42);
+        check(open.size() == 1 && open.front().client_order_id == "s2", "unconfirmed fallback not unresolved");
+    }
+
+    // An outstanding cancel blocks cancel-all (the host's shutdown path) instead
+    // of superseding it with a broader request.
+    {
+        Fixture f;
+        single(f);
+        auto m = f.manager();
+        working_then_cancel(f, m, decltype(f.certainty)::Posted);
+        check(!m.cancel_all(42).empty(), "cancel-all superseded an outstanding cancel");
+        f.poll(m, 50);
+        check(cancels(f) == 1, "shutdown-style cancel-all reached the wire");
+    }
+
+    // Property: random interleavings of certainty, replies, timeouts, operator
+    // renewals and replication. The journal never shows one intent posted twice,
+    // and the retry policy does (so the counter can see reposts).
+    const auto fuzz = [&](CancelPolicy policy, unsigned seed) {
+        Fixture f;
+        f.config.reply_timeout = std::chrono::milliseconds(100);
+        f.config.sole_instance = true;
+        f.config.cancel_policy = policy;
+        auto m = f.manager();
+        std::mt19937 random(seed);
+        const auto pick = [&](int n) { return static_cast<int>(random() % static_cast<unsigned>(n)); };
+        std::int64_t t = 0;
+        const int orders = 1 + pick(3);
+        for (int i = 0; i < orders; ++i) {
+            const auto key = "f" + std::to_string(i);
+            if (!m.place({.client_order_id = key, .isin_id = 42, .price = "100", .quantity = 1}).empty())
+                continue;
+            f.poll(m, t);
+            m.on_reply(f.sent.back().id, {.msgid = 179, .order_id = 9000 + i}, time(t));
+        }
+        for (int step = 0; step < 60; ++step) {
+            t += 20 + pick(400);
+            switch (pick(8)) {
+            case 0:
+                (void)m.cancel("f" + std::to_string(pick(orders)));
+                break;
+            case 1:
+                (void)m.cancel_all(42);
+                break;
+            case 2:
+            case 3: {
+                if (f.sent.empty())
+                    break;
+                static constexpr std::array<std::pair<std::int32_t, std::int32_t>, 6> replies{
+                    {{177, 0}, {177, 17}, {177, 3}, {100, 0}, {99, 0}, {186, 0}}};
+                const auto [msgid, code] = replies[pick(static_cast<int>(replies.size()))];
+                m.on_reply(f.sent[pick(static_cast<int>(f.sent.size()))].id,
+                           {.msgid = msgid, .code = code, .penalty_remain = 200}, time(t),
+                           static_cast<std::uint64_t>(step));
+                break;
+            }
+            case 4: {
+                const auto row = terminal_row(9000 + pick(orders), 1);
+                m.observe_orders(std::span(&row, 1));
+                m.observe_trade_commit(static_cast<std::uint64_t>(100 + step));
+                break;
+            }
+            default:
+                break;
+            }
+            f.certainty = pick(3) == 0 ? decltype(f.certainty)::PossiblySent : decltype(f.certainty)::Posted;
+            f.poll(m, t);
+        }
+        std::map<std::string, int> posts;
+        for (const auto& line : f.log) {
+            if (!line.starts_with("command{"))
+                continue;
+            const auto at = line.find("\"intent_id\":");
+            if (at == std::string::npos)
+                continue;
+            ++posts[line.substr(at + 12, line.find_first_of(",}", at + 12) - at - 12)];
+        }
+        int most = 0;
+        for (const auto& [intent, count] : posts)
+            most = std::max(most, count);
+        return most;
+    };
+    int retry_reposts = 0;
+    for (unsigned seed = 1; seed <= 2000; ++seed) {
+        check(fuzz(CancelPolicy::SinglePost, seed) <= 1,
+              "fuzz seed " + std::to_string(seed) + " posted an intent twice");
+        if (seed <= 200 && fuzz(CancelPolicy::RetryUncertain, seed) > 1)
+            ++retry_reposts;
+    }
+    check(retry_reposts > 0, "fuzz never observed a retry-policy repost; the counter is blind");
+}
+} // namespace moex::connector_host

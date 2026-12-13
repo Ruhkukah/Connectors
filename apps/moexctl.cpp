@@ -182,6 +182,7 @@ int main(int argc, char** argv) {
         bool measure_timings{};
         bool measure_command_latency{};
         std::uint32_t reply_timeout{60000};
+        auto cancel_policy = moex::connector_host::CancelPolicy::RetryUncertain;
         std::optional<std::int64_t> clock_offset;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
@@ -202,7 +203,7 @@ int main(int argc, char** argv) {
             if (arg == "--log" || arg == "--state" || arg == "--command-socket" || arg == "--max-quantity" ||
                 arg == "--max-notional" || arg == "--max-position" || arg == "--max-open-orders" ||
                 arg == "--reply-timeout-ms" || arg == "--clock-offset-us" || arg == "--login-env" ||
-                arg == "--ext-id-range") {
+                arg == "--ext-id-range" || arg == "--cancel-policy") {
                 if (++i == argc)
                     throw std::invalid_argument("missing option value");
                 const std::string_view value(argv[i]);
@@ -231,7 +232,14 @@ int main(int argc, char** argv) {
                     risk.open_orders_configured = true;
                 } else if (arg == "--reply-timeout-ms")
                     reply_timeout = integer<std::uint32_t>(value);
-                else if (arg == "--clock-offset-us")
+                else if (arg == "--cancel-policy") {
+                    if (value == "retry")
+                        cancel_policy = moex::connector_host::CancelPolicy::RetryUncertain;
+                    else if (value == "single")
+                        cancel_policy = moex::connector_host::CancelPolicy::SinglePost;
+                    else
+                        throw std::invalid_argument("cancel-policy must be retry or single");
+                } else if (arg == "--clock-offset-us")
                     clock_offset = integer<std::int64_t>(value);
                 else {
                     const auto equal = value.find('=');
@@ -276,7 +284,7 @@ int main(int argc, char** argv) {
                    "--max-notional ISIN=QUOTE_CAP "
                    "--max-position ISIN=CONTRACTS --max-open-orders N "
                    "--reply-timeout-ms N --clock-offset-us N --command-socket PATH --sole-instance --measure-timings "
-                   "--measure-command-latency\n"
+                   "--measure-command-latency --cancel-policy retry|single\n"
                 << "required with --allow-orders: --max-commands-per-second N "
                    "--login-env NAME --ext-id-range MIN:MAX "
                    "(deployment-assigned, nonoverlapping)\n"
@@ -319,6 +327,7 @@ int main(int argc, char** argv) {
             config.orders.client_code = request.config.order.client_code;
             config.orders.max_commands_per_second = config.session.publisher_messages_per_second;
             config.orders.reply_timeout = std::chrono::milliseconds(reply_timeout);
+            config.orders.cancel_policy = cancel_policy;
             config.orders.risk = risk;
             config.clock_offset_us = clock_offset;
             config.journal_path = log_path;

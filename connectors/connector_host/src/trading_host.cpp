@@ -1230,6 +1230,7 @@ std::string CgateTradingHost::status() const {
                          ",\"transport\":" + transport_fields(session_, config_.session) +
                          ",\"configuration\":{\"allow_orders\":" + boolean(config_.session.allow_orders) +
                          ",\"sole_instance\":" + boolean(config_.orders.sole_instance) +
+                         ",\"cancel_policy\":" + json_string(cancel_policy_name(config_.orders.cancel_policy)) +
                          ",\"login_configured\":" + boolean(!config_.orders.login_from.empty()) +
                          ",\"ext_id_begin\":" + std::to_string(config_.orders.ext_id_begin) +
                          ",\"ext_id_end\":" + std::to_string(config_.orders.ext_id_end) +
@@ -1257,6 +1258,19 @@ std::string CgateTradingHost::status() const {
                         ",\"trades_rev\":" + std::to_string(pos->last_trades_rev) +
                         ",\"trades_lifenum\":" + std::to_string(pos->last_trades_lifenum) +
                         ",\"server_time\":" + std::to_string(pos->last_server_time) + "}";
+    const auto unresolved_json = [&](std::int32_t isin) {
+        std::string list = "[";
+        for (const auto& item : orders_->unresolved_cancels(isin)) {
+            if (list.size() > 1)
+                list += ',';
+            list += "{\"intent_id\":" + std::to_string(item.intent_id) +
+                    ",\"client_order_id\":" + json_string(item.client_order_id) +
+                    ",\"target_order_id\":" + std::to_string(item.target_order_id) + ",\"bulk\":" + boolean(item.bulk) +
+                    ",\"reason\":" + json_string(item.reason) +
+                    ",\"since_utc\":" + std::to_string(item.since_utc_seconds) + "}";
+        }
+        return list + "]";
+    };
     result += ",\"instruments\":[";
     bool first = true;
     const auto aggr = session_.aggr_status();
@@ -1287,7 +1301,8 @@ std::string CgateTradingHost::status() const {
             ",\"proof_valid\":" + boolean(fills.proof_valid) +
             ",\"cached_proof_dirty\":" + boolean(fills.cached_proof_dirty) + ",\"cached_position_proof\":" +
             (fills.cached_position_proof ? proof_fields(*fills.cached_position_proof) : "null") +
-            "},\"book\":{\"valid\":" + boolean(book_valid) +
+            "},\"cancel_frozen\":" + boolean(orders_->cancel_frozen(isin)) +
+            ",\"unresolved_cancels\":" + unresolved_json(isin) + ",\"book\":{\"valid\":" + boolean(book_valid) +
             ",\"stream_last_callback_utc_ns\":" + std::to_string(last_aggr_receipt_utc_ns_) +
             ",\"best_bid\":" + (book_valid ? level_fields(book->top_bid) : "null") +
             ",\"best_ask\":" + (book_valid ? level_fields(book->top_ask) : "null");

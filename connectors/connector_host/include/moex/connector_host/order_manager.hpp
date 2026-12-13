@@ -71,6 +71,22 @@ struct RiskLimits {
     bool kill_switch{};
 };
 
+// RetryUncertain is the certified behaviour: an uncertain or refused cancel is
+// posted again. SinglePost sends each cancel intent to the wire at most once;
+// any outcome other than proven success freezes new exposure on that
+// instrument until committed TRADE replication proves the covered orders
+// terminal, and the cancel is never posted again.
+enum class CancelPolicy { RetryUncertain, SinglePost };
+[[nodiscard]] std::string_view cancel_policy_name(CancelPolicy policy) noexcept;
+
+struct UnresolvedCancelSnapshot {
+    std::uint64_t intent_id{};
+    std::string client_order_id, reason;
+    std::int64_t target_order_id{}, since_utc_seconds{};
+    std::int32_t isin_id{};
+    bool bulk{};
+};
+
 struct OrderManagerConfig {
     std::string broker_code, client_code;
     // Explicit login and deployment-assigned inclusive range, never inferred
@@ -87,6 +103,7 @@ struct OrderManagerConfig {
     // Only definitive business rejections spend this budget.
     std::uint32_t max_cancel_attempts{3};
     std::chrono::milliseconds cancel_retry_base{1000}, cancel_retry_max{30000};
+    CancelPolicy cancel_policy{CancelPolicy::RetryUncertain};
     RiskLimits risk;
     std::int32_t next_ext_id{1};
     std::uint32_t next_user_id{1};
@@ -168,6 +185,13 @@ class OrderManager {
     [[nodiscard]] const AddPathTiming* active_add_path_timing() const noexcept {
         return active_add_path_;
     }
+    [[nodiscard]] CancelPolicy cancel_policy() const noexcept {
+        return config_.cancel_policy;
+    }
+    [[nodiscard]] bool cancel_frozen(std::int32_t isin) const noexcept {
+        return cancel_frozen_.contains(isin);
+    }
+    [[nodiscard]] std::vector<UnresolvedCancelSnapshot> unresolved_cancels(std::int32_t isin = 0) const;
 
   private:
     struct Command {
@@ -180,6 +204,10 @@ class OrderManager {
         std::int64_t target_order_id{};
         std::int64_t sent_utc_seconds{};
         bool acknowledged{}, transport_retry_warned{}, wait_for_trading{};
+        // A cancel intent keeps its ID across reposts; posted records a wire post.
+        std::uint64_t intent_id{};
+        bool posted{};
+        std::string outcome;
         std::uint32_t business_failures{}, uncertain_outcomes{};
         std::int32_t submitted_session{};
         AddPathTiming add_path;
@@ -277,6 +305,13 @@ class OrderManager {
     void complete_timeout(Command command, Clock::time_point now);
     void retry_cancel(Command command, Clock::time_point now, bool business_rejection = false);
     void replay_deferred_trades();
+    [[nodiscard]] bool single_post() const noexcept {
+        return config_.cancel_policy == CancelPolicy::SinglePost;
+    }
+    [[nodiscard]] bool covered_by_unresolved(const std::string& key, std::int32_t isin) const;
+    [[nodiscard]] bool cancel_outstanding(const std::string& key) const;
+    void unresolve_cancel(Command command, std::string reason);
+    void resolve_unresolved_cancels();
     void emit(std::string_view kind, std::string_view fields) noexcept;
     void changed(const std::string& key);
     void remember_completed_cancel(const Command& command);
@@ -328,6 +363,17 @@ class OrderManager {
     std::unordered_map<std::uint32_t, Command> pending_;
     std::unordered_map<std::uint32_t, CompletedCancel> completed_cancels_;
     std::deque<std::uint32_t> completed_cancel_ids_;
+    struct UnresolvedCancel {
+        Command command;
+        std::int32_t isin_id{};
+        std::string reason;
+        std::int64_t since_utc_seconds{};
+        std::uint64_t after_commit_sequence{};
+    };
+    std::map<std::uint64_t, UnresolvedCancel> unresolved_cancels_;
+    std::set<std::int32_t> cancel_frozen_;
+    std::uint64_t next_intent_id_{1};
+    std::int64_t utc_now_{};
     Clock::time_point now_{};
     bool throttled_{}, logging_failed_{};
     const AddPathTiming* active_add_path_{};
