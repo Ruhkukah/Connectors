@@ -321,7 +321,9 @@ void validate_trading_host_config(const TradingHostConfig& config) {
 }
 CgateTradingHost::CgateTradingHost(TradingHostConfig config)
     : config_(checked_config(std::move(config))), owner_(std::this_thread::get_id()),
-      journal_(config_.journal_path, identity_path(config_)), session_(session_config()) {
+      journal_(config_.journal_path, identity_path(config_), EventJournal::default_queue_bytes,
+               config_.session.allow_orders && config_.orders.cancel_policy == CancelPolicy::SinglePost),
+      session_(session_config()) {
     auto orders = config_.orders;
     orders.measure_add_path = config_.measure_timings;
     const auto reservations = journal_.reservations();
@@ -759,6 +761,7 @@ cg::Plaza2Error CgateTradingHost::start() {
         "startup",
         "{\"product\":\"MoexConnector\",\"version\":\"1.0.0\",\"instance_id\":" + json_string(session.publisher_name) +
             ",\"source_git_sha\":" + json_string(config_.source_git_sha) +
+            ",\"cancel_policy\":" + json_string(cancel_policy_name(config_.orders.cancel_policy)) +
             ",\"binary_sha256\":" + json_string(config_.binary_sha256) + ",\"router\":" + json_string(router) +
             ",\"ext_id_begin\":" + std::to_string(config_.orders.ext_id_begin) +
             ",\"ext_id_end\":" + std::to_string(config_.orders.ext_id_end) + ",\"login_from\":\"[REDACTED]\"" +
@@ -809,6 +812,13 @@ cg::Plaza2Error CgateTradingHost::poll() {
         } else if (stream.stream_name == "FORTS_USERORDERBOOK_REPL")
             user_book_online = stream.online && stream.snapshot_complete;
     const auto changes = session_.take_private_row_changes();
+    if (orders_->cancel_policy() == CancelPolicy::SinglePost) {
+        const auto life = data.stream_lifenum(gen::StreamCode::kFortsTradeRepl);
+        if (!trade_online || !user_book_online || changes.resync_required || changes.regular_trade_history_truncated ||
+            changes.regular_trade_history_reloaded || (cancel_trade_life_ && life != cancel_trade_life_))
+            orders_->cancel_history_gap();
+        cancel_trade_life_ = life;
+    }
     reconcile_reload_ |= changes.regular_trade_history_reloaded;
     if (changes.regular_trade_history_truncated)
         orders_->invalidate_execution_baselines();
@@ -869,7 +879,8 @@ cg::Plaza2Error CgateTradingHost::poll() {
     }
     // Empty TRADE commits also establish the post-186 reconciliation boundary.
     // Apply their rows first so individual fallbacks see only surviving orders.
-    orders_->observe_trade_commit(trade_commit_sequence);
+    if (!rebuilding_ || orders_->cancel_policy() != CancelPolicy::SinglePost)
+        orders_->observe_trade_commit(trade_commit_sequence);
     if (!rebuilding_)
         orders_->prove_absence(server_time, trade_online);
     // ID blocks are already durable. Ordinary I/O is writer-owned; this only
@@ -965,9 +976,14 @@ cg::Plaza2Error CgateTradingHost::stop() {
                               ",\"working_orders\":" + (has_working_orders() ? "true" : "false") + "}");
     // Storage failures must never leave gateway handles open. Close first,
     // then attempt to flush the shutdown and close records together.
+    const bool release_marker = config_.session.allow_orders && orders_->cancel_policy() == CancelPolicy::SinglePost &&
+                                orders_->restart_safe() && shutdown_scopes_.empty() && cancellation_snapshot_ready() &&
+                                !journal_failed_ && log_error_.empty();
     const auto session_error = session_.stop();
     try {
         journal_.flush();
+        if (release_marker && !session_error && !journal_failed_ && log_error_.empty())
+            journal_.complete_single_writer();
     } catch (const std::exception& error) {
         storage_failure(error.what());
     }
@@ -1095,14 +1111,19 @@ void CgateTradingHost::service_shutdown_cancellations() {
         }
         const auto line = "cancel-all " + std::to_string(isin);
         record_operator_input(line, "signal");
-        if (const auto error = cancel_all(isin); !error.empty())
+        if (orders_->cancel_policy() == CancelPolicy::SinglePost && orders_->cancellations_pending(isin)) {
+            if (const auto error = orders_->shutdown_cancel(isin); !error.empty())
+                record_local_refusal(line, error, "signal");
+            dispatch_commands();
+        } else if (const auto error = cancel_all(isin); !error.empty())
             record_local_refusal(line, error, "signal");
     }
 }
 bool CgateTradingHost::shutdown_reconciliation_pending() const {
     assert_owner();
     return shutdown_cancellation_requested_ &&
-           (!shutdown_scopes_.empty() || !cancellation_snapshot_ready() || orders_->uncredited_executions_pending());
+           (!shutdown_scopes_.empty() || !cancellation_snapshot_ready() || orders_->uncredited_executions_pending() ||
+            (orders_->cancel_policy() == CancelPolicy::SinglePost && !orders_->restart_safe()));
 }
 void CgateTradingHost::dispatch_commands() {
     const auto now = config_.session.recovery_now ? config_.session.recovery_now() : OrderManager::Clock::now();
@@ -1227,6 +1248,7 @@ std::string CgateTradingHost::status() const {
                          ",\"journal_failed\":" + boolean(journal_failed_) +
                          ",\"cancel_only\":" + boolean(!log_error_.empty()) +
                          ",\"operator_action_required\":" + boolean(orders_->operator_action_required()) +
+                         ",\"cancel_incident\":" + boolean(orders_->cancel_incident()) +
                          ",\"transport\":" + transport_fields(session_, config_.session) +
                          ",\"configuration\":{\"allow_orders\":" + boolean(config_.session.allow_orders) +
                          ",\"sole_instance\":" + boolean(config_.orders.sole_instance) +
@@ -1302,6 +1324,7 @@ std::string CgateTradingHost::status() const {
             ",\"cached_proof_dirty\":" + boolean(fills.cached_proof_dirty) + ",\"cached_position_proof\":" +
             (fills.cached_position_proof ? proof_fields(*fills.cached_position_proof) : "null") +
             "},\"cancel_frozen\":" + boolean(orders_->cancel_frozen(isin)) +
+            ",\"cancellations_pending\":" + boolean(orders_->cancellations_pending(isin)) +
             ",\"unresolved_cancels\":" + unresolved_json(isin) + ",\"book\":{\"valid\":" + boolean(book_valid) +
             ",\"stream_last_callback_utc_ns\":" + std::to_string(last_aggr_receipt_utc_ns_) +
             ",\"best_bid\":" + (book_valid ? level_fields(book->top_bid) : "null") +

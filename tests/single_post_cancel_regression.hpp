@@ -148,6 +148,11 @@ template <class Fixture> void single_post_cancel_regression() {
         check(m.cancel_frozen(42), "mass cancel resolved before any later TRADE evidence");
         m.observe_orders(std::span(&row, 1));
         m.observe_trade_commit(5);
+        check(m.cancel_frozen(42) && m.cancellations_pending(42), "mass cancellation lost without reply 186");
+        m.on_reply(f.sent.back().id, {.msgid = 186, .num_orders = 1}, time(61000), 5);
+        check(m.cancel_frozen(42) && logged(f, "late_reply{") && !logged(f, "unknown_reply{"),
+              "late 186 did not correlate or bypassed TRADE evidence");
+        m.observe_trade_commit(6);
         check(m.unresolved_cancels(42).empty() && !m.cancel_frozen(42), "mass cancel not resolved by evidence");
         check(m.place({.client_order_id = "after", .isin_id = 42, .price = "100", .quantity = 1}).empty(),
               "instrument stayed frozen after resolution");
@@ -187,6 +192,102 @@ template <class Fixture> void single_post_cancel_regression() {
         check(!m.cancel_all(42).empty(), "cancel-all superseded an outstanding cancel");
         f.poll(m, 50);
         check(cancels(f) == 1, "shutdown-style cancel-all reached the wire");
+    }
+
+    // An accepted filtered recovery must still settle, including zero-count
+    // replies contradicted by a later official Add ID.
+    for (const int count : {0, 1}) {
+        Fixture f;
+        single(f);
+        auto m = f.manager();
+        check(m.place({.client_order_id = "ambiguous", .isin_id = 42, .price = "100", .quantity = 1}).empty(),
+              "seed recovery");
+        f.poll(m, 0);
+        f.poll(m, 110);
+        check(f.sent.size() == 2 && f.sent.back().kind == Kind::DelUserOrders, "expected recovery");
+        m.on_reply(f.sent.back().id, {.msgid = 186, .num_orders = count}, time(115));
+        m.on_reply(f.sent.front().id, {.msgid = 179, .order_id = 5021}, time(116));
+        check(!m.place({.client_order_id = "early", .isin_id = 42, .price = "100", .quantity = 1}).empty(),
+              "pending 186 opened risk");
+        f.poll(m, 500);
+        check(m.cancel_frozen(42) && m.cancellations_pending(42) && m.operator_action_required() &&
+                  m.unresolved_cancels(42).at(0).reason == "accepted_unconfirmed" &&
+                  !m.place({.client_order_id = "late", .isin_id = 42, .price = "100", .quantity = 1}).empty(),
+              "unconfirmed recovery did not freeze");
+        auto terminal = terminal_row(5021, 1);
+        m.observe_orders(std::span(&terminal, 1));
+        check(!m.cancel_frozen(42) && !m.cancellations_pending(42) && cancels(f) == 1 && !m.restart_safe(),
+              "recovery proof or incident latch incorrect");
+    }
+    {
+        Fixture f;
+        single(f);
+        auto m = f.manager();
+        working_then_cancel(f, m, decltype(f.certainty)::Posted);
+        check(!m.cancel("a").empty(), "pending operator repeat reported success");
+        f.poll(m, 120);
+        m.on_reply(f.sent.back().id, {.msgid = 177}, time(90000));
+        check(logged(f, "late_reply{") && !logged(f, "unknown_reply{") &&
+                  !std::any_of(
+                      f.log.begin(), f.log.end(),
+                      [](const auto& line) { return line.find("\"completed_by_replication\":true") != line.npos; }),
+              "unresolved cancel lost or misreported late reply");
+        auto row = terminal_row(5001, 1);
+        row.from_trade_repl = false;
+        row.from_user_book = true;
+        m.observe_orders(std::span(&row, 1), true);
+        check(m.cancel_frozen(42), "private book alone lifted freeze");
+        row.from_trade_repl = true;
+        row.from_user_book = false;
+        row.trade_repl_commit_sequence = 0;
+        m.observe_orders(std::span(&row, 1));
+        check(m.cancel_frozen(42), "uncommitted TRADE lifted freeze");
+        row.trade_repl_commit_sequence = 10;
+        m.cancel_history_gap();
+        m.observe_orders(std::span(&row, 1));
+        check(m.cancel_frozen(42) && !m.restart_safe(), "gap made stale evidence usable");
+    }
+    {
+        Fixture f;
+        single(f);
+        auto m = f.manager();
+        check(m.place({.client_order_id = "moving", .isin_id = 42, .price = "100", .quantity = 1}).empty(),
+              "moving Add");
+        f.poll(m, 0);
+        m.on_reply(f.sent.back().id, {.msgid = 179, .order_id = 5101}, time(0));
+        check(m.move("moving", "101", 1).empty(), "move");
+        f.poll(m, 1);
+        const auto move = f.sent.back().id;
+        check(m.cancel("moving").empty(), "original cancel");
+        f.poll(m, 2);
+        m.on_reply(move, {.msgid = 176, .order_id1 = 5102}, time(3));
+        f.poll(m, 4);
+        check(cancels(f) == 2 && f.sent[2].payload != f.sent[3].payload, "new replacement not protected");
+        f.poll(m, 200);
+        check(m.unresolved_cancels(42).size() == 2, "distinct targets conflated");
+        auto row = terminal_row(5101, 1);
+        m.observe_orders(std::span(&row, 1));
+        check(m.unresolved_cancels(42).size() == 1 && m.unresolved_cancels(42)[0].target_order_id == 5102,
+              "old deletion released new target");
+        row = terminal_row(5102, 1);
+        row.trade_repl_commit_sequence = 2;
+        m.observe_orders(std::span(&row, 1));
+        check(!m.cancel_frozen(42) && cancels(f) == 2, "replacement proof failed");
+    }
+    {
+        Fixture f;
+        single(f);
+        auto m = f.manager();
+        check(m.cancel_all(42).empty(), "empty manager mass request");
+        f.poll(m, 0);
+        f.poll(m, 200);
+        m.observe_trade_commit(3);
+        check(m.cancel_frozen(42), "empty scope incorrectly discharged a silent 466");
+        m.on_reply(f.sent.back().id, {.msgid = 186, .num_orders = 0}, time(90000), 5);
+        m.observe_trade_commit(5);
+        check(m.cancel_frozen(42), "same commit released late 186");
+        m.observe_trade_commit(6);
+        check(!m.cancel_frozen(42) && m.cancel_incident(), "post-186 proof did not settle");
     }
 
     // Property: random interleavings of certainty, replies, timeouts, operator
@@ -242,6 +343,18 @@ template <class Fixture> void single_post_cancel_regression() {
             f.certainty = pick(3) == 0 ? decltype(f.certainty)::PossiblySent : decltype(f.certainty)::Posted;
             f.poll(m, t);
         }
+        if (policy == CancelPolicy::SinglePost) {
+            // Stop injecting activity. Every remaining request must either
+            // settle or become visible to the operator within the deadline.
+            for (int i = 0; i < 5; ++i)
+                f.poll(m, t += 2000);
+            check(!m.cancellations_pending(42) || (m.cancel_frozen(42) && !m.unresolved_cancels(42).empty()),
+                  "silent pending cancellation after drain");
+            check(!m.queued(), "undrained command");
+            for (const auto& [key, order] : m.orders())
+                if (order.cancel_requested && !terminal(order.state))
+                    check(m.cancel_frozen(42) && order.operator_action_required, "working target silently abandoned");
+        }
         std::map<std::string, int> posts;
         for (const auto& line : f.log) {
             if (!line.starts_with("command{"))
@@ -257,7 +370,7 @@ template <class Fixture> void single_post_cancel_regression() {
         return most;
     };
     int retry_reposts = 0;
-    for (unsigned seed = 1; seed <= 2000; ++seed) {
+    for (unsigned seed = 1; seed <= 10000; ++seed) {
         check(fuzz(CancelPolicy::SinglePost, seed) <= 1,
               "fuzz seed " + std::to_string(seed) + " posted an intent twice");
         if (seed <= 200 && fuzz(CancelPolicy::RetryUncertain, seed) > 1)

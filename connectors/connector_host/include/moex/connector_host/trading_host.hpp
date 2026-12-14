@@ -68,6 +68,7 @@ class CgateTradingHost {
     plaza2_trade::CgateSession session_;
     std::unique_ptr<OrderManager> orders_;
     bool rebuilding_{true};
+    std::optional<std::uint64_t> cancel_trade_life_;
     bool shutdown_cancellation_requested_{};
     std::vector<std::int32_t> shutdown_scopes_;
     bool reconcile_reload_{};

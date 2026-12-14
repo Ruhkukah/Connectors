@@ -20,8 +20,11 @@ struct JournalReservation {
 };
 class EventJournal {
   public:
+    static constexpr std::size_t default_queue_bytes = 8 * 1024 * 1024;
     explicit EventJournal(const std::filesystem::path& path, const std::filesystem::path& state_path = {},
-                          std::size_t queue_bytes = 8 * 1024 * 1024);
+                          std::size_t queue_bytes = default_queue_bytes, bool single_writer = false);
+    // The marker spans the entire session, including failures before journal flush.
+    void complete_single_writer();
     ~EventJournal();
     EventJournal(const EventJournal&) = delete;
     EventJournal& operator=(const EventJournal&) = delete;

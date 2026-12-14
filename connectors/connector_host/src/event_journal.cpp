@@ -82,6 +82,16 @@ std::uint64_t boundary_hash(int fd, std::uint64_t offset) {
     }
     return text_hash(std::string_view(bytes.data(), size));
 }
+void sync_parent(const std::filesystem::path& path) {
+    const auto parent = path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
+    const auto directory = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0)
+        throw std::runtime_error("cannot open checkpoint directory");
+    const auto result = ::fsync(directory);
+    ::close(directory);
+    if (result != 0)
+        throw std::runtime_error("checkpoint directory fsync failed");
+}
 void write_checkpoint(const std::filesystem::path& path, std::string_view text) {
     auto temporary = path.string() + ".tmp.XXXXXX";
     int fd = ::mkstemp(temporary.data());
@@ -103,14 +113,7 @@ void write_checkpoint(const std::filesystem::path& path, std::string_view text) 
         fd = -1;
         if (::rename(temporary.c_str(), path.c_str()) != 0)
             throw std::runtime_error("identity checkpoint rename failed");
-        const auto parent = path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
-        const auto directory = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (directory < 0)
-            throw std::runtime_error("cannot open checkpoint directory");
-        const auto result = ::fsync(directory);
-        ::close(directory);
-        if (result != 0)
-            throw std::runtime_error("checkpoint directory fsync failed");
+        sync_parent(path);
     } catch (...) {
         if (fd >= 0)
             ::close(fd);
@@ -129,7 +132,7 @@ void validate_cgate_logging(std::string_view settings, const std::filesystem::pa
 }
 
 EventJournal::EventJournal(const std::filesystem::path& path, const std::filesystem::path& state_path,
-                           std::size_t queue_bytes)
+                           std::size_t queue_bytes, bool single_writer)
     : state_path_(state_path.empty() ? std::filesystem::path(path.string() + ".state") : state_path),
       boundary_path_(state_path_.string() + ".journal"), queue_limit_(queue_bytes) {
     if (queue_limit_ == 0)
@@ -150,7 +153,13 @@ EventJournal::EventJournal(const std::filesystem::path& path, const std::filesys
         state_lock_fd_ = ::open((state_path_.string() + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (state_lock_fd_ < 0 || ::flock(state_lock_fd_, LOCK_EX | LOCK_NB) != 0)
             throw std::runtime_error("identity state already owned or unavailable");
-        struct stat info {};
+        // The same identity lock covers the marker, UID reservation and final
+        // removal. Refuse even a policy downgrade after a crash or failed drain.
+        const auto active = state_path_.string() + ".single-active";
+        struct stat marker{};
+        if (::lstat(active.c_str(), &marker) == 0 || errno != ENOENT)
+            throw std::runtime_error("single-post writer requires reconciliation before restart");
+        struct stat info{};
         if (::fstat(fd_, &info) != 0)
             throw std::runtime_error("cannot stat interaction log");
         device_ = static_cast<std::uint64_t>(info.st_dev);
@@ -199,6 +208,8 @@ EventJournal::EventJournal(const std::filesystem::path& path, const std::filesys
         if (::ftruncate(fd_, static_cast<off_t>(complete)) != 0)
             throw std::runtime_error("cannot recover interaction log tail");
         offset_ = complete;
+        if (single_writer)
+            write_checkpoint(active, "single-post writer active or unreconciled\n");
         high_water_ = reserve_block(reservations_);
         dirty_ = true;
         const auto record =
@@ -216,6 +227,12 @@ EventJournal::EventJournal(const std::filesystem::path& path, const std::filesys
         fd_ = -1;
         throw;
     }
+}
+void EventJournal::complete_single_writer() {
+    const auto active = state_path_.string() + ".single-active";
+    if (::unlink(active.c_str()) != 0)
+        throw std::runtime_error("cannot retire single-post writer marker");
+    sync_parent(active);
 }
 EventJournal::~EventJournal() {
     if (writer_.joinable()) {

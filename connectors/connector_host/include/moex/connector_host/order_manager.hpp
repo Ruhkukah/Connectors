@@ -155,6 +155,13 @@ class OrderManager {
     [[nodiscard]] std::string cancel(std::string_view client_order_id);
     [[nodiscard]] std::string move(std::string_view client_order_id, std::string price, std::int32_t quantity);
     [[nodiscard]] std::string cancel_all(std::int32_t isin_id);
+    // A shutdown may protect uncovered orders, but must never renew an outstanding scope.
+    [[nodiscard]] std::string shutdown_cancel(std::int32_t isin_id);
+    void cancel_history_gap();
+    [[nodiscard]] bool cancel_incident() const noexcept {
+        return cancel_incident_;
+    }
+    [[nodiscard]] bool restart_safe() const noexcept;
     void set_kill_switch(bool enabled);
     void poll(Clock::time_point now, std::int64_t utc_seconds);
     void on_reply(std::uint32_t user_id, const plaza2_trade::Plaza2TradeDecodedReply& reply, Clock::time_point now,
@@ -206,7 +213,9 @@ class OrderManager {
         bool acknowledged{}, transport_retry_warned{}, wait_for_trading{};
         // A cancel intent keeps its ID across reposts; posted records a wire post.
         std::uint64_t intent_id{};
-        bool posted{};
+        bool posted{}, history_lost{};
+        std::uint64_t submitted_trade_sequence{};
+        std::int32_t cancel_ext_id{};
         std::string outcome;
         std::uint32_t business_failures{}, uncertain_outcomes{};
         std::int32_t submitted_session{};
@@ -310,6 +319,11 @@ class OrderManager {
     }
     [[nodiscard]] bool covered_by_unresolved(const std::string& key, std::int32_t isin) const;
     [[nodiscard]] bool cancel_outstanding(const std::string& key) const;
+    [[nodiscard]] bool covers(const Command& command, const ManagedOrder& order) const;
+    void confirm_cancel(const ManagedOrder& order, std::int64_t target, std::int32_t session, std::uint64_t sequence);
+    void resolve_cancel(std::uint64_t intent);
+    [[nodiscard]] bool correlate_unresolved(std::uint32_t id, const plaza2_trade::Plaza2TradeDecodedReply& reply,
+                                            std::uint64_t sequence);
     void unresolve_cancel(Command command, std::string reason);
     void resolve_unresolved_cancels();
     void emit(std::string_view kind, std::string_view fields) noexcept;
@@ -372,7 +386,10 @@ class OrderManager {
     };
     std::map<std::uint64_t, UnresolvedCancel> unresolved_cancels_;
     std::set<std::int32_t> cancel_frozen_;
-    std::uint64_t next_intent_id_{1};
+    bool cancel_incident_{};
+    // A new local name cannot confer permission to post to the same exchange target again.
+    std::set<std::tuple<std::int32_t, std::int32_t, std::int64_t>> sent_order_cancels_;
+    std::set<std::pair<std::int32_t, std::int32_t>> sent_recovery_cancels_;
     std::int64_t utc_now_{};
     Clock::time_point now_{};
     bool throttled_{}, logging_failed_{};

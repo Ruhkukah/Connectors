@@ -32,6 +32,7 @@
 #include "instance_cancel_host_regression.hpp"
 #include "closed_session_cancel_host_regression.hpp"
 #include "single_post_shutdown_host_regression.hpp"
+#include "single_post_guard_host_regression.hpp"
 #include "plaza2_cgate/field_read_contract.hpp"
 #include "async_storage_fault_fixture.hpp"
 
@@ -246,6 +247,7 @@ int main(int argc, char** argv) {
         moex::connector_host::regression::instance_cancel_host_regression(config, fake, root);
         moex::connector_host::regression::closed_session_cancel_host_regression(config, fake, root);
         moex::connector_host::regression::single_post_shutdown_host_regression(config, fake, root);
+        moex::connector_host::regression::single_post_guard_host_regression(config, fake, root);
         moex::connector_host::inflight_rebuild_host_regression(config, fake, root);
         moex::connector_host::regression::storage_recovery_regression(config, fake, root);
         moex::connector_host::regression::multileg_history_host_regression(config, fake, root);

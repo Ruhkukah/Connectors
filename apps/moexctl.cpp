@@ -183,6 +183,7 @@ int main(int argc, char** argv) {
         bool measure_command_latency{};
         std::uint32_t reply_timeout{60000};
         auto cancel_policy = moex::connector_host::CancelPolicy::RetryUncertain;
+        bool cancel_policy_seen{};
         std::optional<std::int64_t> clock_offset;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
@@ -233,6 +234,9 @@ int main(int argc, char** argv) {
                 } else if (arg == "--reply-timeout-ms")
                     reply_timeout = integer<std::uint32_t>(value);
                 else if (arg == "--cancel-policy") {
+                    if (cancel_policy_seen)
+                        throw std::invalid_argument("duplicate --cancel-policy");
+                    cancel_policy_seen = true;
                     if (value == "retry")
                         cancel_policy = moex::connector_host::CancelPolicy::RetryUncertain;
                     else if (value == "single")
@@ -329,6 +333,12 @@ int main(int argc, char** argv) {
             config.orders.reply_timeout = std::chrono::milliseconds(reply_timeout);
             config.orders.cancel_policy = cancel_policy;
             config.orders.risk = risk;
+            if (config.session.allow_orders && cancel_policy == moex::connector_host::CancelPolicy::SinglePost) {
+                if (state_path.empty())
+                    throw std::invalid_argument("single-post order entry requires an explicit --state path");
+                // Require a separate release after the controller verifies this writer.
+                config.orders.risk.kill_switch = true;
+            }
             config.clock_offset_us = clock_offset;
             config.journal_path = log_path;
             config.identity_state_path = state_path;
