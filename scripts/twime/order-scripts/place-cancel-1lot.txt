@@ -2,6 +2,6 @@
 # this script's own order and logs it as beyond the written script.
 # The price must sit inside the day's limits and below the best bid: set it from that morning's limits and book,
 # then remove the DRAFT line. seal.sh refuses an order script with a DRAFT line.
-# DRAFT: price not yet checked against the day's limits.
+# 14 Dec 2026, 09:41 MSK: ALZ6 limits 4712-5080, book bid 4894 / ask 4901, so 4750 is passive and inside.
 new p buy 4750 day expect=accepted
 cancel p expect=cancelled
