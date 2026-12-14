@@ -5,6 +5,7 @@ Uses a stand-in runner and DRY_RUN, so nothing is started or sent. usage: twime_
 """
 
 import hashlib
+import re
 import os
 import shutil
 import stat
@@ -114,6 +115,9 @@ def main():
 
         # Pre-flight on an intact seal.
         expect("preflight passes", run([pre]), True, "PREFLIGHT OK")
+        code, output = run([pre])
+        if not re.search(r"PREFLIGHT OK \d\d:\d\d:\d\d MSK", output) or "not set" in output or "unbound" in output:
+            failures.append(f"preflight must print its time with no shell error\n{output}")
         expect("preflight passes for an entry", run([pre, "pc"]), True, "entry=pc")
         expect("preflight refuses an entry outside the plan", run([pre, "nope"]), False, "no entry 'nope'")
 
@@ -136,6 +140,33 @@ def main():
         expect("run needs TERM_AT", run([run_sh, "pc"], {"GO": "yes", "DRY_RUN": "1"}), False, "TERM_AT must be")
         expect("run refuses a TERM_AT in the past",
                run([run_sh, "pc"], {"GO": "yes", "TERM_AT": "1000", "DRY_RUN": "1"}), False, "less than 30 s")
+
+        # A real start with the stand-in runner: launch record, exit code and ledger.
+        live = {"GO": "owner: yes", "TERM_AT": term_at}
+        code, output = run([run_sh, "pc"], live)
+        expect("an order entry starts the runner", (code, output), True, "exit=0 at")
+        if "stand-in runner" not in output:
+            failures.append(f"run.sh did not show the runner's output\n{output}")
+        launches = [f for f in os.listdir(os.path.join(work, "runs")) if f.endswith(".launch.txt")]
+        if len(launches) != 1:
+            failures.append(f"expected one launch record, found {launches}")
+        else:
+            launch = open(os.path.join(work, "runs", launches[0])).read()
+            for part in ('owner_go="owner: yes"', "manifest_sha256=", "argv=", "--order-security-id 4519450", "pid="):
+                if part not in launch:
+                    failures.append(f"launch record lacks {part!r}\n{launch}")
+            if not re.search(r"^start \d\d:\d\d:\d\d MSK, TERM at \d\d:\d\d:\d\d MSK", launch):
+                failures.append(f"launch record lacks its times\n{launch}")
+        ledger = os.path.join(work, "state.mark.ledger")
+        if not os.path.exists(ledger) or "reserved_up_to=5000" not in open(ledger).read():
+            failures.append("an order run must append the mark to the ledger")
+        expect("a hold entry starts the runner", run([run_sh, "h"], live), True, "exit=0 at")
+        if open(ledger).read().count("reserved_up_to=") != 1:
+            failures.append("a hold run must not touch the ledger")
+        os.remove(ledger)
+        for f in os.listdir(os.path.join(work, "runs")):
+            path = os.path.join(work, "runs", f)
+            shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
 
         # Every difference from the seal stops the run.
         original = open(runner).read()

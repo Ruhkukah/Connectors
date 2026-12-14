@@ -26,7 +26,7 @@ resolve_ipv4() {
 }
 
 msk_time() {
-    if [ -n "$1" ]; then
+    if [ -n "${1:-}" ]; then
         TZ=Europe/Moscow date -d "@$1" +%H:%M:%S 2>/dev/null || TZ=Europe/Moscow date -r "$1" +%H:%M:%S
     else
         TZ=Europe/Moscow date +%H:%M:%S
