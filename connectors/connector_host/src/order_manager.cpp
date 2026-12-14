@@ -1534,6 +1534,12 @@ void OrderManager::on_reply(std::uint32_t id, const tr::Plaza2TradeDecodedReply&
     auto command = std::move(pending->second);
     pending_.erase(pending);
     const auto found = orders_.find(command.key);
+    // Session pruning can remove a terminal logical order while a cancel
+    // against one of its other exchange IDs still awaits proof.
+    if (single_post() && command.intent_id && !is_bulk_cancel(command) && found == orders_.end()) {
+        unresolve_cancel(std::move(command), "missing_cancel_owner");
+        return;
+    }
     const auto contradicts_replicated_add = [&](std::string_view message) {
         if (kind != Kind::AddOrder || found == orders_.end() || !found->second.confirmed_by_replication ||
             found->second.order_id <= 0)
@@ -1581,6 +1587,10 @@ void OrderManager::on_reply(std::uint32_t id, const tr::Plaza2TradeDecodedReply&
     if (reply.msgid == 99) {
         if (contradicts_replicated_add("Add flood reply conflicts with committed own order"))
             return;
+        if (single_post() && command.intent_id) {
+            unresolve_cancel(std::move(command), "flood");
+            return;
+        }
         if (found != orders_.end() && command.encoded.command_kind != Kind::AddOrder &&
             (terminal(found->second.state) ||
              (bulk_cancellations_.contains(found->second.request.isin_id) &&
@@ -1607,8 +1617,6 @@ void OrderManager::on_reply(std::uint32_t id, const tr::Plaza2TradeDecodedReply&
                 refresh_exposure(found->first);
                 prune_terminal();
             }
-        } else if (single_post() && command.posted && command.encoded.command_kind != Kind::MoveOrder) {
-            unresolve_cancel(std::move(command), "flood");
         } else {
             // A flood penalty says the exchange did not process this command.
             // It does not spend the bounded business-rejection retry budget.
@@ -1733,8 +1741,10 @@ void OrderManager::on_reply(std::uint32_t id, const tr::Plaza2TradeDecodedReply&
         complete_timeout(std::move(command), now);
         return;
     }
-    if (terminal(order.state))
-        return; // Replication wins over a late non-Add reply.
+    // A replacement may be terminal before its predecessor. Under SinglePost
+    // only confirm_cancel() can retire a posted keyed cancel by replication.
+    if (terminal(order.state) && !(single_post() && command.intent_id))
+        return;
     if (reply.msgid == 100) {
         order.last_error = reply.message;
         command.outcome = "system_error";

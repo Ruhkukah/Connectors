@@ -247,7 +247,7 @@ template <class Fixture> void single_post_cancel_regression() {
         m.observe_orders(std::span(&row, 1));
         check(m.cancel_frozen(42) && !m.restart_safe(), "gap made stale evidence usable");
     }
-    {
+    for (const int reverse_reply : {0, 177, 99, 100, -1}) {
         Fixture f;
         single(f);
         auto m = f.manager();
@@ -263,6 +263,34 @@ template <class Fixture> void single_post_cancel_regression() {
         m.on_reply(move, {.msgid = 176, .order_id1 = 5102}, time(3));
         f.poll(m, 4);
         check(cancels(f) == 2 && f.sent[2].payload != f.sent[3].payload, "new replacement not protected");
+        if (reverse_reply) {
+            auto replacement = terminal_row(5102, 1);
+            m.observe_orders(std::span(&replacement, 1));
+            check(m.cancellations_pending(42) && !m.restart_safe(), "replacement closed predecessor");
+            if (reverse_reply < 0) {
+                auto newer = terminal_row(5300, 1);
+                newer.sess_id = 101;
+                newer.public_action = 1;
+                newer.public_amount_rest = 1;
+                newer.trade_repl_commit_sequence = 2;
+                m.observe_orders(std::span(&newer, 1));
+                check(!m.orders().contains("moving"), "prior session owner not pruned");
+            }
+            m.on_reply(f.sent[2].id, {.msgid = reverse_reply < 0 ? 177 : reverse_reply}, time(8));
+            check(m.cancellations_pending(42) && !m.restart_safe(), "reply dropped predecessor without proof");
+            f.poll(m, 200);
+            const auto open = m.unresolved_cancels(42);
+            check(open.size() == 1 && open.front().target_order_id == 5101 && m.cancel_frozen(42) &&
+                      !m.place({.client_order_id = "unsafe", .isin_id = 42, .price = "100", .quantity = 1}).empty(),
+                  "unproven predecessor allowed risk");
+            if (reverse_reply > 0) {
+                auto predecessor = terminal_row(5101, 1);
+                predecessor.trade_repl_commit_sequence = 2;
+                m.observe_orders(std::span(&predecessor, 1));
+                check(!m.cancel_frozen(42) && !m.restart_safe() && cancels(f) == 2, "wrong predecessor evidence");
+            }
+            continue;
+        }
         f.poll(m, 200);
         check(m.unresolved_cancels(42).size() == 2, "distinct targets conflated");
         auto row = terminal_row(5101, 1);
