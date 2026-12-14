@@ -73,9 +73,9 @@ struct RiskLimits {
 
 // RetryUncertain is the certified behaviour: an uncertain or refused cancel is
 // posted again. SinglePost sends each cancel intent to the wire at most once;
-// any outcome other than proven success freezes new exposure on that
-// instrument until committed TRADE replication proves the covered orders
-// terminal, and the cancel is never posted again.
+// committed evidence can release the instrument freeze. An incident also
+// blocks Adds, Moves and kill release for this writer's remaining lifetime.
+// First protective cancellations remain available.
 enum class CancelPolicy { RetryUncertain, SinglePost };
 [[nodiscard]] std::string_view cancel_policy_name(CancelPolicy policy) noexcept;
 
@@ -324,6 +324,7 @@ class OrderManager {
     void resolve_cancel(std::uint64_t intent);
     [[nodiscard]] bool correlate_unresolved(std::uint32_t id, const plaza2_trade::Plaza2TradeDecodedReply& reply,
                                             std::uint64_t sequence);
+    void latch_cancel_incident();
     void unresolve_cancel(Command command, std::string reason);
     void resolve_unresolved_cancels();
     void emit(std::string_view kind, std::string_view fields) noexcept;

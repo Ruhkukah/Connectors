@@ -99,6 +99,14 @@ inline void single_post_guard_host_regression(TradingHostConfig config, const pl
         require(!frozen(host) && host.status().find("\"cancel_incident\":true") != std::string::npos &&
                     control.commands().size() == sent.size(),
                 "exact terminal evidence insufficient or incident lost");
+        bool refused = false;
+        try {
+            host.set_kill_switch(false);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused && !host.place(add("after-incident", 1001)).empty() && control.commands().size() == sent.size(),
+                "host released risk after an incident");
         require(!host.stop(), "adoption stop");
     }
     for (const bool timeout : {false, true}) {

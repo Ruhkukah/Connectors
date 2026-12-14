@@ -154,8 +154,46 @@ template <class Fixture> void single_post_cancel_regression() {
               "late 186 did not correlate or bypassed TRADE evidence");
         m.observe_trade_commit(6);
         check(m.unresolved_cancels(42).empty() && !m.cancel_frozen(42), "mass cancel not resolved by evidence");
-        check(m.place({.client_order_id = "after", .isin_id = 42, .price = "100", .quantity = 1}).empty(),
-              "instrument stayed frozen after resolution");
+        check(m.cancel_incident() &&
+                  !m.place({.client_order_id = "after", .isin_id = 42, .price = "100", .quantity = 1}).empty(),
+              "a late mass confirmation reopened this writer");
+    }
+
+    // A reply before the terminal row must bar this writer even when the
+    // target has since closed. Also cover a queued cross-instrument dispatch.
+    for (const bool move : {false, true}) {
+        Fixture f;
+        single(f);
+        auto m = f.manager();
+        check(m.place({.client_order_id = "b", .isin_id = 43, .price = "100", .quantity = 1}).empty(), "seed b");
+        f.poll(m, 0);
+        m.on_reply(f.sent.back().id, {.msgid = 179, .order_id = 5002}, time(0));
+        working_then_cancel(f, m, decltype(f.certainty)::Posted);
+        const auto id = f.sent.back().id;
+        const auto before = f.sent.size();
+        if (move)
+            check(m.move("b", "101", 1).empty(), "seed queued Move");
+        else
+            check(m.place({.client_order_id = "c", .isin_id = 43, .price = "100", .quantity = 1}).empty(),
+                  "seed queued Add");
+        m.on_reply(id, {.msgid = 177, .code = 14}, time(5));
+        auto row = terminal_row(5001, 1, 1);
+        m.observe_orders(std::span(&row, 1));
+        check(m.cancel_incident() && !m.cancel_frozen(42) && !m.restart_safe(), "incident disappeared");
+        bool refused = false;
+        try {
+            m.set_kill_switch(false);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        check(refused, "kill release after cancellation incident");
+        f.poll(m, 20);
+        check(f.sent.size() == before && !m.queued() && !m.move("b", "101", 1).empty() &&
+                  !m.place({.client_order_id = "d", .isin_id = 43, .price = "100", .quantity = 1}).empty(),
+              "cross-instrument risk escaped incident latch");
+        check(m.cancel("b").empty(), "first protective cancel refused");
+        f.poll(m, 30);
+        check(f.sent.size() == before + 1 && f.sent.back().kind == Kind::DelOrder, "first protective cancel lost");
     }
 
     // R9: an accepted mass cancel with a surviving order gets one fallback 461,

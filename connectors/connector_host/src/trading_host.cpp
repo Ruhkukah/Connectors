@@ -762,6 +762,9 @@ cg::Plaza2Error CgateTradingHost::start() {
         "{\"product\":\"MoexConnector\",\"version\":\"1.0.0\",\"instance_id\":" + json_string(session.publisher_name) +
             ",\"source_git_sha\":" + json_string(config_.source_git_sha) +
             ",\"cancel_policy\":" + json_string(cancel_policy_name(config_.orders.cancel_policy)) +
+            (config_.orders.cancel_policy == CancelPolicy::SinglePost
+                 ? ",\"reply_timeout_ms\":" + std::to_string(config_.orders.reply_timeout.count())
+                 : "") +
             ",\"binary_sha256\":" + json_string(config_.binary_sha256) + ",\"router\":" + json_string(router) +
             ",\"ext_id_begin\":" + std::to_string(config_.orders.ext_id_begin) +
             ",\"ext_id_end\":" + std::to_string(config_.orders.ext_id_end) + ",\"login_from\":\"[REDACTED]\"" +

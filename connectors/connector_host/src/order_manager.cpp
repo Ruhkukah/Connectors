@@ -625,6 +625,8 @@ std::optional<plaza2::private_state::FutureSessionTerms> OrderManager::terms(std
 }
 std::string OrderManager::check_risk(const OrderRequest& request, std::size_t extra, std::string_view exclude_key,
                                      AddPathTiming* timing) {
+    if (single_post() && cancel_incident_)
+        return "single-post cancellation incident requires reconciliation";
     if (config_.risk.kill_switch)
         return "kill switch enabled";
     if (cancel_frozen_.contains(request.isin_id))
@@ -1053,7 +1055,7 @@ std::string OrderManager::shutdown_cancel(std::int32_t isin) {
             cancel_outstanding(key))
             continue;
         if (const auto error = cancel(key); !error.empty()) {
-            cancel_incident_ = true;
+            latch_cancel_incident();
             order.operator_action_required = true;
             order.last_error = error;
             changed(key);
@@ -1063,7 +1065,17 @@ std::string OrderManager::shutdown_cancel(std::int32_t isin) {
     emit("shutdown_cancel_targeted", "{\"isin_id\":" + std::to_string(isin) + "}");
     return {};
 }
+void OrderManager::latch_cancel_incident() {
+    // The controller observes status and dispatches in separate socket calls.
+    // Latch here, before another queued Add or Move can run in this poll.
+    if (!cancel_incident_) {
+        cancel_incident_ = true;
+        set_kill_switch(true);
+    }
+}
 void OrderManager::set_kill_switch(bool enabled) {
+    if (!enabled && single_post() && cancel_incident_)
+        throw std::invalid_argument("single-post cancellation incident requires reconciliation");
     config_.risk.kill_switch = enabled;
     emit("kill_switch", enabled ? "{\"enabled\":true}" : "{\"enabled\":false}");
 }
@@ -2350,7 +2362,7 @@ void OrderManager::unresolve_cancel(Command command, std::string reason) {
     const auto found = orders_.find(command.key);
     const auto isin = command.encoded.isin_id.value_or(found != orders_.end() ? found->second.request.isin_id : 0);
     const bool bulk = is_bulk_cancel(command);
-    cancel_incident_ = true;
+    latch_cancel_incident();
     if (bulk) {
         // Never start survivor fallbacks after the reconciliation deadline.
         bulk_cancellations_[isin].awaiting_reply = true;
