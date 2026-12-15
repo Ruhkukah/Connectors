@@ -17,6 +17,11 @@ file_mode() {
     stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
 }
 
+# Last-modified time in epoch seconds.
+file_mtime() {
+    stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"
+}
+
 resolve_ipv4() {
     if command -v getent >/dev/null 2>&1; then
         getent ahostsv4 "$1" | head -1 | cut -d' ' -f1

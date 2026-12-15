@@ -77,21 +77,28 @@ def main():
         conf = os.path.join(top, "twime_ops.conf")
         write(conf, conf_text)
         plan = os.path.join(top, "test.plan")
-        # The test seals its own copy of the scripts so the order script's DRAFT line can be removed.
+        # The test seals its own copy of the scripts so the order scripts' DRAFT lines can be removed.
         scripts = os.path.join(top, "scripts-twime")
         shutil.copytree(SCRIPTS, scripts)
-        pc = os.path.join(scripts, "order-scripts", "place-cancel-1lot.txt")
-        write(pc, "".join(l for l in open(pc) if not l.startswith("# DRAFT")))
+        for name in os.listdir(os.path.join(scripts, "order-scripts")):
+            path = os.path.join(scripts, "order-scripts", name)
+            write(path, "".join(l for l in open(path) if not l.startswith("# DRAFT")))
         write(plan, "order pc t1 order-scripts/place-cancel-1lot.txt 4519450 1\n"
                     "hold h t1 60000 1000\n"
                     "order flat t1 order-scripts/flat.txt 4519450 1\n")
         seal = os.path.join(scripts, "seal.sh")
 
         # Sealing.
-        expect("seal refuses the Monday plan while its price is DRAFT",
-               run([os.path.join(SCRIPTS, "seal.sh"), build, "x", os.path.join(SCRIPTS, "plans", "monday.plan"), conf]),
-               False,
-               "place-cancel-1lot.txt is marked DRAFT")
+        repo_seal = os.path.join(SCRIPTS, "seal.sh")
+        expect("seal refuses the all-futures plan while its price is DRAFT",
+               run([repo_seal, build, "x", os.path.join(SCRIPTS, "plans", "all-futures.plan"), conf]), False,
+               "all-futures-1lot.txt is marked DRAFT")
+        expect("seal refuses the by-limit plan, which MOEX refuses for this login",
+               run([repo_seal, build, "x", os.path.join(SCRIPTS, "plans", "by-limit.plan"), conf]), False,
+               "the plan is marked DRAFT")
+        expect("seal accepts the Monday plan as it ran",
+               run([repo_seal, build, "monday", os.path.join(SCRIPTS, "plans", "monday.plan"), conf]), True,
+               "entries: hold-30m place-cancel flat-alz6")
         draft_plan = os.path.join(top, "draft.plan")
         write(draft_plan, "# DRAFT\nhold h t1 60000 1000\n")
         expect("seal refuses a DRAFT plan", run([seal, build, "x", draft_plan, conf]), False, "the plan is marked DRAFT")
@@ -126,6 +133,8 @@ def main():
         go = {"GO": "owner: yes", "TERM_AT": term_at, "DRY_RUN": "1"}
         code, output = run([run_sh, "pc"], go)
         expect("dry run of an order entry", (code, output), True, "DRY RUN, nothing started")
+        if "no earlier session log in runs; pause before login: 0 s" not in output:
+            failures.append(f"a first run must report no earlier session and no pause\n{output}")
         for part in ("--endpoint-host 127.0.0.1 --endpoint-port 9000", "--order-security-id 4519450",
                      "--order-max-quantity 1", "--cl-ord-id-file state.mark",
                      f"--order-script {sealed}/order-scripts/place-cancel-1lot.txt", "--armed-test-order-send"):
@@ -141,6 +150,19 @@ def main():
         expect("run refuses a TERM_AT in the past",
                run([run_sh, "pc"], {"GO": "yes", "TERM_AT": "1000", "DRY_RUN": "1"}), False, "less than 30 s")
 
+        # The all-futures plan seals once its price is set (this copy has no DRAFT lines) and runs only its scripts.
+        expect("seal makes the all-futures seal once its price is set",
+               run([seal, build, "af", os.path.join(scripts, "plans", "all-futures.plan"), conf]), True,
+               "entries: all-futures flat-futures")
+        af = os.path.join(build, "seal-af")
+        for entry, script_name in (("all-futures", "all-futures-1lot.txt"), ("flat-futures", "flat-all-futures.txt")):
+            code, output = run([os.path.join(af, "run.sh"), entry], go)
+            expect(f"dry run of {entry}", (code, output), True, "DRY RUN, nothing started")
+            for part in (f"--order-script {af}/order-scripts/{script_name}", "--order-security-id 4519450",
+                         "--order-max-quantity 1", "--armed-test-order-send"):
+                if part not in output:
+                    failures.append(f"{entry} dry run lacks {part!r}\n{output}")
+
         # A real start with the stand-in runner: launch record, exit code and ledger.
         live = {"GO": "owner: yes", "TERM_AT": term_at}
         code, output = run([run_sh, "pc"], live)
@@ -152,7 +174,8 @@ def main():
             failures.append(f"expected one launch record, found {launches}")
         else:
             launch = open(os.path.join(work, "runs", launches[0])).read()
-            for part in ('owner_go="owner: yes"', "manifest_sha256=", "argv=", "--order-security-id 4519450", "pid="):
+            for part in ('owner_go="owner: yes"', "manifest_sha256=", "argv=", "--order-security-id 4519450", "pid=",
+                         "pause before login: 0 s"):
                 if part not in launch:
                     failures.append(f"launch record lacks {part!r}\n{launch}")
             if not re.search(r"^start \d\d:\d\d:\d\d MSK, TERM at \d\d:\d\d:\d\d MSK", launch):
@@ -160,13 +183,42 @@ def main():
         ledger = os.path.join(work, "state.mark.ledger")
         if not os.path.exists(ledger) or "reserved_up_to=5000" not in open(ledger).read():
             failures.append("an order run must append the mark to the ledger")
-        expect("a hold entry starts the runner", run([run_sh, "h"], live), True, "exit=0 at")
+        # The next login, right after that run, waits until 5 s after the last session's log: MOEX refuses a login
+        # within a second of the previous one (TooFastReconnect).
+        started = time.monotonic()
+        code, output = run([run_sh, "h"], live)
+        took = time.monotonic() - started
+        expect("a hold entry starts the runner", (code, output), True, "exit=0 at")
+        pause = re.search(r"written -?\d+ s ago; pause before login: (\d+) s", output)
+        if not pause or not 1 <= int(pause.group(1)) <= 5 or took < int(pause.group(1)) - 0.5:
+            failures.append(f"a login right after a session must wait first (took {took:.1f} s)\n{output}")
         if open(ledger).read().count("reserved_up_to=") != 1:
             failures.append("a hold run must not touch the ledger")
         os.remove(ledger)
-        for f in os.listdir(os.path.join(work, "runs")):
-            path = os.path.join(work, "runs", f)
-            shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+
+        def clear_runs():
+            for f in os.listdir(os.path.join(work, "runs")):
+                path = os.path.join(work, "runs", f)
+                shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+
+        clear_runs()
+
+        # The pause counts any earlier session log (T0 and T1 share one login), caps at 5 s, and a dry run only
+        # reports it.
+        log = os.path.join(work, "runs", "t0-other-1", "twime_test_t0.cert.log")
+        write(log, "IN Terminate\n")
+        future = time.time() + 600
+        os.utime(log, (future, future))
+        started = time.monotonic()
+        code, output = run([run_sh, "pc"], go)
+        expect("a dry run reports the pause", (code, output), True, "pause before login: 5 s")
+        if time.monotonic() - started > 4:
+            failures.append(f"a dry run must not take the pause\n{output}")
+        old = time.time() - 120
+        os.utime(log, (old, old))
+        expect("no pause once the last session ended 5 s or more ago", run([run_sh, "pc"], go), True,
+               "s ago; pause before login: 0 s")
+        clear_runs()
 
         # Every difference from the seal stops the run.
         original = open(runner).read()

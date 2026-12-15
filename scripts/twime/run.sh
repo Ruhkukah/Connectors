@@ -2,6 +2,7 @@
 # usage: GO="<owner's own words>" TERM_AT=<epoch seconds> [DRY_RUN=1] <build>/seal-<name>/run.sh <plan entry>
 # Runs one entry of the sealed plan on TEST: pre-flight first, then the runner with a command line built only from
 # sealed files (settings, plan line, this script), and a TERM at the earlier of TERM_AT and the entry's own limit.
+# Logins stay at least SESSION_GAP_S seconds apart (see below).
 # DRY_RUN=1 runs the pre-flight and prints the command line without starting anything.
 set -eu
 S=$(cd "$(dirname "$0")" && pwd)
@@ -23,6 +24,30 @@ set -- $(plan_line "$S" "$ENTRY")
 KIND=$1
 ENV=$3
 endpoint_for "$ENV"
+
+# MOEX refuses a login that comes too soon after the previous session (EstablishmentReject TooFastReconnect: TWIME
+# allows at most one connection attempt a second; on 14 Dec 2026 a login 0.75 s after the last one was refused).
+# Start no session until SESSION_GAP_S seconds after the newest session log here was last written. T0 and T1 share
+# one login, so every earlier run counts.
+SESSION_GAP_S=5
+PAUSE=0
+LAST_LOG=$(ls -t "$RUNS_DIR"/*/*.cert.log "$RUNS_DIR"/*.stdout.log 2>/dev/null | head -1)
+if [ -n "$LAST_LOG" ]; then
+    AGO=$(($(date +%s) - $(file_mtime "$LAST_LOG")))
+    [ "$AGO" -ge "$SESSION_GAP_S" ] || PAUSE=$((SESSION_GAP_S - AGO))
+    [ "$PAUSE" -le "$SESSION_GAP_S" ] || PAUSE=$SESSION_GAP_S
+    PAUSE_NOTE="last session log $LAST_LOG written $AGO s ago; pause before login: $PAUSE s"
+else
+    PAUSE_NOTE="no earlier session log in $RUNS_DIR; pause before login: 0 s"
+fi
+echo "$PAUSE_NOTE"
+if [ "$PAUSE" -gt 0 ] && [ "$DRY" != 1 ]; then
+    sleep "$PAUSE"
+    ! pgrep -x moex_twime_cert >/dev/null || fail "another TWIME runner started during the pause"
+fi
+NOW=$(date +%s)
+[ "$TERM_AT" -gt "$NOW" ] || fail "TERM_AT passed during the pause"
+
 BINARY="$S/../moex_twime_cert_runner"
 COMMON="--profile-id twime_test_$ENV --endpoint-host $EP_IP --endpoint-port $EP_PORT --external-test-endpoint-enabled true --armed-test-network --armed-test-session --credentials-source file --credentials-file $LOGIN_FILE"
 R="$RUNS_DIR/$ENV-$ENTRY-$(TZ=Europe/Moscow date +%Y%m%d-%H%M%S)"
@@ -53,6 +78,7 @@ mkdir -p "$R"
     echo "owner_go=\"$GO\""
     echo "seal=$S manifest_sha256=$(sha256_of "$S/MANIFEST")"
     echo "entry=$(plan_line "$S" "$ENTRY")"
+    echo "$PAUSE_NOTE"
     echo "argv=$BINARY $ARGS"
 } > "$R.launch.txt"
 OOM=""

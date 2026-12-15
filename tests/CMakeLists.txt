@@ -396,6 +396,27 @@ add_test(
     NAME twime_operator_scripts_refuse_unsealed_changes
     COMMAND "${Python3_EXECUTABLE}" "${MOEX_SOURCE_ROOT}/tests/twime_trade/twime_operator_scripts_test.py"
         "${MOEX_SOURCE_ROOT}/scripts/twime")
+# Every operator order script parses as a sealed run would read it (validate-only on loopback: nothing is sent).
+file(GLOB MOEX_TWIME_OPERATOR_ORDER_SCRIPTS CONFIGURE_DEPENDS "${MOEX_SOURCE_ROOT}/scripts/twime/order-scripts/*.txt")
+foreach(script IN LISTS MOEX_TWIME_OPERATOR_ORDER_SCRIPTS)
+    get_filename_component(script_name "${script}" NAME_WE)
+    add_test(
+        NAME twime_operator_order_script_parses_${script_name}
+        COMMAND "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner"
+            --cl-ord-id-file "${MOEX_TEST_OUTPUT_DIR}/twime-cl-ord-id-operator-${script_name}.mark"
+            --cl-ord-id-file-create
+            --profile-id twime_operator_script_cli
+            --endpoint-host 127.0.0.1
+            --endpoint-port 9
+            --scenario-id twime_live_test_order_script
+            --order-script "${script}"
+            --order-security-id 4519450
+            --order-account TST0001
+            --order-max-quantity 1
+            --armed-test-order-send
+            --validate-only
+            --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-operator-order-script-${script_name}")
+endforeach()
 # A missing ClOrdID mark file stops the run unless --cl-ord-id-file-create says it is the login's first.
 add_test(
     NAME twime_cert_runner_order_script_refuses_missing_mark

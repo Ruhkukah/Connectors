@@ -1,0 +1,14 @@
+# DRAFT: not runnable with this login. MOEX refuses cancel-by-limit from a client login (code 4169 on TEST T0,
+# 10 Dec 2026). Remove this line only after MOEX gives the login Clearing Firm or Brokerage Firm rights and the
+# owner approves a run.
+#
+# Cancel-by-limit on TEST T1, added at the owner's request on 15 Dec 2026. One passive 1-lot ALZ6 buy, then one
+# cancel of every order under the firm's limit, which must cancel exactly that order; then a flat proof over all
+# futures in a fresh session. With firm rights the cancel may reach other client codes of the firm, so agree a time
+# with any other test of the firm first. The order price is set on the morning of the run (see that order script).
+#
+# order <name> <t0|t1> <order script> <security id> <max qty>
+#
+# Run order: by-limit, then flat-futures as a fresh session.
+order by-limit t1 order-scripts/by-limit-1lot.txt 4519450 1
+order flat-futures t1 order-scripts/flat-all-futures.txt 4519450 1

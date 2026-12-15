@@ -134,7 +134,9 @@ mass-cancel expect=mass-cancelled:2
 - `mass-cancel` covers only the script's instrument and account;
   `mass-cancel all-futures|all-options|all-multilegs` covers every instrument
   of that kind on the account, and `mass-cancel-by-limit` a whole limit. Leave
-  these broad forms out of any run that does not need them.
+  these broad forms out of any run that does not need them. MOEX accepts
+  `mass-cancel-by-limit` only from a Clearing Firm or Brokerage Firm login; a
+  client login gets code 4169.
 - A script has at most 200 steps. A request held back by flood control is sent
   again once allowed, and given up after `--order-response-timeout-ms`.
 
@@ -186,6 +188,11 @@ proved afterwards:
    `TERM_AT` and the entry's own limit. `DRY_RUN=1` prints the command line and
    starts nothing. Each run folder's `launch.txt` records the owner's words, the
    MANIFEST sha256 and the exact command line.
+5. Logins stay at least 5 s apart: before starting, `run.sh` waits until 5 s
+   after the newest session log on the host was last written (any T0 or T1
+   run, since both share one login) and records the pause in `launch.txt`.
+   MOEX refuses a login within a second of the previous one with
+   `TooFastReconnect`. A dry run reports the pause without waiting.
 
 The pre-flight refuses: any sealed file, the runner or the settings differing
 from `MANIFEST`, or a file added to the seal; an endpoint name not resolving to
@@ -194,8 +201,14 @@ not mode 600; a missing ClOrdID mark, or a mark below the ledger
 (`<mark>.ledger`, appended after every order run) or not above a ClOrdID used
 in a recent run; less than 1 GB free; an unsynchronised clock; another TWIME
 runner. Prove flat with a fresh session (`order-scripts/flat.txt`, one entry
-per instrument, expecting 0) and, independently, the FAST ORDERS-LOG showing
-none of the login's orders active.
+per instrument, or `flat-all-futures.txt` for every futures instrument of the
+account, expecting 0) and, independently, the FAST ORDERS-LOG showing none of
+the login's orders active.
+
+Plans in `scripts/twime/plans/`: `monday.plan` ran on 14 and 15 Dec 2026;
+`all-futures.plan` (one order, cancelled by a mass cancel over all futures, then
+the all-futures flat proof) waits for its run-day price; `by-limit.plan` stays
+`DRAFT` until MOEX gives the login firm rights.
 
 ## Prohibited in Phase 2F
 
