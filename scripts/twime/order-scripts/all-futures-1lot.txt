@@ -1,7 +1,7 @@
 # One passive 1-lot buy on the entry's instrument, then one mass cancel over every futures instrument of the
 # account, which must cancel exactly that order: the account must have nothing else resting. Nothing else is sent;
 # if the run stops early, clean-up may cancel only this script's own order and logs it as beyond the written script.
-# The price must sit inside the day's limits and below the best bid. The one below is 14 Dec 2026's.
-# DRAFT: set the price from the run morning's limits and book, then remove this line. seal.sh refuses until then.
+# The price must sit inside the day's limits and below the best bid.
+# 16 Dec 2026, 09:41 MSK: ALZ6 limits 4701-5057, book bid 4868 / ask 4871, so 4750 is passive and inside.
 new f buy 4750 day expect=accepted
 mass-cancel all-futures expect=mass-cancelled:1

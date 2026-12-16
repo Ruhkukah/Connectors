@@ -207,7 +207,7 @@ the login's orders active.
 
 Plans in `scripts/twime/plans/`: `monday.plan` ran on 14 and 15 Dec 2026;
 `all-futures.plan` (one order, cancelled by a mass cancel over all futures, then
-the all-futures flat proof) waits for its run-day price; `by-limit.plan` stays
+the all-futures flat proof) has its 16 Dec 2026 price; `by-limit.plan` stays
 `DRAFT` until MOEX gives the login firm rights.
 
 ## Prohibited in Phase 2F

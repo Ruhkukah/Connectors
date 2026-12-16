@@ -90,18 +90,26 @@ def main():
 
         # Sealing.
         repo_seal = os.path.join(SCRIPTS, "seal.sh")
-        expect("seal refuses the all-futures plan while its price is DRAFT",
-               run([repo_seal, build, "x", os.path.join(SCRIPTS, "plans", "all-futures.plan"), conf]), False,
-               "all-futures-1lot.txt is marked DRAFT")
         expect("seal refuses the by-limit plan, which MOEX refuses for this login",
                run([repo_seal, build, "x", os.path.join(SCRIPTS, "plans", "by-limit.plan"), conf]), False,
                "the plan is marked DRAFT")
         expect("seal accepts the Monday plan as it ran",
                run([repo_seal, build, "monday", os.path.join(SCRIPTS, "plans", "monday.plan"), conf]), True,
                "entries: hold-30m place-cancel flat-alz6")
+        expect("seal accepts the all-futures plan with its run-day price",
+               run([repo_seal, build, "all-futures", os.path.join(SCRIPTS, "plans", "all-futures.plan"), conf]), True,
+               "entries: all-futures flat-futures")
         draft_plan = os.path.join(top, "draft.plan")
         write(draft_plan, "# DRAFT\nhold h t1 60000 1000\n")
         expect("seal refuses a DRAFT plan", run([seal, build, "x", draft_plan, conf]), False, "the plan is marked DRAFT")
+        # An order script whose price is not yet checked carries a DRAFT line, which blocks the seal.
+        draft_script = os.path.join(scripts, "order-scripts", "draft-price.txt")
+        write(draft_script, "# DRAFT: price not yet checked against the day's limits.\n"
+                            "new a buy 4750 day expect=accepted\n")
+        write(draft_plan, "order d t1 order-scripts/draft-price.txt 4519450 1\n")
+        expect("seal refuses an order script marked DRAFT", run([seal, build, "x", draft_plan, conf]), False,
+               "order-scripts/draft-price.txt is marked DRAFT")
+        os.remove(draft_script)
         bad_plan = os.path.join(top, "bad.plan")
         write(bad_plan, "order pc prod order-scripts/flat.txt 4519450 1\n")
         expect("seal refuses an unknown environment", run([seal, build, "x", bad_plan, conf]), False, "t0 or t1")
