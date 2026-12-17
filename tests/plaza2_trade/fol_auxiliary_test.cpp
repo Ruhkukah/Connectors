@@ -83,6 +83,36 @@ RawRow common_row() {
     return common;
 }
 
+void test_clearing_evidence() {
+    RawRow event("sys_events", 1), pos("fut_pos", 2);
+    event.add("event_type", "i4", 4);
+    event.add("event_id", "i8", 8);
+    event.add("sess_id", "i4", 4);
+    pos.add("sess_id", "i4", 4);
+    Projection data({{"sys_events", {{"event_type", "i4"}, {"event_id", "i8"}, {"sess_id", "i4"}}},
+                     {"fut_pos", {{"sess_id", "i4"}}}}, "", {});
+    std::array schema{event.table, pos.table};
+    send(data, {.kind = Kind::Open, .raw_tables = schema});
+    pos.revision(1, 1);
+    pos.scalar("sess_id", 7);
+    send(data, pos.event());
+    for (int i = 1; i <= 5; ++i) {
+        event.revision(i, i);
+        event.scalar("sess_id", i == 1 ? 8 : 7);
+        event.scalar("event_type", i == 2 ? 5 : 3);
+        event.scalar("event_id", std::int64_t{i == 5 ? 0 : i});
+        send(data, event.event());
+    }
+    require(!clearing_evidence(data, 7).marker, "offline rows cannot qualify");
+    send(data, {.kind = Kind::Online});
+    const auto seen = clearing_evidence(data, 9);
+    require(seen.data_rows == 1 && seen.system_events == 5 && seen.ready_events == 4 && !seen.marker,
+            "other session rows are observable without releasing data");
+    const auto match = clearing_evidence(data, 7);
+    require(match.marker && match.marker->revision == 4, "latest valid same-session type 3 required");
+    require(!clearing_evidence(data, 0).marker, "unknown session fails closed");
+}
+
 void test_decimal_bytes() {
     require(decimal(std::as_bytes(std::span(price)), "d16.5") == "-123.45678", "signed price must be exact");
     require(decimal(std::as_bytes(std::span(balance)), "d26.2") == "123456789012345678901234.56",
@@ -389,6 +419,7 @@ void test_schema_refusal() {
 
 int main() {
     try {
+        test_clearing_evidence();
         test_decimal_bytes();
         test_vendor_string_widths();
         test_projection();

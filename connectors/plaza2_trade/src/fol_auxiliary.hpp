@@ -381,6 +381,31 @@ inline std::int64_t integer_value(std::string_view text) {
     return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? result : 0;
 }
 
+// Counts describe retained, committed rows before publication filtering.
+// They are diagnostic only. Never infer readiness from a nonzero count.
+struct ClearingEvidence {
+    std::size_t data_rows{}, system_events{}, ready_events{};
+    const Projection::Row* marker{};
+};
+
+inline ClearingEvidence clearing_evidence(const Projection& data, std::int64_t session) {
+    ClearingEvidence result;
+    for (const auto& [key, row] : data.rows()) {
+        if (data.table_name(key.first) != "sys_events") {
+            ++result.data_rows;
+            continue;
+        }
+        ++result.system_events;
+        if (value(row, "event_type") != "3")
+            continue;
+        ++result.ready_events;
+        if (session > 0 && integer_value(value(row, "sess_id")) == session &&
+            integer_value(value(row, "event_id")) > 0 && (!result.marker || row.revision > result.marker->revision))
+            result.marker = &row;
+    }
+    return result;
+}
+
 // An unrecognized runtime scheme may be newer. Require the environment row
 // unless the version explicitly predates its introduction in SPECTRA 9.12.
 inline bool environment_matches(const Projection::Row& row, cg::Plaza2Environment expected) {

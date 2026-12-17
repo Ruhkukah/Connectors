@@ -1400,13 +1400,10 @@ struct CgateSession::Impl {
             const bool current = auxiliary_current(source.get());
             const bool quiet_authority = source->name == "part_balance" || source->name == "prohibitions" ||
                                          source->name == "spectra_environment";
-            const fol_auxiliary::Projection::Row* clearing_marker = nullptr;
-            if (current && source->name == "clearing")
-                for (const auto& [key, row] : data.rows())
-                    if (data.table_name(key.first) == "sys_events" && value(row, "event_type") == "3" && session > 0 &&
-                        integer_value(value(row, "sess_id")) == session && integer_value(value(row, "event_id")) > 0 &&
-                        (!clearing_marker || row.revision > clearing_marker->revision))
-                        clearing_marker = &row;
+            const auto clearing = current && source->name == "clearing"
+                                      ? fol_auxiliary::clearing_evidence(data, session)
+                                      : fol_auxiliary::ClearingEvidence{};
+            const auto* clearing_marker = clearing.marker;
             const auto* listener = auxiliary_listener(*source);
             const auto& error = listener ? listener->object.last_callback_error() : source->create_error;
             out += "," + json_quote(source->name) + ":{\"online\":" + (current ? "true" : "false") +
@@ -1415,7 +1412,10 @@ struct CgateSession::Impl {
             if (error)
                 out += ",\"error\":" + json_quote(error.message);
             if (source->name == "clearing")
-                out += ",\"ready_event_id\":" +
+                out += ",\"retained_data_rows\":" + std::to_string(clearing.data_rows) +
+                       ",\"retained_system_events\":" + std::to_string(clearing.system_events) +
+                       ",\"retained_ready_events\":" + std::to_string(clearing.ready_events) +
+                       ",\"ready_event_id\":" +
                        (clearing_marker ? std::string(value(*clearing_marker, "event_id")) : "null");
             out += ",\"rows\":[";
             bool first = true;
