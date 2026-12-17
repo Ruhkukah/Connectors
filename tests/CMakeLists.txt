@@ -249,3 +249,5 @@ if(MOEX_BUILD_APPS)
     set_tests_properties(fast_launcher_deadline PROPERTIES LABELS "fast;integration" TIMEOUT 40)
     set_tests_properties(fast_runner_receipt PROPERTIES LABELS "fast;integration;sanitizer" TIMEOUT 25)
 endif()
+
+include(twime.cmake)

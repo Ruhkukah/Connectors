@@ -1,0 +1,9 @@
+# One passive 1-lot buy, then one cancel of every order under the account's Brokerage Firm limit, which must cancel
+# exactly that order. Nothing else is sent; if the run stops early, clean-up may cancel only this script's own order.
+# MOEX accepts cancel-by-limit only from a Clearing Firm or Brokerage Firm login: on 10 Dec 2026 (TEST T0) it
+# refused this login with code 4169, "the operation is available for Clearing Firm/Brokerage Firm login only".
+# With that right the cancel covers every order under the firm's limit, which may include other client codes.
+# The price must sit inside the day's limits and below the best bid. The one below is 14 Dec 2026's.
+# DRAFT: set the price from the run morning's limits and book, then remove this line. seal.sh refuses until then.
+new k buy 4750 day expect=accepted
+mass-cancel-by-limit expect=mass-cancelled:1

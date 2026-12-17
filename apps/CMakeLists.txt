@@ -31,3 +31,9 @@ moex_add_app(fol_flat_reader fol_flat_reader.cpp moex_connector_host)
 moex_add_app(moex_fast_md_runner moex_fast_md_runner.cpp moex_fast_spectra)
 moex_add_app(moex_asts_md_runner moex_asts_md_runner.cpp moex_fast_asts)
 moex_add_app(moex_asts_replay_probe moex_asts_replay_probe.cpp moex_fast_asts)
+
+moex_add_app(moex_twime_cert_runner twime_cert_runner.cpp moex_twime_trade)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(LAUNCHER_SCRIPT_PATH "${MOEX_SOURCE_ROOT}/apps/moex_cert_runner.py")
+configure_file("${MOEX_SOURCE_ROOT}/cmake/python_launcher.sh.in" "${MOEX_APPS_BUILD_DIR}/moex_cert_runner" @ONLY
+    FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)

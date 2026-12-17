@@ -1,0 +1,21 @@
+scenario_id: twime_order_cancel
+title: Synthetic TWIME order cancel
+metadata:
+  owner: phase2g
+  mode: fake_transport
+steps:
+  - step_id: establish
+    action: connect and inject EstablishmentAck
+    expected: session becomes Active
+  - step_id: new_order
+    action: submit a day NewOrderSingle through the order flow
+    expected: request is sent with ClOrdID 1 and awaits its response
+  - step_id: accept
+    action: inject NewOrderSingleResponse
+    expected: request is Accepted and the order is tracked as Active
+  - step_id: cancel
+    action: submit OrderCancelRequest for the accepted order
+    expected: cancel is sent with ClOrdID 2
+  - step_id: cancel_response
+    action: inject OrderCancelResponse
+    expected: cancel is Accepted and the order is tracked as Cancelled

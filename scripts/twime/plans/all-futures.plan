@@ -1,0 +1,12 @@
+# All-futures mass cancel on TEST T1, added at the owner's request on 15 Dec 2026 (TEST T0 passed the same check on
+# 10 Dec). A run needs the owner's own start message and TERM. One passive 1-lot ALZ6 buy, then one mass cancel over
+# every futures instrument of the account, which must cancel exactly that order; then a flat proof over all futures
+# in a fresh session. The order price is set on the morning of the run (see that order script); seal.sh refuses
+# until then. The cancel covers every futures order of the account, so run it only when no other test uses it.
+# run.sh keeps the two logins at least 5 s apart.
+#
+# order <name> <t0|t1> <order script> <security id> <max qty>
+#
+# Run order: all-futures, then flat-futures as a fresh session.
+order all-futures t1 order-scripts/all-futures-1lot.txt 4519450 1
+order flat-futures t1 order-scripts/flat-all-futures.txt 4519450 1

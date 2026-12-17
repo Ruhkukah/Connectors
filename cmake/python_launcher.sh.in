@@ -1,0 +1,9 @@
+#!/usr/bin/env sh
+set -eu
+
+SOURCE_ROOT="@MOEX_SOURCE_ROOT@"
+PYTHON_BIN="@Python3_EXECUTABLE@"
+export PYTHONPATH="${SOURCE_ROOT}/tools${PYTHONPATH+:$PYTHONPATH}"
+
+export MOEX_TWIME_RUNNER="@MOEX_APPS_BUILD_DIR@/moex_twime_cert_runner"
+exec "${PYTHON_BIN}" "@LAUNCHER_SCRIPT_PATH@" "$@"

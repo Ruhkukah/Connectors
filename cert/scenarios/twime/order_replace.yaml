@@ -1,0 +1,21 @@
+scenario_id: twime_order_replace
+title: Synthetic TWIME order replace
+metadata:
+  owner: phase2g
+  mode: fake_transport
+steps:
+  - step_id: establish
+    action: connect and inject EstablishmentAck
+    expected: session becomes Active
+  - step_id: new_order
+    action: submit a day NewOrderSingle through the order flow
+    expected: request is sent with ClOrdID 1 and awaits its response
+  - step_id: accept
+    action: inject NewOrderSingleResponse
+    expected: request is Accepted and the order is tracked as Active
+  - step_id: replace
+    action: submit OrderReplaceRequest with a new price
+    expected: replace is sent with ClOrdID 2
+  - step_id: replace_response
+    action: inject OrderReplaceResponse
+    expected: previous order is Replaced and the new order id is tracked as Active

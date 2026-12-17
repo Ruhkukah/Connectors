@@ -1,0 +1,12 @@
+# Monday's TWIME TEST run, approved by the owner on 13 Dec as drafted: TEST T1, a 30-minute heartbeat-only hold,
+# one passive 1-lot ALZ6 buy placed and cancelled, then a flat proof in a fresh session. The place-and-cancel
+# price is set on the morning of the run (see that order script); seal.sh refuses until then.
+#
+# order <name> <t0|t1> <order script> <security id> <max qty>
+# hold  <name> <t0|t1> <hold ms> <keepalive ms>
+#
+# Run order: hold, place-cancel, then flat as a fresh session. No all-instrument mass cancel (2.7) and no
+# cancel-by-limit (4.1).
+hold hold-30m t1 1800000 1000
+order place-cancel t1 order-scripts/place-cancel-1lot.txt 4519450 1
+order flat-alz6 t1 order-scripts/flat.txt 4519450 1

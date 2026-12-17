@@ -1,0 +1,28 @@
+# TWIME operator settings for one login. Copy to twime_ops.conf next to the scripts on the host, fill in, and
+# seal it with seal.sh. Keep the real file off git: it names private paths and the account.
+
+# Folder that holds the login file, the ClOrdID mark and the runs folder.
+WORK_DIR=/home/operator/twime-test
+# The login, one line, mode 600. Never printed.
+LOGIN_FILE=private/twime_test_login
+# The login's ClOrdID mark. Exactly one per login, shared by T0 and T1; its lock is MARK_FILE.lock. Never delete it.
+MARK_FILE=state-cl-ord-id/twime_t1.mark
+# The login's own trading account.
+ACCOUNT=TST0001
+RUNS_DIR=runs
+
+# TEST endpoints from MOEX's TEST access letter: the name must resolve to the address, and the runner is
+# given the address. The values here are placeholders.
+T0_NAME=t0.test-gateway.example
+T0_IP=192.0.2.10
+T0_PORT=59000
+T1_NAME=t1.test-gateway.example
+T1_IP=192.0.2.11
+T1_PORT=9000
+
+# Production addresses, space-separated, that every check refuses. Required; list every production gateway and
+# backup MOEX has given for this login.
+FORBIDDEN_IPS="198.51.100.1 198.51.100.2"
+
+# yes on the host; tests set no because a laptop has no timedatectl.
+CHECK_NTP=yes

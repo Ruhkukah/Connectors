@@ -32,6 +32,8 @@ set(MOEX_APPS_BUILD_DIR "${MOEX_BUILD_ROOT}/apps")
 set(MOEX_TEST_OUTPUT_DIR "${MOEX_BUILD_ROOT}/test-output")
 file(MAKE_DIRECTORY "${MOEX_APPS_BUILD_DIR}" "${MOEX_TEST_OUTPUT_DIR}")
 
+add_subdirectory(protocols/twime_sbe)
+add_subdirectory(connectors/twime_trade)
 add_subdirectory(protocols/plaza2_cgate)
 add_subdirectory(protocols/fast_spectra)
 add_subdirectory(protocols/fast_asts)

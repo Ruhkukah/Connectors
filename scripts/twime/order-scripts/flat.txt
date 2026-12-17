@@ -1,0 +1,3 @@
+# Flat proof for one instrument, run as its own fresh session after everything else: a mass cancel on the
+# entry's security must find nothing. Pair it with the FAST ORDERS-LOG showing none of the login's orders active.
+mass-cancel expect=mass-cancelled:0

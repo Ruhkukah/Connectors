@@ -12,6 +12,13 @@ struct RedactionRule {
     bool allow_partial_identifier = false;
 };
 
-std::string redact_value(SecretKind kind, const std::string& value);
+inline std::string redact_value(SecretKind kind, const std::string& value) {
+    if (value.empty())
+        return {};
+    if (kind == SecretKind::AccountIdentifier && value.size() > 4) {
+        return value.substr(0, 2) + "***" + value.substr(value.size() - 2);
+    }
+    return "[REDACTED]";
+}
 
 } // namespace moex::logging

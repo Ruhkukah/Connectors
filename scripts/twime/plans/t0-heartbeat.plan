@@ -1,0 +1,2 @@
+# TEST T0 session establishment, 30 minutes of heartbeats, graceful termination.
+hold t0-heartbeat t0 1800000 1000
