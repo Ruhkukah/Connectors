@@ -78,6 +78,7 @@ struct RunnerArgs {
     // twime_live_test_session_heartbeat with --hold-ms: one operator RetransmitRequest once Active (step 2.8).
     std::uint64_t retransmit_from{0};
     std::uint32_t retransmit_count{0};
+    std::string replay_mode;
 };
 
 constexpr std::string_view kOrderCheckScenario = "twime_live_test_order_place_cancel";
@@ -442,6 +443,15 @@ std::optional<RunnerArgs> parse_args(int argc, char** argv) {
                 return std::nullopt;
             }
             args.keepalive_ms = *parsed;
+            continue;
+        }
+        if (argument == "--replay-mode" && index + 1 < argc) {
+            const std::string mode = argv[++index];
+            if (!args.replay_mode.empty() || (mode != "last-five" && mode != "recovery")) {
+                std::cerr << "invalid --replay-mode (last-five or recovery)\n";
+                return std::nullopt;
+            }
+            args.replay_mode = mode;
             continue;
         }
         if (argument == "--retransmit-from" && index + 1 < argc) {
@@ -1038,6 +1048,12 @@ int run_profile_mode(const RunnerArgs& args) {
         std::cerr << "--hold-ms applies only to twime_live_test_session_heartbeat\n";
         return 1;
     }
+    const bool recovery = args.replay_mode == "recovery";
+    if ((!args.replay_mode.empty() && (args.hold_ms == 0 || args.retransmit_from != 0)) ||
+        recovery != (args.profile_id == "twime_test_t0_recovery")) {
+        std::cerr << "use a dedicated T0 recovery profile for Recovery, and one replay mode per hold\n";
+        return 1;
+    }
     if ((args.retransmit_from != 0) != (args.retransmit_count != 0) ||
         (args.retransmit_from != 0 && args.hold_ms == 0)) {
         std::cerr << "--retransmit-from and --retransmit-count go together, with --hold-ms\n";
@@ -1071,6 +1087,9 @@ int run_profile_mode(const RunnerArgs& args) {
     live_config.session.session_id = args.profile_id;
     live_config.session.keepalive_interval_ms = args.keepalive_ms;
     live_config.session.credentials = credentials.has_value() ? credentials->credentials : "LOGIN";
+    if (recovery) {
+        live_config.session.recovery_mode = moex::twime_trade::TwimeRecoveryMode::FullRecoveryService;
+    }
     live_config.tcp = tcp_config;
     live_config.credentials = credential_config;
     live_config.policy.reconnect_enabled = args.reconnect_enabled;
@@ -1158,12 +1177,23 @@ int run_profile_mode(const RunnerArgs& args) {
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - hold_start)
                 .count());
     };
+    auto replay_from = args.retransmit_from;
+    auto replay_count = args.retransmit_count;
+    bool replay_complete = false;
     if (success && args.hold_ms != 0) {
         const auto hold_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(args.hold_ms);
         const auto sent_before = runner.health_snapshot().heartbeat_sent;
         const auto received_before = runner.health_snapshot().heartbeat_received;
-        if (args.retransmit_from != 0) {
-            const auto asked = runner.request_retransmit(args.retransmit_from, args.retransmit_count);
+        const auto next = runner.session().sequence_state().next_expected_inbound_seq();
+        if (recovery) {
+            replay_from = 1;
+            replay_count = next > 1 ? static_cast<std::uint32_t>(std::min<std::uint64_t>(1000, next - 1)) : 0;
+        } else if (args.replay_mode == "last-five") {
+            replay_from = next > 5 ? next - 5 : 0;
+            replay_count = 5;
+        }
+        if (replay_count != 0 || !args.replay_mode.empty()) {
+            const auto asked = runner.request_retransmit(replay_from, replay_count);
             if (!asked.ok) {
                 failure_reason = "RetransmitRequest: " + asked.message;
                 success = false;
@@ -1188,6 +1218,14 @@ int run_profile_mode(const RunnerArgs& args) {
         }
         hold_heartbeats_sent = runner.health_snapshot().heartbeat_sent - sent_before;
         hold_heartbeats_received = runner.health_snapshot().heartbeat_received - received_before;
+        // A clean Terminate can discard an unfinished window. Require its completion before closing.
+        if (success && replay_count != 0) {
+            replay_complete = !runner.session().retransmission_pending();
+            if (!replay_complete) {
+                failure_reason = "retransmission incomplete at the end of the hold";
+                success = false;
+            }
+        }
     }
 
     if (success && args.hold_ms >= 3ULL * args.keepalive_ms &&
@@ -1234,6 +1272,10 @@ int run_profile_mode(const RunnerArgs& args) {
                                          {"scenario_id", scenario_id},
                                          {"final_state", state_name(runner.health_snapshot().state)},
                                          {"hold_ms", std::to_string(args.hold_ms)},
+                                         {"replay_from", std::to_string(replay_from)},
+                                         {"replay_count", std::to_string(replay_count)},
+                                         {"replay_complete", replay_complete ? "true" : "false"},
+                                         {"result", success ? "passed" : "failed"},
                                          {"hold_heartbeats_sent", std::to_string(hold_heartbeats_sent)},
                                          {"hold_heartbeats_received", std::to_string(hold_heartbeats_received)},
                                          {"hold_sent_gap_max_ms", std::to_string(sent_gaps.max_ms())},

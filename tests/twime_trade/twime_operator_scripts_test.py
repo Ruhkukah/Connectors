@@ -86,6 +86,9 @@ def main():
             write(path, "".join(l for l in open(path) if not l.startswith("# DRAFT")))
         write(plan, "order pc t1 order-scripts/place-cancel-1lot.txt 4519450 1\n"
                     "hold h t1 60000 1000\n"
+                    "hold five t0 6000 1200 last-five\n"
+                    "hold full t0 8000 1200 recovery 59001\n"
+                    "hold wrong t0 8000 1200 recovery 59000\n"
                     "order flat t1 order-scripts/flat.txt 4519450 1\n")
         seal = os.path.join(scripts, "seal.sh")
         marker = os.path.join(top, "evaluated-settings")
@@ -180,6 +183,16 @@ def main():
         expect("dry run of a hold entry", (code, output), True, "--hold-ms 60000 --keepalive-ms 1000")
         if "--armed-test-order-send" in output:
             failures.append("a hold entry must not arm order sending")
+        for entry, mode, port in (("five", "last-five", "59000"), ("full", "recovery", "59001")):
+            code, output = run([run_sh, entry], go)
+            expect("sealed " + mode, (code, output), True, "--replay-mode " + mode)
+            if "--armed-test-order-send" in output or "--endpoint-port " + port + " " not in output:
+                failures.append("replay must be session-only on the selected port")
+        expect("transaction port on Recovery", run([run_sh, "wrong"], go), False, "distinct T0 Recovery port")
+        for bad in ("t0 8000 1200 recovery 65536", "t1 8000 1200 recovery 59001", "t0 8000 1200 last-five 59001"):
+            invalid = os.path.join(top, "bad-replay.plan")
+            write(invalid, "hold bad " + bad + "\n")
+            expect("invalid replay", run([seal, build, "bad", invalid, conf]), False, "FAIL")
         expect("run refuses an entry outside the plan", run([run_sh, "nope"], go), False, "no entry 'nope'")
         expect("run needs GO", run([run_sh, "pc"], {"TERM_AT": term_at, "DRY_RUN": "1"}), False, "GO must quote")
         expect("run needs TERM_AT", run([run_sh, "pc"], {"GO": "yes", "DRY_RUN": "1"}), False, "TERM_AT must be")

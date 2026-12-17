@@ -32,6 +32,8 @@ S="$BUILD/seal-$NAME"
 
 # Every plan line: order <name> <t0|t1> <order script> <security id> <max qty>
 #                  hold  <name> <t0|t1> <hold ms> <keepalive ms>
+#                  hold  <name> t0 <hold ms> <keepalive ms> last-five
+#                  hold  <name> t0 <hold ms> <keepalive ms> recovery <published T0 Recovery port>
 SCRIPTS=""
 NAMES=""
 LINES=$(sed 's/#.*//' "$PLAN" | awk 'NF')
@@ -61,7 +63,14 @@ for line in $LINES; do
             case " $SCRIPTS " in *" $4 "*) ;; *) SCRIPTS="$SCRIPTS $4" ;; esac
             ;;
         hold)
-            [ $# -eq 5 ] || fail "a hold line has 5 fields: $line"
+            case "$#:$env:${6:-}" in
+                5:*:) ;;
+                6:t0:last-five) ;;
+                7:t0:recovery)
+                    echo "$7" | grep -Eq '^[1-9][0-9]{0,4}$' && [ "$7" -le 65535 ] || fail "invalid Recovery port"
+                    ;;
+                *) fail "invalid hold or T0 replay plan: $line" ;;
+            esac
             echo "$4" | grep -Eq '^[0-9]+$' && [ "$4" -ge 1000 ] && [ "$4" -le 3600000 ] || fail "hold ms must be 1000..3600000 in: $line"
             echo "$5" | grep -Eq '^[0-9]+$' && [ "$5" -ge 1000 ] && [ "$5" -le 60000 ] || fail "keepalive ms must be 1000..60000 in: $line"
             ;;

@@ -393,6 +393,10 @@ add_test(
         --output-dir "${MOEX_TEST_OUTPUT_DIR}/twime-order-script-armed")
 # The operator scripts (seal, pre-flight, run) refuse every difference from a sealed deployment; nothing is sent.
 add_test(
+    NAME twime_live_replay_requires_complete_window
+    COMMAND "${Python3_EXECUTABLE}" "${MOEX_SOURCE_ROOT}/tests/twime_trade/twime_live_replay_test.py"
+        "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner")
+add_test(
     NAME twime_operator_scripts_refuse_unsealed_changes
     COMMAND "${Python3_EXECUTABLE}" "${MOEX_SOURCE_ROOT}/tests/twime_trade/twime_operator_scripts_test.py"
         "${MOEX_SOURCE_ROOT}/scripts/twime")

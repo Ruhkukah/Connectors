@@ -33,6 +33,12 @@ set -- $(plan_line "$S" "$ENTRY")
 KIND=$1
 ENV=$3
 endpoint_for "$ENV"
+PROFILE="twime_test_$ENV"
+if [ "$KIND" = hold ] && [ "${6:-}" = recovery ]; then
+    [ "$ENV" = t0 ] && [ "$7" -ne "$T0_PORT" ] && [ "$7" -ne "$T1_PORT" ] || fail "expected a distinct T0 Recovery port"
+    EP_PORT=$7
+    PROFILE=twime_test_t0_recovery
+fi
 
 # MOEX refuses a login that comes too soon after the previous session (EstablishmentReject TooFastReconnect: TWIME
 # allows at most one connection attempt a second; on 14 Dec 2026 a login 0.75 s after the last one was refused).
@@ -59,7 +65,7 @@ NOW=$(date +%s)
 [ "$TERM_AT" -gt "$NOW" ] || fail "TERM_AT passed during the pause"
 
 BINARY="$S/../moex_twime_cert_runner"
-COMMON="--profile-id twime_test_$ENV --endpoint-host $EP_IP --endpoint-port $EP_PORT --external-test-endpoint-enabled true --armed-test-network --armed-test-session --credentials-source file --credentials-file $LOGIN_FILE"
+COMMON="--profile-id $PROFILE --endpoint-host $EP_IP --endpoint-port $EP_PORT --external-test-endpoint-enabled true --armed-test-network --armed-test-session --credentials-source file --credentials-file $LOGIN_FILE"
 R="$RUNS_DIR/$ENV-$ENTRY-$(TZ=Europe/Moscow date +%Y%m%d-%H%M%S)"
 case "$KIND" in
     order)
@@ -71,6 +77,7 @@ case "$KIND" in
     hold)
         LIMIT=$(($4 / 1000 + 120))
         ARGS="$COMMON --scenario-id twime_live_test_session_heartbeat --hold-ms $4 --keepalive-ms $5 --output-dir $R"
+        if [ $# -gt 5 ]; then ARGS="$ARGS --replay-mode $6"; fi
         ;;
 esac
 DEADLINE=$((NOW + LIMIT))

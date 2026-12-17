@@ -192,6 +192,7 @@ class TwimeSession {
     [[nodiscard]] TwimeSessionState state() const noexcept;
     [[nodiscard]] std::optional<std::int64_t> last_reject_code() const noexcept;
     [[nodiscard]] const TwimeSequenceState& sequence_state() const noexcept;
+    [[nodiscard]] bool retransmission_pending() const noexcept { return pending_retransmission_.active; }
     [[nodiscard]] const TwimeRecoveryState& recovery_state() const noexcept;
     [[nodiscard]] const TwimeOutboundJournal& outbound_journal() const noexcept;
     [[nodiscard]] const TwimeInboundJournal& inbound_journal() const noexcept;

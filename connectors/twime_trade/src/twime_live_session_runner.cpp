@@ -144,11 +144,16 @@ TwimeLiveSessionRunResult TwimeLiveSessionRunner::request_retransmit(std::uint64
     if (session_.state() != TwimeSessionState::Active) {
         return fail("RetransmitRequest needs an Active session");
     }
-    if (from_seq_no == 0 || count == 0) {
-        return fail("RetransmitRequest needs FromSeqNo and Count above 0");
+    const auto next = session_.sequence_state().next_expected_inbound_seq();
+    if (from_seq_no == 0 || count == 0 || from_seq_no >= next || count > next - from_seq_no ||
+        session_.retransmission_pending()) {
+        return fail("RetransmitRequest needs a completed range and no outstanding request");
     }
     session_.apply_command(
         {.type = TwimeSessionCommandType::RequestRetransmit, .from_seq_no = from_seq_no, .count = count});
+    if (!session_.retransmission_pending()) {
+        return fail("RetransmitRequest was not sent");
+    }
     append_operator_log("operator RetransmitRequest FromSeqNo=" + std::to_string(from_seq_no) +
                         " Count=" + std::to_string(count));
     return {.ok = true, .message = "retransmit requested"};
