@@ -397,6 +397,9 @@ add_test(
     COMMAND "${Python3_EXECUTABLE}" "${MOEX_SOURCE_ROOT}/tests/twime_trade/twime_live_replay_test.py"
         "${MOEX_APPS_BUILD_DIR}/moex_twime_cert_runner")
 add_test(
+    NAME twime_pair_export_test
+    COMMAND "${Python3_EXECUTABLE}" -B "${MOEX_SOURCE_ROOT}/tests/twime_trade/twime_pair_export_test.py")
+add_test(
     NAME twime_operator_scripts_refuse_unsealed_changes
     COMMAND "${Python3_EXECUTABLE}" "${MOEX_SOURCE_ROOT}/tests/twime_trade/twime_operator_scripts_test.py"
         "${MOEX_SOURCE_ROOT}/scripts/twime")
