@@ -42,6 +42,8 @@ struct Plaza2TradeEncodedCommand {
     Plaza2TradeValidationResult validation;
     std::optional<std::int32_t> isin_id;
     std::optional<Plaza2TradeOrderType> order_type;
+    // Local send deadline, never encoded in the exchange payload.
+    std::int64_t until_utc_ms{};
 };
 
 class Plaza2TradeCodec {

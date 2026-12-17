@@ -91,7 +91,8 @@ void fol_account_guard_regression(CgateSessionConfig config, const test::fake::C
     const auto move = command(test_support::make_move_order());
     const auto del = command(test_support::make_del_order());
     const auto bulk = command(test_support::make_del_user_orders());
-    for (const auto profile : {"ready", "cod-enabled", "other-login", "two-logins", "null-start", "no-environment",
+    for (const auto profile : {"t1-environment", "t1-environment-mismatch", "t1-incorrect-venue", "ready",
+                               "cod-enabled", "other-login", "two-logins", "null-start", "no-environment",
                                "wrong-environment", "prohibited", "low-balance", "legacy", "modern-without-table"}) {
         f::Scenario scenario;
         scenario.options[static_cast<std::size_t>(f::Option::FolRiskStreams)] = profile;
@@ -105,6 +106,7 @@ void fol_account_guard_regression(CgateSessionConfig config, const test::fake::C
                                           "[dbscheme:OTHER]\ntable=spectra_environment\n";
         test::write_text_file(schemes / "forts_scheme.ini", scheme);
         auto profile_config = config;
+        profile_config.require_t1_binding = state.starts_with("t1-");
         if (state == "low-balance")
             profile_config.full_order_log_min_free_kopecks = 200'000;
         const auto previous_environment_opens = fake.opens(f::kFolRiskEnvironment);
@@ -138,7 +140,10 @@ void fol_account_guard_regression(CgateSessionConfig config, const test::fake::C
         const auto move_result = session.post_command(move, 402);
         const auto del_result = session.post_command(del, 403);
         const auto bulk_result = session.post_command(bulk, 404);
-        require(add_result.post_invoked == (state == "ready") && move_result.post_invoked == (state == "ready"),
+        if (profile_config.require_t1_binding)
+            require(session.t1_binding_ready() == (state == "t1-environment"), "T1 binding was not explicit");
+        const bool admitted = state == "ready" || state == "t1-environment";
+        require(add_result.post_invoked == admitted && move_result.post_invoked == admitted,
                 "only complete matching login/environment and account risk permit Add/Move: " + std::string(state) +
                     " " + add_result.validation_error.message + " " + move_result.validation_error.message);
         if (!environment_in_scheme)

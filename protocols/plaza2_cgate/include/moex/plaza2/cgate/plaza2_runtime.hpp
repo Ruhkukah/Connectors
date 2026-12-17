@@ -400,7 +400,8 @@ class Plaza2Publisher {
     [[nodiscard]] Plaza2Error prewarm_by_message_name(std::string_view message_name);
     [[nodiscard]] Plaza2PublisherMessageResult
     post_by_message_name(std::string_view message_name, std::span<const std::byte> payload, std::uint32_t user_id,
-                         bool need_reply, bool measure_timing = false, bool measure_stages = false);
+                         bool need_reply, bool measure_timing = false, bool measure_stages = false,
+                         std::int64_t until_utc_ms = 0);
     [[nodiscard]] Plaza2PublisherCallCounts call_counts() const noexcept {
         return call_counts_;
     }

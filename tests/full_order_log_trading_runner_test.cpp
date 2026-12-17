@@ -309,7 +309,56 @@ int main(int argc, char** argv) {
         ::setenv("MOEX_FOL_RUNNER_LOGIN", "fol-offline-owner", 1);
         if (argc == 4) {
             const std::string_view test_case = argv[3];
-            if (test_case == "dtc-worker")
+            if (test_case == "single") {
+                const fs::path log{"single.ndjson"};
+                auto args = arguments(executable, fixture, log, "fol_single");
+                auto cutoff = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count() +
+                              120000;
+                args.insert(args.end(), {"--cancel-policy", "single", "--state", "single.state", "--sole-instance",
+                                         "--fol-entry-until-ms", std::to_string(cutoff), "--fol-start-by-ms",
+                                         std::to_string(cutoff - 10000)});
+                Process owner(args, "single-guard");
+                const auto status = wait_status(owner, log, [](const auto& v) {
+                    return v.find("\"order_entry_ready\":true") != std::string::npos;
+                });
+                test::require(status.find("\"market_data_source\":\"full_order_log\"") != std::string::npos &&
+                                  status.find("FORTS_AGGR") == std::string::npos &&
+                                  status.find("\"kill_switch\":true") != std::string::npos &&
+                                  status.find("\"cancel_policy\":\"single\"") != std::string::npos,
+                              "timed FOL must be independent and killed at startup");
+                auto send = [&](std::string line, std::int64_t deadline = 0) {
+                    return host::send_command(log.string() + ".sock", line, deadline).find("\"ok\":true") !=
+                           std::string::npos;
+                };
+                test::require(send("kill off"), "release refused");
+                test::require(!send("place noDeadline 1001 buy 1 102500 day") &&
+                                  !send("until-ms 1 place expired 1001 buy 1 102500 day"),
+                              "untimed or expired order accepted");
+                bool expired = false;
+                try {
+                    (void)send("place stale 1001 buy 1 102500 day", 1);
+                } catch (const std::runtime_error&) {
+                    expired = true;
+                }
+                test::require(expired, "expired socket write");
+                test::require(send("place safe 1001 buy 1 102500 day", cutoff), "timed FOL Add refused");
+                wait_status(owner, log,
+                            [](const auto& v) { return v.find("\"state\":\"Working\"") != std::string::npos; });
+                test::require(send("move safe 1 102000", cutoff), "timed FOL Move refused");
+                wait_status(owner, log,
+                            [](const auto& v) { return v.find("\"order_id\":20004") != std::string::npos; });
+                test::require(send("cancel safe"), "single cancel refused");
+                wait_status(owner, log,
+                            [](const auto& v) { return v.find("\"state\":\"Cancelled\"") != std::string::npos; });
+                owner.terminate();
+                test::require(owner.wait() == 0 && !fs::exists("single.state.single-active"),
+                              "clean FOL TERM required");
+                const auto posts = contents(fixture.config_dir / "fol-native-posts.log");
+                for (auto op : {"AddOrder wire_valid=1", "MoveOrder wire_valid=1", "DelOrder wire_valid=1"})
+                    test::require(occurrences(posts, op) == 1, "one post per valid FOL command");
+            } else if (test_case == "dtc-worker")
                 test_fol_dtc_worker(executable, fixture);
             else if (test_case == "outages")
                 test_fol_outages(executable, fixture);
@@ -455,8 +504,7 @@ int main(int argc, char** argv) {
             wait_status(first, log, [](const auto& status) {
                 return status.find("\"reconstructing\":false") != std::string::npos;
             });
-            struct stat before {
-            }, after{};
+            struct stat before{}, after{};
             test::require(::lstat(socket.c_str(), &before) == 0, "owned socket missing before offline crash");
             {
                 Process duplicate(request, "crash-duplicate");

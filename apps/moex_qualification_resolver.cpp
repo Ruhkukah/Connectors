@@ -39,7 +39,7 @@ struct Target {
 
 static std::optional<std::array<Target, 2>> resolve(const ps::Plaza2PrivateStateProjector& data, std::int32_t session,
                                                     std::uint64_t life) {
-    constexpr std::array<std::string_view, 2> symbols{"ALRS-12.26", "CNY-12.26"};
+    constexpr std::array<std::string_view, 2> symbols{"ALRS-3.27", "CNY-3.27"};
     std::array<Target, 2> result{};
     for (std::size_t index = 0; index < symbols.size(); ++index) {
         const ps::InstrumentSnapshot* found = nullptr;
@@ -116,7 +116,7 @@ static void diagnose(const pt::CgateSession& session) {
               << ",\"source_available\":" << source.has_value() << ",\"source_present\":" << (source && source->present)
               << ",\"source_matches_ref_life\":" << (source && life && source->lifenum == *life) << "},\"targets\":[";
     comma = false;
-    for (const std::string_view symbol : {"ALRS-12.26", "CNY-12.26"}) {
+    for (const std::string_view symbol : {"ALRS-3.27", "CNY-3.27"}) {
         std::size_t count{}, future{}, member{}, session_match{}, eligible{}, definition_available{},
             definition_present{}, definition_epoch{}, terms_available{}, terms_present{}, terms_epoch{},
             reference_positive{}, grid_positive{}, bounds_valid{}, status{}, status_bound{};

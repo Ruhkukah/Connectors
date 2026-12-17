@@ -851,6 +851,11 @@ struct CgateSession::Impl {
         auxiliary.clear();
         const auto add = [&](std::string_view name, std::string_view url, bool match, std::vector<Table> tables,
                              std::string account = {}) {
+            // Limit the dedicated T1 run to identity and account proof plus clearing evidence.
+            if (config.require_t1_binding && name != "spectra_environment" && name != "cod" && name != "part_balance" &&
+                !(name == "clearing" && config.allow_orders) &&
+                !(name == "prohibitions" && config.full_order_log_check_prohibitions))
+                return;
             auxiliary.push_back(std::unique_ptr<Auxiliary>(new Auxiliary{
                 name, url, match, {std::move(tables), std::move(account), config.market_data_isin_ids, [this] {
                                        return now();
@@ -894,7 +899,13 @@ struct CgateSession::Impl {
                 R"({"source":"spectra_environment","error":"client REFDATA scheme does not advertise the table"})");
         if (!config.full_order_log_login.empty())
             add("cod", "p2repl://FORTS_REFDATA_REPL;tables=user", false,
-                {{"user", {{"login", "c20"}, {"sma_flags", "i4"}, {"start_date", "t"}, {"end_date", "t"}}, "login"}},
+                {{"user",
+                  {{"login", "c20"},
+                   {"client_code", "c7"},
+                   {"sma_flags", "i4"},
+                   {"start_date", "t"},
+                   {"end_date", "t"}},
+                  "login"}},
                 config.full_order_log_login);
         if (!config.full_order_log_login.empty())
             add("transaction_fees", "p2repl://FORTS_TNPENALTY_REPL;tables=fee_tn,fee_all", false,
@@ -1322,12 +1333,31 @@ struct CgateSession::Impl {
                              current.venue_fields_json();
         log("full_order_log_environment_authority", fields + '}');
     }
+    bool t1_binding_ready() const noexcept {
+        // Both views are generation-bound. The USER projector filters the configured
+        // login, PART filters the complete broker+client code. Never publish either.
+        const auto environment = environment_authority();
+        if (environment.name != "venue_row" || environment.environment_id != 7 ||
+            config.runtime.environment != cg::Plaza2Environment::Test || config.full_order_log_account.size() != 7 ||
+            cod_state() != "disabled")
+            return false;
+        const auto* user = auxiliary_source("cod");
+        const auto* part = auxiliary_source("part_balance");
+        if (!user || !part || !auxiliary_current(part) || user->data.rows().size() != 1 ||
+            part->data.rows().size() != 1 || !balance())
+            return false;
+        const auto& row = user->data.rows().begin()->second;
+        return row.revision > 0 && part->data.rows().begin()->second.revision > 0 &&
+               value(row, "client_code") == config.full_order_log_account;
+    }
     std::string_view account_risk_refusal() const noexcept {
         return account_risk_refusal(environment_authority().refusal);
     }
     std::string_view account_risk_refusal(std::string_view environment_refusal) const noexcept {
         if (!environment_refusal.empty())
             return environment_refusal;
+        if (config.require_t1_binding && !t1_binding_ready())
+            return "T1 ORDLOG login, client or PART not proven";
         if (config.full_order_log_min_free_kopecks) {
             const auto amount = balance();
             if (!amount)
@@ -1355,6 +1385,8 @@ struct CgateSession::Impl {
                           ",\"account_risk_refusal\":" + (risk_refusal.empty() ? "null" : json_quote(risk_refusal)) +
                           ",\"environment_authority\":" + json_quote(environment.name) +
                           environment.venue_fields_json();
+        if (config.require_t1_binding)
+            out += std::string(",\"t1_binding_ready\":") + (t1_binding_ready() ? "true" : "false");
         if (config.full_order_log_partitioned)
             out += std::string(",\"matching_current\":") + (matching_current && refdata_current() ? "true" : "false");
         if (config.full_order_log_advisory && !auxiliary_source("spectra_environment"))
@@ -2169,6 +2201,9 @@ std::optional<CgateFullOrderLogBalance> CgateSession::full_order_log_balance() c
 std::uint64_t CgateSession::market_data_metadata_revision() const noexcept {
     return impl_->projection.metadata_revision();
 }
+bool CgateSession::t1_binding_ready() const noexcept {
+    return impl_->t1_binding_ready();
+}
 bool CgateSession::full_order_log_entry_ready(std::int64_t isin_id) const noexcept {
     if (impl_->config.full_order_log_cancel_only)
         return false;
@@ -2342,13 +2377,15 @@ cg::Plaza2PublisherMessageResult CgateSession::post_command(const Plaza2TradeEnc
         out.validation_error = invalid("user_id already reserved by a command");
         return out;
     }
-    auto result = post_validated(command.command_name, command.payload, user_id, true, admission_started);
+    auto result =
+        post_validated(command.command_name, command.payload, user_id, true, admission_started, command.until_utc_ms);
     result.session_instrument_proof_ns = out.session_instrument_proof_ns;
     return result;
 }
 cg::Plaza2PublisherMessageResult CgateSession::post_validated(std::string_view name, std::span<const std::byte> payload,
                                                               std::uint32_t user_id, bool need_reply,
-                                                              std::uint64_t admission_started) {
+                                                              std::uint64_t admission_started,
+                                                              std::int64_t until_utc_ms) {
     cg::Plaza2PublisherMessageResult out;
     if (impl_->config.publisher_rate_owner == PublisherRateOwner::Session && !impl_->rate.admit(impl_->now_ms())) {
         impl_->log("throttle", "{\"user_id\":" + std::to_string(user_id) + "}");
@@ -2364,7 +2401,7 @@ cg::Plaza2PublisherMessageResult CgateSession::post_validated(std::string_view n
     const auto admission_ns = admission_started ? ns(std::chrono::steady_clock::now()) - admission_started : 0;
     out = impl_->publisher.post_by_message_name(
         name, payload, user_id, need_reply, impl_->config.collect_post_metrics || impl_->config.collect_poll_metrics,
-        impl_->config.collect_poll_metrics);
+        impl_->config.collect_poll_metrics, until_utc_ms);
     out.session_admission_ns = admission_ns;
     if (out.certainty == cg::Plaza2SubmissionCertainty::DefinitelyNotSent)
         impl_->replies.pending.erase(user_id);

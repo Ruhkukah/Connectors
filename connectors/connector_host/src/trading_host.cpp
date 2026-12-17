@@ -352,7 +352,9 @@ void validate_trading_host_config(const TradingHostConfig& config) {
 }
 CgateTradingHost::CgateTradingHost(TradingHostConfig config)
     : config_(checked_config(std::move(config))), owner_(std::this_thread::get_id()),
-      journal_(config_.journal_path, identity_path(config_), 8 * 1024 * 1024, config_.async_dtc_persistence),
+      journal_(config_.journal_path, identity_path(config_), EventJournal::default_queue_bytes,
+               config_.async_dtc_persistence,
+               config_.session.allow_orders && config_.orders.cancel_policy == CancelPolicy::SinglePost),
       session_(session_config()) {
     auto orders = config_.orders;
     orders.measure_add_path = config_.measure_timings;
@@ -827,6 +829,12 @@ cg::Plaza2Error CgateTradingHost::start() {
         "startup",
         "{\"product\":\"MoexConnector\",\"version\":\"1.0.0\",\"instance_id\":" + json_string(session.publisher_name) +
             ",\"source_git_sha\":" + json_string(config_.source_git_sha) +
+            ",\"cancel_policy\":" + json_string(cancel_policy_name(config_.orders.cancel_policy)) +
+            (config_.orders.cancel_policy == CancelPolicy::SinglePost
+                 ? ",\"reply_timeout_ms\":" + std::to_string(config_.orders.reply_timeout.count()) +
+                       ",\"fol_revision\":\"fixed9\",\"entry_cutoff_ms\":" +
+                       std::to_string(config_.orders.entry_cutoff_ms)
+                 : "") +
             ",\"binary_sha256\":" + json_string(config_.binary_sha256) + ",\"router\":" + json_string(router) +
             ",\"ext_id_begin\":" + std::to_string(config_.orders.ext_id_begin) +
             ",\"ext_id_end\":" + std::to_string(config_.orders.ext_id_end) + ",\"login_from\":\"[REDACTED]\"" +
@@ -877,6 +885,13 @@ cg::Plaza2Error CgateTradingHost::poll() {
         } else if (stream.stream_name == "FORTS_USERORDERBOOK_REPL")
             user_book_online = stream.online && stream.snapshot_complete;
     const auto changes = session_.take_private_row_changes();
+    if (orders_->cancel_policy() == CancelPolicy::SinglePost) {
+        const auto life = data.stream_lifenum(gen::StreamCode::kFortsTradeRepl);
+        if (!trade_online || !user_book_online || changes.resync_required || changes.regular_trade_history_truncated ||
+            changes.regular_trade_history_reloaded || (cancel_trade_life_ && life != cancel_trade_life_))
+            orders_->cancel_history_gap();
+        cancel_trade_life_ = life;
+    }
     reconcile_reload_ |= changes.regular_trade_history_reloaded;
     dtc_fill_history_gap_ |= dtc_snapshot_generation_ != 0 && changes.regular_trade_history_truncated;
     if (changes.regular_trade_history_truncated)
@@ -940,7 +955,8 @@ cg::Plaza2Error CgateTradingHost::poll() {
     // Deliver every commit sequence; an empty/unrelated commit alone is not
     // scoped post-186 evidence and must not release cancellation fallbacks.
     // Apply their rows first so individual fallbacks see only surviving orders.
-    orders_->observe_trade_commit(trade_commit_sequence);
+    if (!rebuilding_ || orders_->cancel_policy() != CancelPolicy::SinglePost)
+        orders_->observe_trade_commit(trade_commit_sequence);
     if (!rebuilding_)
         orders_->prove_absence(server_time, trade_online);
     // ID blocks are already durable. Ordinary I/O is writer-owned; this only
@@ -1036,9 +1052,14 @@ cg::Plaza2Error CgateTradingHost::stop() {
                               ",\"working_orders\":" + (has_working_orders() ? "true" : "false") + "}");
     // Storage failures must never leave gateway handles open. Close first,
     // then attempt to flush the shutdown and close records together.
+    const bool release_marker = config_.session.allow_orders && orders_->cancel_policy() == CancelPolicy::SinglePost &&
+                                orders_->restart_safe() && shutdown_scopes_.empty() && cancellation_snapshot_ready() &&
+                                !journal_failed_ && log_error_.empty();
     const auto session_error = session_.stop();
     try {
         journal_.flush();
+        if (release_marker && !session_error && !journal_failed_ && log_error_.empty())
+            journal_.complete_single_writer();
     } catch (const std::exception& error) {
         storage_failure(error.what());
     }
@@ -1080,7 +1101,8 @@ std::string CgateTradingHost::cancel(std::string_view key) {
         dispatch_commands();
     return error;
 }
-std::string CgateTradingHost::move(std::string_view key, std::string price, std::int32_t quantity, bool dtc_origin) {
+std::string CgateTradingHost::move(std::string_view key, std::string price, std::int32_t quantity, bool dtc_origin,
+                                   std::int64_t until_utc_ms) {
     assert_owner();
     if (config_.session.full_order_log_cancel_only)
         return "FullOrderLog cancel-only recovery refuses Move";
@@ -1091,7 +1113,7 @@ std::string CgateTradingHost::move(std::string_view key, std::string price, std:
         return "FullOrderLog Move requires a live stream and valid committed two-sided current-session book";
     if (order != orders_->orders().end() && !order_entry_ready(session_, order->second.request.isin_id))
         return "Move requires continuous trading; opening-auction Move is prohibited";
-    auto error = orders_->move(key, std::move(price), quantity, dtc_origin);
+    auto error = orders_->move(key, std::move(price), quantity, dtc_origin, until_utc_ms);
     if (error.empty())
         dispatch_commands();
     return error;
@@ -1234,14 +1256,19 @@ void CgateTradingHost::service_shutdown_cancellations() {
         }
         const auto line = "cancel-all " + std::to_string(isin);
         record_operator_input(line, "signal");
-        if (const auto error = cancel_all(isin); !error.empty())
+        if (orders_->cancel_policy() == CancelPolicy::SinglePost && orders_->cancellations_pending(isin)) {
+            if (const auto error = orders_->shutdown_cancel(isin); !error.empty())
+                record_local_refusal(line, error, "signal");
+            dispatch_commands();
+        } else if (const auto error = cancel_all(isin); !error.empty())
             record_local_refusal(line, error, "signal");
     }
 }
 bool CgateTradingHost::shutdown_reconciliation_pending() const {
     assert_owner();
     return shutdown_cancellation_requested_ &&
-           (!shutdown_scopes_.empty() || !cancellation_snapshot_ready() || orders_->uncredited_executions_pending());
+           (!shutdown_scopes_.empty() || !cancellation_snapshot_ready() || orders_->uncredited_executions_pending() ||
+            (orders_->cancel_policy() == CancelPolicy::SinglePost && !orders_->restart_safe()));
 }
 void CgateTradingHost::dispatch_commands() {
     const auto now = config_.session.recovery_now ? config_.session.recovery_now() : OrderManager::Clock::now();
@@ -1367,9 +1394,13 @@ std::string CgateTradingHost::status() const {
                          ",\"cancel_only\":" + boolean(!log_error_.empty()) + ",\"operator_action_required\":" +
                          boolean(orders_->operator_action_required() || !dtc_cancel_alert_.empty() ||
                                  dtc_identity_failed_ || dtc_identity_quarantined_ != 0) +
+                         ",\"kill_switch\":" + boolean(orders_->kill_switch()) +
+                         ",\"entry_cutoff_ms\":" + std::to_string(config_.orders.entry_cutoff_ms) +
+                         ",\"cancel_incident\":" + boolean(orders_->cancel_incident()) +
                          ",\"transport\":" + transport_fields(session_, config_.session) +
                          ",\"configuration\":{\"allow_orders\":" + boolean(config_.session.allow_orders) +
                          ",\"sole_instance\":" + boolean(config_.orders.sole_instance) +
+                         ",\"cancel_policy\":" + json_string(cancel_policy_name(config_.orders.cancel_policy)) +
                          ",\"login_configured\":" + boolean(!config_.orders.login_from.empty()) +
                          ",\"ext_id_begin\":" + std::to_string(config_.orders.ext_id_begin) +
                          ",\"ext_id_end\":" + std::to_string(config_.orders.ext_id_end) +
@@ -1407,9 +1438,21 @@ std::string CgateTradingHost::status() const {
                         ",\"trades_rev\":" + std::to_string(pos->last_trades_rev) +
                         ",\"trades_lifenum\":" + std::to_string(pos->last_trades_lifenum) +
                         ",\"server_time\":" + std::to_string(pos->last_server_time) + "}";
+    const auto unresolved_json = [&](std::int32_t isin) {
+        std::string list = "[";
+        for (const auto& item : orders_->unresolved_cancels(isin)) {
+            if (list.size() > 1)
+                list += ',';
+            list += "{\"intent_id\":" + std::to_string(item.intent_id) +
+                    ",\"client_order_id\":" + json_string(item.client_order_id) +
+                    ",\"target_order_id\":" + std::to_string(item.target_order_id) + ",\"bulk\":" + boolean(item.bulk) +
+                    ",\"reason\":" + json_string(item.reason) +
+                    ",\"since_utc\":" + std::to_string(item.since_utc_seconds) + "}";
+        }
+        return list + "]";
+    };
     result += ",\"instruments\":[";
     bool first = true;
-    const auto aggr = session_.aggr_status();
     for (const auto isin : config_.isin_ids) {
         if (!first)
             result += ',';
@@ -1425,8 +1468,6 @@ std::string CgateTradingHost::status() const {
                                 ",\"lot_volume_scale\":" + std::to_string(cg::kPlaza2LotVolumeScale);
         }
         const auto fills = orders_->pending_fill_reservations(isin);
-        const auto book = session_.aggr20_projector().snapshot_for_isin(isin);
-        const bool book_valid = aggr.valid && book && instrument && instrument->current_session_member;
         result +=
             "{\"isin_id\":" + std::to_string(isin) +
             ",\"symbol\":" + (instrument ? json_string(instrument->isin) : "null") + ",\"order_entry_ready\":" +
@@ -1445,7 +1486,10 @@ std::string CgateTradingHost::status() const {
             ",\"buy_overflow\":" + boolean(fills.buy_overflow) + ",\"sell_overflow\":" + boolean(fills.sell_overflow) +
             ",\"proof_valid\":" + boolean(fills.proof_valid) +
             ",\"cached_proof_dirty\":" + boolean(fills.cached_proof_dirty) + ",\"cached_position_proof\":" +
-            (fills.cached_position_proof ? proof_fields(*fills.cached_position_proof) : "null") + "},\"book\":{";
+            (fills.cached_position_proof ? proof_fields(*fills.cached_position_proof) : "null") +
+            "},\"cancel_frozen\":" + boolean(orders_->cancel_frozen(isin)) +
+            ",\"cancellations_pending\":" + boolean(orders_->cancellations_pending(isin)) +
+            ",\"unresolved_cancels\":" + unresolved_json(isin) + ",\"book\":{";
         if (!config_.session.full_order_log_stream.settings.empty()) {
             const auto authority = full_order_log_authority(config_.session, isin);
             const bool ready = session_.full_order_log_entry_ready(isin);
@@ -1467,6 +1511,9 @@ std::string CgateTradingHost::status() const {
                                          .count()) +
                       ",\"exchange_moment_ns\":" + std::to_string(authority.exchange_moment_ns);
         } else {
+            const auto book = session_.aggr20_projector().snapshot_for_isin(isin);
+            const bool book_valid =
+                session_.aggr_status().valid && book && instrument && instrument->current_session_member;
             result += "\"valid\":" + std::string(boolean(book_valid)) +
                       ",\"stream_last_callback_utc_ns\":" + std::to_string(last_aggr_receipt_utc_ns_) +
                       ",\"best_bid\":" + (book_valid ? level_fields(book->top_bid) : "null") +

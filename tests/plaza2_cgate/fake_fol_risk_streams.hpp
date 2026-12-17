@@ -25,6 +25,7 @@ bool configure_fol_risk_stream(FakeListener& listener) {
                            {"money_amount", "d26.2", 15}};
     constexpr Field prohibition[]{{"client_code", "c7", 8}, {"type", "i4", 4}};
     constexpr Field user[]{{"login", "c20", 21},
+                           {"client_code", "c7", 8},
                            {"sma_flags", "i4", 4},
                            {"start_date", "t", sizeof(CgTime)},
                            {"end_date", "t", sizeof(CgTime)}};
@@ -130,6 +131,7 @@ std::uint32_t emit_fol_risk_snapshot(FakeListener& listener) {
     } else {
         two = profile == "two-logins";
         text("login", profile == "other-login" ? "other-login" : "risk-login");
+        text("client_code", profile == "t1-environment-mismatch" ? "CLIENT2" : "CLIENT1");
         number("sma_flags", std::int32_t{profile == "cod-enabled" ? 3 : 2});
         if (profile != "null-start")
             number("start_date", CgTime{.year = 2000, .month = 1, .day = 1});

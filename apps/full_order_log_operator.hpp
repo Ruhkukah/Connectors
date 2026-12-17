@@ -174,6 +174,10 @@ inline int full_order_log_operator(int argc, char** argv,
             return;
         }
         if (!offline) {
+            if (config.orders.cancel_policy != CancelPolicy::SinglePost || !config.orders.entry_cutoff_ms ||
+                session.full_order_log_legacy_configuration_authority || dtc_port)
+                throw std::invalid_argument("T1 FOL order entry requires single-post, deadlines and venue evidence");
+            session.require_t1_binding = true;
             session.full_order_log_advisory = true;
             session.full_order_log_login = config.orders.login_from;
             session.full_order_log_account = config.orders.broker_code + config.orders.client_code;

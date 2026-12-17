@@ -36,7 +36,7 @@ class CgateTradingHost {
     [[nodiscard]] std::string place(OrderRequest request, std::int64_t socket_receipt_steady_ns = 0);
     [[nodiscard]] std::string cancel(std::string_view client_order_id);
     [[nodiscard]] std::string move(std::string_view client_order_id, std::string price, std::int32_t quantity,
-                                   bool dtc_origin = false);
+                                   bool dtc_origin = false, std::int64_t until_utc_ms = 0);
     [[nodiscard]] DtcAddPreparation prepare_dtc_add(OrderRequest request);
     [[nodiscard]] std::string finish_dtc_add(std::int32_t ext_id, bool persisted);
     void fence_dtc_entry();
@@ -101,6 +101,7 @@ class CgateTradingHost {
     bool dtc_fill_history_gap_{}, dtc_continuous_{};
     std::uint64_t dtc_phase_generation_{};
     std::uint64_t dtc_snapshot_generation_{};
+    std::optional<std::uint64_t> cancel_trade_life_;
     bool shutdown_cancellation_requested_{};
     std::vector<std::int32_t> shutdown_scopes_;
     bool reconcile_reload_{};

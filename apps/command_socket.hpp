@@ -88,7 +88,7 @@ inline void nonblocking(int fd) {
 }
 inline bool owned_peer(int fd, uid_t owner = ::geteuid()) {
 #if defined(__linux__)
-    struct ucred credentials {};
+    struct ucred credentials{};
     socklen_t size = sizeof(credentials);
     return ::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &size) == 0 && size == sizeof(credentials) &&
            credentials.uid == owner;
@@ -99,7 +99,7 @@ inline bool owned_peer(int fd, uid_t owner = ::geteuid()) {
 #endif
 }
 inline void remove_stale(const std::filesystem::path& path, const sockaddr_un& address, bool identity_lock_held) {
-    struct stat original {};
+    struct stat original{};
     if (::lstat(path.c_str(), &original) < 0) {
         if (errno == ENOENT)
             return;
@@ -116,7 +116,7 @@ inline void remove_stale(const std::filesystem::path& path, const sockaddr_un& a
     nonblocking(probe);
     if (::connect(probe, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 || errno != ECONNREFUSED)
         throw std::runtime_error("existing command socket is active or cannot be verified stale");
-    struct stat current {};
+    struct stat current{};
     if (::lstat(path.c_str(), &current) < 0 || !S_ISSOCK(current.st_mode) || current.st_uid != ::geteuid() ||
         current.st_dev != original.st_dev || current.st_ino != original.st_ino || ::unlink(path.c_str()) < 0)
         throw std::runtime_error("stale command socket changed before cleanup");
@@ -274,7 +274,7 @@ class CommandSocket {
 
   private:
     void unlink_endpoint() {
-        struct stat current {};
+        struct stat current{};
         if (::lstat(path_.c_str(), &current) == 0 && S_ISSOCK(current.st_mode) && current.st_uid == ::geteuid() &&
             current.st_dev == identity_.st_dev && current.st_ino == identity_.st_ino)
             ::unlink(path_.c_str());
@@ -290,15 +290,21 @@ class CommandSocket {
     }
     std::filesystem::path path_;
     int fd_{-1}, client_{-1};
-    struct stat identity_ {};
+    struct stat identity_{};
     std::chrono::steady_clock::time_point deadline_{};
     std::string input_, response_;
     std::size_t sent_{};
     std::int64_t received_steady_ns_{};
 };
 
-inline std::string send_command(const std::filesystem::path& path, std::string command) {
+inline std::string send_command(const std::filesystem::path& path, std::string command, std::int64_t until_ms = 0) {
     using namespace command_socket_detail;
+    if (until_ms &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                .count() >= until_ms)
+        throw std::runtime_error("command deadline reached before socket connect");
+    if (until_ms)
+        command = "until-ms " + std::to_string(until_ms) + " " + command;
     if (command.empty() || command.size() > max_command || command.find('\n') != std::string::npos)
         throw std::invalid_argument("one command of at most 65536 bytes required");
     const auto endpoint = address(path);
@@ -331,6 +337,10 @@ inline std::string send_command(const std::filesystem::path& path, std::string c
             write_failed = true;
             break;
         }
+        if (until_ms &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                    .count() >= until_ms)
+            throw std::runtime_error("command deadline reached before socket write");
         const auto count = ::send(fd, command.data() + sent, command.size() - sent, 0);
         if (count > 0)
             sent += static_cast<std::size_t>(count);

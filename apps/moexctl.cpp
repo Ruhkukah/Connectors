@@ -89,6 +89,11 @@ std::string command(moex::connector_host::CgateTradingHost& host, ShutdownReques
     std::string verb, key, price, side, type, error;
     try {
         input >> verb;
+        std::int64_t until_ms{};
+        if (verb == "until-ms") {
+            if (!(input >> until_ms >> verb) || until_ms <= 0 || (verb != "place" && verb != "move"))
+                return refusal(host, line, "invalid command deadline", channel);
+        }
         if (verb.empty())
             return refusal(host, line, "empty command", channel);
         if (verb == "quit") {
@@ -111,6 +116,7 @@ std::string command(moex::connector_host::CgateTradingHost& host, ShutdownReques
             return host.status();
         if (verb == "place") {
             OrderRequest request;
+            request.until_utc_ms = until_ms;
             if (!(input >> request.client_order_id >> request.isin_id >> side >> request.quantity >> request.price))
                 error = "usage: place ID ISIN buy|sell QUANTITY PRICE [day|ioc]";
             else if (side != "buy" && side != "sell")
@@ -138,7 +144,7 @@ std::string command(moex::connector_host::CgateTradingHost& host, ShutdownReques
             if (!(input >> key >> quantity >> price))
                 error = "usage: move ID QUANTITY PRICE";
             else
-                error = host.move(key, price, quantity);
+                error = host.move(key, price, quantity, false, until_ms);
         } else if (verb == "cancel-all") {
             std::int32_t isin{};
             if (!(input >> isin))
@@ -184,6 +190,9 @@ int moex::connector_host::operator_program(int argc, char** argv, const Operator
         bool measure_timings{};
         bool measure_command_latency{};
         std::uint32_t reply_timeout{60000};
+        auto cancel_policy = moex::connector_host::CancelPolicy::RetryUncertain;
+        bool cancel_policy_seen{};
+        std::int64_t command_deadline{}, entry_cutoff{}, start_by{};
         std::optional<std::int64_t> clock_offset;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
@@ -204,11 +213,18 @@ int moex::connector_host::operator_program(int argc, char** argv, const Operator
             if (arg == "--log" || arg == "--state" || arg == "--command-socket" || arg == "--max-quantity" ||
                 arg == "--max-notional" || arg == "--max-position" || arg == "--max-open-orders" ||
                 arg == "--reply-timeout-ms" || arg == "--clock-offset-us" || arg == "--login-env" ||
-                arg == "--ext-id-range") {
+                arg == "--ext-id-range" || arg == "--cancel-policy" || arg == "--command-until-ms" ||
+                arg == "--fol-entry-until-ms" || arg == "--fol-start-by-ms") {
                 if (++i == argc)
                     throw std::invalid_argument("missing option value");
                 const std::string_view value(argv[i]);
-                if (arg == "--log")
+                if (arg == "--command-until-ms" || arg == "--fol-entry-until-ms" || arg == "--fol-start-by-ms") {
+                    auto& option = arg == "--command-until-ms"
+                                       ? command_deadline
+                                       : (arg == "--fol-entry-until-ms" ? entry_cutoff : start_by);
+                    if (option || (option = integer<std::int64_t>(value)) <= 0)
+                        throw std::invalid_argument("invalid or duplicate deadline");
+                } else if (arg == "--log")
                     log_path = value;
                 else if (arg == "--state")
                     state_path = value;
@@ -233,7 +249,17 @@ int moex::connector_host::operator_program(int argc, char** argv, const Operator
                     risk.open_orders_configured = true;
                 } else if (arg == "--reply-timeout-ms")
                     reply_timeout = integer<std::uint32_t>(value);
-                else if (arg == "--clock-offset-us")
+                else if (arg == "--cancel-policy") {
+                    if (cancel_policy_seen)
+                        throw std::invalid_argument("duplicate --cancel-policy");
+                    cancel_policy_seen = true;
+                    if (value == "retry")
+                        cancel_policy = moex::connector_host::CancelPolicy::RetryUncertain;
+                    else if (value == "single")
+                        cancel_policy = moex::connector_host::CancelPolicy::SinglePost;
+                    else
+                        throw std::invalid_argument("cancel-policy must be retry or single");
+                } else if (arg == "--clock-offset-us")
                     clock_offset = integer<std::int64_t>(value);
                 else {
                     const auto equal = value.find('=');
@@ -270,7 +296,9 @@ int moex::connector_host::operator_program(int argc, char** argv, const Operator
                 throw std::invalid_argument("--environment-authority=configuration requires the live TEST FOL writer");
             if (hooks.verify_command_endpoint)
                 hooks.verify_command_endpoint(socket_path);
-            const auto response = send_command(socket_path, std::string(arguments[2]));
+            if (entry_cutoff || start_by)
+                throw std::invalid_argument("writer deadlines on command client");
+            const auto response = send_command(socket_path, std::string(arguments[2]), command_deadline);
             std::cout << response << '\n' << std::flush;
             return response.find("\"ok\":false") == std::string::npos ? 0 : 2;
         }
@@ -282,7 +310,7 @@ int moex::connector_host::operator_program(int argc, char** argv, const Operator
                    "--max-notional ISIN=QUOTE_CAP "
                    "--max-position ISIN=CONTRACTS --max-open-orders N "
                    "--reply-timeout-ms N --clock-offset-us N --command-socket PATH --sole-instance --measure-timings "
-                   "--measure-command-latency\n"
+                   "--measure-command-latency --cancel-policy retry|single\n"
                 << "required with --allow-orders: --max-commands-per-second N "
                    "--login-env NAME --ext-id-range MIN:MAX "
                    "(deployment-assigned, nonoverlapping)\n"
@@ -325,7 +353,19 @@ int moex::connector_host::operator_program(int argc, char** argv, const Operator
             config.orders.client_code = request.config.order.client_code;
             config.orders.max_commands_per_second = config.session.publisher_messages_per_second;
             config.orders.reply_timeout = std::chrono::milliseconds(reply_timeout);
+            config.orders.cancel_policy = cancel_policy;
+            if (command_deadline || (!!start_by != !!entry_cutoff) ||
+                (entry_cutoff && (!config.session.allow_orders || cancel_policy != CancelPolicy::SinglePost ||
+                                  start_by >= entry_cutoff)))
+                throw std::invalid_argument("invalid FOL writer deadlines or policy");
+            config.orders.entry_cutoff_ms = entry_cutoff;
             config.orders.risk = risk;
+            if (config.session.allow_orders && cancel_policy == moex::connector_host::CancelPolicy::SinglePost) {
+                if (state_path.empty())
+                    throw std::invalid_argument("single-post order entry requires an explicit --state path");
+                // Require a separate release after the controller verifies this writer.
+                config.orders.risk.kill_switch = true;
+            }
             config.clock_offset_us = clock_offset;
             config.journal_path = log_path;
             config.identity_state_path = state_path;
@@ -356,6 +396,10 @@ int moex::connector_host::operator_program(int argc, char** argv, const Operator
             // Host construction already acquired the exclusive journal/state locks.
             // A refused connection plus those locks proves the old same-state writer is gone.
             CommandSocket socket(socket_path, host.identity_lock_held());
+            if (start_by && std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                    .count() >= start_by)
+                throw std::invalid_argument("writer launch deadline reached");
             if (const auto error = host.start()) {
                 std::cerr << error.message << '\n';
                 return 3;

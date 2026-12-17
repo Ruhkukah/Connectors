@@ -95,6 +95,7 @@ struct CgateSessionConfig {
     bool full_order_log_partitioned{false};
     bool validate_order_message_layouts{false};
     bool full_order_log_advisory{false};
+    bool require_t1_binding{};
     // Explicit TEST writer policy for the pinned legacy REFDATA scheme.
     bool full_order_log_legacy_configuration_authority{false};
     std::string full_order_log_login, full_order_log_account;
@@ -248,6 +249,7 @@ class CgateSession final {
     [[nodiscard]] bool full_order_log_definition_layout_known() const noexcept;
     [[nodiscard]] std::uint64_t market_data_metadata_revision() const noexcept;
     [[nodiscard]] std::string full_order_log_auxiliary_status() const;
+    [[nodiscard]] bool t1_binding_ready() const noexcept;
     [[nodiscard]] std::optional<CgateFullOrderLogBalance> full_order_log_balance() const noexcept;
     // Freshness follows successful FOL stream callbacks (30s), not quiet-ISIN age.
     // Exchange timestamps may lead UTC by at most one second.
@@ -289,10 +291,9 @@ class CgateSession final {
     [[nodiscard]] const std::string& last_callback_error() const noexcept;
 
   private:
-    [[nodiscard]] plaza2::cgate::Plaza2PublisherMessageResult post_validated(std::string_view message_name,
-                                                                             std::span<const std::byte> payload,
-                                                                             std::uint32_t user_id, bool need_reply,
-                                                                             std::uint64_t admission_started = 0);
+    [[nodiscard]] plaza2::cgate::Plaza2PublisherMessageResult
+    post_validated(std::string_view message_name, std::span<const std::byte> payload, std::uint32_t user_id,
+                   bool need_reply, std::uint64_t admission_started = 0, std::int64_t until_utc_ms = 0);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

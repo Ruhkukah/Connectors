@@ -24,3 +24,5 @@ target_sources(moex_full_order_log_dtc_runner PRIVATE "${MOEX_SOURCE_ROOT}/apps/
 target_link_libraries(moex_full_order_log_dtc_runner PRIVATE moex_full_order_log_capture)
 moex_add_app(moex_fol_archive moex_fol_archive.cpp moex_full_order_log_capture)
 moex_add_app(moex_fol_backfill_collector moex_fol_backfill_collector.cpp moex_full_order_log_capture)
+
+moex_add_app(fol_flat_reader fol_flat_reader.cpp moex_connector_host)

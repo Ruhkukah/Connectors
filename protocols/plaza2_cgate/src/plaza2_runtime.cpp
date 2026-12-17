@@ -2025,7 +2025,8 @@ Plaza2Error Plaza2Publisher::prewarm_by_message_name(std::string_view message_na
 Plaza2PublisherMessageResult Plaza2Publisher::post_by_message_name(std::string_view message_name,
                                                                    std::span<const std::byte> payload,
                                                                    std::uint32_t user_id, bool need_reply,
-                                                                   bool measure_timing, bool measure_stages) {
+                                                                   bool measure_timing, bool measure_stages,
+                                                                   std::int64_t until_utc_ms) {
     const auto prepare_started =
         measure_stages ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     Plaza2PublisherMessageResult outcome;
@@ -2072,8 +2073,7 @@ Plaza2PublisherMessageResult Plaza2Publisher::post_by_message_name(std::string_v
     } else {
         std::memcpy(msg->data, payload.data(), payload.size());
         msg->user_id = user_id;
-        outcome.post_invoked = true;
-        ++call_counts_.post;
+
         if (measure_timing) {
             outcome.post_started_utc_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                               std::chrono::system_clock::now().time_since_epoch())
@@ -2091,6 +2091,16 @@ Plaza2PublisherMessageResult Plaza2Publisher::post_by_message_name(std::string_v
                     : std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
                                                                            prepare_started)
                           .count();
+        if (until_utc_ms &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                    .count() >= until_utc_ms) {
+            outcome.validation_error = {.code = Plaza2ErrorCode::InvalidConfiguration,
+                                        .message = "entry expired before cg_pub_post"};
+            outcome.free_error = translate_plaza2_result("cg_pub_msgfree", shared_->api->pub_msgfree(handle_, raw_msg));
+            return outcome;
+        }
+        outcome.post_invoked = true;
+        ++call_counts_.post;
         const auto post_result = shared_->api->pub_post(handle_, raw_msg, need_reply ? kCgPubNeedReply : 0U);
         if (measure_timing) {
             outcome.post_duration_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(

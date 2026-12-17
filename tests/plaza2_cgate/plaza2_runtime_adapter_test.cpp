@@ -149,6 +149,12 @@ int main(int argc, char** argv) {
         require(!reply_listener.open({}), "untyped reply listener open should succeed");
         const std::array<std::byte, 128> add_payload{};
         const std::array<std::byte, 28> del_payload{};
+        const auto before_post = publisher.call_counts().post;
+        const auto late = publisher.post_by_message_name("AddOrder", add_payload, 700, true, false, false, 1);
+        require(!late.post_invoked && late.validation_error && !late.free_error &&
+                    late.certainty == Plaza2SubmissionCertainty::DefinitelyNotSent &&
+                    publisher.call_counts().post == before_post,
+                "expired add must free without posting");
 
         fake.set(moex::plaza2::test::fake::Option::PubMsgnewResult, "internal");
         const auto allocation_failure = publisher.post_by_message_name("AddOrder", add_payload, 701, true);

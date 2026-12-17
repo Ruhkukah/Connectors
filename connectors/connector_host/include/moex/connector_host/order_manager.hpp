@@ -37,6 +37,7 @@ struct OrderRequest {
     std::string price, comment;
     std::int32_t quantity{};
     bool dtc_origin{}, automated{};
+    std::int64_t until_utc_ms{};
 };
 
 struct ManagedOrder {
@@ -72,6 +73,22 @@ struct RiskLimits {
     bool kill_switch{};
 };
 
+// RetryUncertain is the certified behaviour: an uncertain or refused cancel is
+// posted again. SinglePost sends each cancel intent to the wire at most once;
+// committed evidence can release the instrument freeze. An incident also
+// blocks Adds, Moves and kill release for this writer's remaining lifetime.
+// First protective cancellations remain available.
+enum class CancelPolicy { RetryUncertain, SinglePost };
+[[nodiscard]] std::string_view cancel_policy_name(CancelPolicy policy) noexcept;
+
+struct UnresolvedCancelSnapshot {
+    std::uint64_t intent_id{};
+    std::string client_order_id, reason;
+    std::int64_t target_order_id{}, since_utc_seconds{};
+    std::int32_t isin_id{};
+    bool bulk{};
+};
+
 struct OrderManagerConfig {
     std::string broker_code, client_code;
     // Explicit login and deployment-assigned inclusive range, never inferred
@@ -88,6 +105,8 @@ struct OrderManagerConfig {
     // Only definitive business rejections spend this budget.
     std::uint32_t max_cancel_attempts{3};
     std::chrono::milliseconds cancel_retry_base{1000}, cancel_retry_max{30000};
+    CancelPolicy cancel_policy{CancelPolicy::RetryUncertain};
+    std::int64_t entry_cutoff_ms{};
     RiskLimits risk;
     std::int32_t next_ext_id{1};
     std::uint32_t next_user_id{1};
@@ -147,10 +166,20 @@ class OrderManager {
     [[nodiscard]] std::string finish_dtc_add(std::int32_t ext_id, bool persisted);
     [[nodiscard]] std::string cancel(std::string_view client_order_id);
     [[nodiscard]] std::string move(std::string_view client_order_id, std::string price, std::int32_t quantity,
-                                   bool dtc_origin = false);
+                                   bool dtc_origin = false, std::int64_t until_utc_ms = 0);
     [[nodiscard]] std::string cancel_all(std::int32_t isin_id);
+    // A shutdown may protect uncovered orders, but must never renew an outstanding scope.
+    [[nodiscard]] std::string shutdown_cancel(std::int32_t isin_id);
+    void cancel_history_gap();
+    [[nodiscard]] bool cancel_incident() const noexcept {
+        return cancel_incident_;
+    }
+    [[nodiscard]] bool restart_safe() const noexcept;
     void set_kill_switch(bool enabled);
     void fence_dtc_entry(std::string_view reason = "DTC disconnected before venue dispatch");
+    [[nodiscard]] bool kill_switch() const noexcept {
+        return config_.risk.kill_switch;
+    }
     void poll(Clock::time_point now, std::int64_t utc_seconds);
     void on_reply(std::uint32_t user_id, const plaza2_trade::Plaza2TradeDecodedReply& reply, Clock::time_point now,
                   std::uint64_t trade_commit_sequence = 0);
@@ -180,6 +209,13 @@ class OrderManager {
     [[nodiscard]] const AddPathTiming* active_add_path_timing() const noexcept {
         return active_add_path_;
     }
+    [[nodiscard]] CancelPolicy cancel_policy() const noexcept {
+        return config_.cancel_policy;
+    }
+    [[nodiscard]] bool cancel_frozen(std::int32_t isin) const noexcept {
+        return cancel_frozen_.contains(isin);
+    }
+    [[nodiscard]] std::vector<UnresolvedCancelSnapshot> unresolved_cancels(std::int32_t isin = 0) const;
 
   private:
     struct Command {
@@ -192,6 +228,12 @@ class OrderManager {
         std::int64_t target_order_id{};
         std::int64_t sent_utc_seconds{};
         bool acknowledged{}, transport_retry_warned{}, wait_for_trading{}, dtc_origin{};
+        // A cancel intent keeps its ID across reposts; posted records a wire post.
+        std::uint64_t intent_id{};
+        bool posted{}, history_lost{};
+        std::uint64_t submitted_trade_sequence{};
+        std::int32_t cancel_ext_id{};
+        std::string outcome;
         std::uint32_t business_failures{}, uncertain_outcomes{};
         std::int32_t submitted_session{};
         AddPathTiming add_path;
@@ -301,6 +343,19 @@ class OrderManager {
     void complete_timeout(Command command, Clock::time_point now);
     void retry_cancel(Command command, Clock::time_point now, bool business_rejection = false);
     void replay_deferred_trades();
+    [[nodiscard]] bool single_post() const noexcept {
+        return config_.cancel_policy == CancelPolicy::SinglePost;
+    }
+    [[nodiscard]] bool covered_by_unresolved(const std::string& key, std::int32_t isin) const;
+    [[nodiscard]] bool cancel_outstanding(const std::string& key) const;
+    [[nodiscard]] bool covers(const Command& command, const ManagedOrder& order) const;
+    void confirm_cancel(const ManagedOrder& order, std::int64_t target, std::int32_t session, std::uint64_t sequence);
+    void resolve_cancel(std::uint64_t intent);
+    [[nodiscard]] bool correlate_unresolved(std::uint32_t id, const plaza2_trade::Plaza2TradeDecodedReply& reply,
+                                            std::uint64_t sequence);
+    void latch_cancel_incident();
+    void unresolve_cancel(Command command, std::string reason);
+    void resolve_unresolved_cancels();
     void emit(std::string_view kind, std::string_view fields) noexcept;
     void changed(const std::string& key);
     void remember_completed_cancel(const Command& command);
@@ -353,6 +408,20 @@ class OrderManager {
     std::unordered_map<std::uint32_t, Command> pending_;
     std::unordered_map<std::uint32_t, CompletedCancel> completed_cancels_;
     std::deque<std::uint32_t> completed_cancel_ids_;
+    struct UnresolvedCancel {
+        Command command;
+        std::int32_t isin_id{};
+        std::string reason;
+        std::int64_t since_utc_seconds{};
+        std::uint64_t after_commit_sequence{};
+    };
+    std::map<std::uint64_t, UnresolvedCancel> unresolved_cancels_;
+    std::set<std::int32_t> cancel_frozen_;
+    bool cancel_incident_{};
+    // A new local name cannot confer permission to post to the same exchange target again.
+    std::set<std::tuple<std::int32_t, std::int32_t, std::int64_t>> sent_order_cancels_;
+    std::set<std::pair<std::int32_t, std::int32_t>> sent_recovery_cancels_;
+    std::int64_t utc_now_{};
     Clock::time_point now_{};
     bool throttled_{}, logging_failed_{};
     const AddPathTiming* active_add_path_{};
