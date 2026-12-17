@@ -55,6 +55,19 @@ struct TwimeEnumMetadata {
     std::size_t encoded_size;
     const TwimeEnumValueMetadata* values;
     std::size_t value_count;
+
+    [[nodiscard]] const TwimeEnumValueMetadata* by_wire(std::int64_t value) const noexcept {
+        // Field 376 permits both space and empty. Keep the actual byte in the decoded message.
+        if (value == ' ' && name == "ComplianceIDEnum") {
+            value = 0;
+        }
+        for (std::size_t i = 0; i < value_count; ++i) {
+            if (values[i].wire_value == value) {
+                return values + i;
+            }
+        }
+        return nullptr;
+    }
 };
 
 struct TwimeSetChoiceMetadata {

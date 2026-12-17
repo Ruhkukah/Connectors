@@ -8,15 +8,6 @@ namespace moex::twime_sbe {
 
 namespace {
 
-const TwimeEnumValueMetadata* find_enum_value(const TwimeEnumMetadata& metadata, std::uint64_t wire_value) {
-    for (std::size_t index = 0; index < metadata.value_count; ++index) {
-        if (metadata.values[index].wire_value == static_cast<std::int64_t>(wire_value)) {
-            return metadata.values + index;
-        }
-    }
-    return nullptr;
-}
-
 std::string format_set(const TwimeSetMetadata& metadata, std::uint64_t mask) {
     if (mask == 0) {
         return "0";
@@ -64,7 +55,7 @@ std::string format_field(const DecodedTwimeField& field) {
         if (type.enum_metadata == nullptr) {
             return std::to_string(field.value.unsigned_value);
         }
-        const auto* value = find_enum_value(*type.enum_metadata, field.value.unsigned_value);
+        const auto* value = type.enum_metadata->by_wire(static_cast<std::int64_t>(field.value.unsigned_value));
         return value == nullptr ? std::to_string(field.value.unsigned_value) : std::string(value->name);
     }
     case TwimeFieldKind::Set:

@@ -24,6 +24,20 @@ int main() {
                                            moex::twime_sbe::TwimeDecodeError::InvalidEnumValue,
                                        "invalid enum name did not fail");
 
+        auto response = moex::twime_sbe::test::make_sample_request("OrderReplaceResponse");
+        using Error = moex::twime_sbe::TwimeDecodeError;
+        moex::twime_sbe::test::require(codec.encode_message(response, bytes) == Error::Ok, "replace response");
+        moex::twime_sbe::DecodedTwimeMessage decoded;
+        // ComplianceID is the final byte of template 7018. MOEX accepts space or empty.
+        for (auto blank : {std::byte{0x20}, std::byte{0}}) {
+            bytes.back() = blank;
+            moex::twime_sbe::test::require(codec.decode_message(bytes, decoded) == Error::Ok,
+                                           "blank ComplianceID broke a replacement acknowledgement");
+        }
+        bytes.back() = std::byte{'?'};
+        moex::twime_sbe::test::require(codec.decode_message(bytes, decoded) == Error::InvalidEnumValue,
+                                       "unknown ComplianceID accepted");
+
         auto set_request = moex::twime_sbe::test::make_sample_request("OrderMassCancelRequest");
         for (auto& field : set_request.fields) {
             if (field.name == "SecurityType") {

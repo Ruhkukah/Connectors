@@ -93,15 +93,6 @@ const TwimeEnumValueMetadata* find_enum_value_by_name(const TwimeEnumMetadata& m
     return nullptr;
 }
 
-const TwimeEnumValueMetadata* find_enum_value_by_wire(const TwimeEnumMetadata& metadata, std::int64_t wire_value) {
-    for (std::size_t index = 0; index < metadata.value_count; ++index) {
-        if (metadata.values[index].wire_value == wire_value) {
-            return metadata.values + index;
-        }
-    }
-    return nullptr;
-}
-
 std::optional<std::uint64_t> parse_set_names(const TwimeSetMetadata& metadata, std::string_view names) {
     if (names.empty()) {
         return std::uint64_t{0};
@@ -242,7 +233,7 @@ TwimeFieldValue decode_field_value(const TwimeFieldMetadata& field, std::span<co
             error = TwimeDecodeError::InvalidFieldValue;
             return {};
         }
-        if (type.enum_metadata == nullptr || find_enum_value_by_wire(*type.enum_metadata, wire_value) == nullptr) {
+        if (type.enum_metadata == nullptr || type.enum_metadata->by_wire(wire_value) == nullptr) {
             error = TwimeDecodeError::InvalidEnumValue;
             return {};
         }
@@ -395,7 +386,7 @@ TwimeDecodeError encode_field_value(const TwimeFieldMetadata& field, const Twime
             if (value.kind == TwimeValueKind::Unsigned && !std::in_range<std::int64_t>(value.unsigned_value)) {
                 return TwimeDecodeError::InvalidEnumValue;
             }
-            if (type.enum_metadata == nullptr || find_enum_value_by_wire(*type.enum_metadata, wire_value) == nullptr) {
+            if (type.enum_metadata == nullptr || type.enum_metadata->by_wire(wire_value) == nullptr) {
                 return TwimeDecodeError::InvalidEnumValue;
             }
         } else {
