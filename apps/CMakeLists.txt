@@ -26,3 +26,8 @@ moex_add_app(moex_fol_archive moex_fol_archive.cpp moex_full_order_log_capture)
 moex_add_app(moex_fol_backfill_collector moex_fol_backfill_collector.cpp moex_full_order_log_capture)
 
 moex_add_app(fol_flat_reader fol_flat_reader.cpp moex_connector_host)
+
+# Read-only FAST multicast market data; independent of CGate.
+moex_add_app(moex_fast_md_runner moex_fast_md_runner.cpp moex_fast_spectra)
+moex_add_app(moex_asts_md_runner moex_asts_md_runner.cpp moex_fast_asts)
+moex_add_app(moex_asts_replay_probe moex_asts_replay_probe.cpp moex_fast_asts)
