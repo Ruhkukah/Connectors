@@ -1,10 +1,11 @@
 #pragma once
 
-#include "plaza2_generated_metadata.hpp"
+#include "moex/plaza2/cgate/plaza2_metadata.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -33,6 +34,7 @@ enum class Plaza2ErrorCode : std::uint16_t {
     AdapterState,
     RuntimeCallFailed,
     DecodeFailed,
+    IncompatibleScheme,
     CallbackFailed,
     ProbeIncompatible,
     UnknownRuntimeResult,
@@ -51,10 +53,6 @@ enum class Plaza2ProbeIssueCode : std::uint16_t {
     UnsupportedVersion,
     MissingSymbol,
     FileHashMismatch,
-    RuntimeSchemeParseFailed,
-    ReviewedTableMissing,
-    ReviewedTableSignatureMismatch,
-    RuntimeTableUnexpected,
 };
 
 struct Plaza2Error {
@@ -80,7 +78,8 @@ struct Plaza2VersionMarkers {
     std::string target_polygon;
 };
 
-class Plaza2QualificationObserver;
+struct Plaza2ListenerEvent;
+struct Plaza2CallbackTiming;
 
 struct Plaza2Settings {
     Plaza2Environment environment{Plaza2Environment::Test};
@@ -95,8 +94,10 @@ struct Plaza2Settings {
     std::string expected_spectra_release;
     std::string expected_runtime_library_sha256;
     std::string expected_scheme_sha256;
-    // Optional qualification sink. Owner outlives Env; callbacks must not throw or call CGate.
-    Plaza2QualificationObserver* qualification_observer{nullptr};
+    std::function<void(const Plaza2ListenerEvent&)> listener_event_log;
+    // Opt-in whole adapter callback timing, including decoding and projection.
+    // The callback receives no account data or replication row values.
+    std::function<void(const Plaza2CallbackTiming&)> listener_callback_timing;
 };
 
 struct Plaza2RuntimeLayout {
@@ -110,26 +111,10 @@ struct Plaza2RuntimeLayout {
     std::vector<std::string> present_config_files;
 };
 
-struct Plaza2SchemeDriftReport {
-    Plaza2Compatibility compatibility{Plaza2Compatibility::Unknown};
-    std::string runtime_scheme_sha256;
-    std::size_t reviewed_table_count{0};
-    std::size_t runtime_table_count{0};
-    std::size_t reviewed_field_count{0};
-    std::size_t runtime_field_count{0};
-    std::size_t fatal_drift_count{0};
-    std::size_t warning_drift_count{0};
-    std::vector<std::string> fatal_drift_tables;
-    std::vector<std::string> warning_drift_tables;
-    std::string last_fatal_drift_reason;
-    std::string last_warning_drift_reason;
-    std::vector<Plaza2ProbeIssue> issues;
-};
-
 struct Plaza2RuntimeProbeReport {
     Plaza2Compatibility compatibility{Plaza2Compatibility::Unknown};
     Plaza2RuntimeLayout layout;
-    Plaza2SchemeDriftReport scheme_drift;
+    std::string runtime_scheme_sha256;
     std::string runtime_version;
     std::string runtime_library_sha256;
     std::vector<std::string> resolved_symbols;
@@ -169,11 +154,20 @@ enum class Plaza2ListenerEventKind : std::uint8_t {
     ClearDeleted = 7,
     ReplState = 8,
     Timeout = 9,
+    // Archive-only control fact; never emitted by the native runtime.
+    SnapshotAdmission = 10,
 };
 
 inline constexpr generated::StreamCode kNoStreamCode = static_cast<generated::StreamCode>(0);
 inline constexpr generated::TableCode kNoTableCode = static_cast<generated::TableCode>(0);
 inline constexpr generated::FieldCode kNoFieldCode = static_cast<generated::FieldCode>(0);
+
+struct Plaza2CallbackTiming {
+    generated::StreamCode stream_code{kNoStreamCode};
+    generated::TableCode table_code{kNoTableCode};
+    std::uint32_t native_message_type{};
+    std::uint64_t elapsed_ns{};
+};
 
 struct Plaza2DecodedFieldValue {
     generated::FieldCode field_code{kNoFieldCode};
@@ -189,7 +183,20 @@ struct Plaza2DecodedFieldValue {
     std::int64_t decimal_mantissa{0};
     std::int32_t decimal_scale{0};
     bool decimal_exact{false};
+    std::uint64_t timestamp_ns{0};
 };
+
+// OPEN-owned negotiated descriptors; callbacks borrow them until the next OPEN.
+struct Plaza2RawFieldBinding {
+    std::string name, type_token;
+    std::size_t offset{0}, size{0}, index{0};
+};
+struct Plaza2RawTableBinding {
+    std::string name;
+    std::vector<Plaza2RawFieldBinding> fields;
+    std::size_t index{0}, row_size{0};
+};
+inline constexpr generated::StreamCode kFullOrderLogStreamCode = static_cast<generated::StreamCode>(0xF0110001u);
 
 struct Plaza2ListenerEvent {
     Plaza2ListenerEventKind kind{Plaza2ListenerEventKind::Open};
@@ -207,42 +214,29 @@ struct Plaza2ListenerEvent {
     std::uint32_t close_reason{0};
     std::span<const std::uint8_t> raw_nulls{};
     std::size_t table_index{0};
-};
-
-struct Plaza2ForensicField {
-    std::string name, type, generic_value, independent_value;
-    std::size_t offset{}, size{}, ordinal{};
-    bool is_null{}, equal{};
-    std::uint32_t conversion_result{};
-};
-struct Plaza2ForensicRow {
-    generated::StreamCode stream_code{kNoStreamCode};
-    generated::TableCode table_code{kNoTableCode};
-    std::size_t table_index{}, message_size{};
-    std::string message_name;
-    std::vector<std::byte> payload;
-    std::vector<std::uint8_t> nulls;
-    std::vector<Plaza2ForensicField> fields;
-};
-
-class Plaza2QualificationObserver {
-  public:
-    virtual ~Plaza2QualificationObserver() = default;
-    virtual void observe(const Plaza2ListenerEvent&, const Plaza2Error&) noexcept = 0;
-    [[nodiscard]] virtual bool wants_forensic_row(const Plaza2ListenerEvent&) const noexcept {
-        return false;
-    }
-    virtual void forensic_row(Plaza2ForensicRow) noexcept {}
-    // object: 10 connection, 11 publisher, 12 listener; stream zero for reply.
-    virtual void runtime_state(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) noexcept {}
+    std::span<const Plaza2RawTableBinding> raw_tables{};
+    const Plaza2RawTableBinding* raw_table{nullptr};
+    // Metadata only; native byte count, including control messages without a raw row span.
+    std::size_t native_data_size{0};
 };
 
 class Plaza2ListenerEventHandler {
   public:
     virtual ~Plaza2ListenerEventHandler() = default;
     virtual void on_plaza2_listener_error(const Plaza2Error&) noexcept {}
-    // Opt in only for an exact, completely qualified public wire scheme.
-    [[nodiscard]] virtual bool wants_raw_replication() const noexcept {
+    // Empty table name requests negotiated descriptors at OPEN; named tables
+    // request borrowed raw payloads. The consumer validates its named schema.
+    [[nodiscard]] virtual bool wants_raw_replication(std::string_view) const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual std::span<const generated::FieldDescriptor>
+    replication_fields(generated::TableCode table) const noexcept {
+        return generated::FieldsForTable(table);
+    }
+    [[nodiscard]] virtual bool should_log_listener_event(const Plaza2ListenerEvent&) const noexcept {
+        return true;
+    }
+    [[nodiscard]] virtual bool needs_fresh_snapshot() const noexcept {
         return false;
     }
     [[nodiscard]] virtual Plaza2Error on_plaza2_listener_event(const Plaza2ListenerEvent& event) = 0;
@@ -255,6 +249,7 @@ class Plaza2ListenerEventHandler {
 [[nodiscard]] Plaza2Error translate_plaza2_result(std::string_view operation, std::uint32_t runtime_code);
 [[nodiscard]] std::string plaza2_sha256_hex(std::span<const std::byte> bytes);
 [[nodiscard]] std::string plaza2_sha256_hex(std::string_view text);
+[[nodiscard]] std::string plaza2_sha256_file(const std::filesystem::path& path);
 
 class Plaza2RuntimeProbe {
   public:
@@ -316,6 +311,20 @@ class Plaza2Connection {
     void* handle_{nullptr};
 };
 
+struct Plaza2MessageFieldLayout {
+    std::string_view name;
+    std::string_view type_token;
+    std::size_t offset;
+    std::size_t size;
+};
+
+struct Plaza2MessageLayout {
+    std::string_view name;
+    std::uint32_t id;
+    std::size_t size;
+    std::span<const Plaza2MessageFieldLayout> fields;
+};
+
 class Plaza2Listener {
   public:
     Plaza2Listener();
@@ -328,13 +337,17 @@ class Plaza2Listener {
     Plaza2Listener& operator=(const Plaza2Listener&) = delete;
 
     [[nodiscard]] Plaza2Error create(Plaza2Connection& connection, std::string_view settings);
+    // The optional reply layout contract must outlive the listener.
     [[nodiscard]] Plaza2Error create(Plaza2Connection& connection, generated::StreamCode stream_code,
-                                     std::string_view settings, Plaza2ListenerEventHandler* handler);
+                                     std::string_view settings, Plaza2ListenerEventHandler* handler,
+                                     std::span<const Plaza2MessageLayout> layouts = {});
     [[nodiscard]] Plaza2Error open(std::string_view settings);
+    void clear_callback_error() noexcept;
     [[nodiscard]] Plaza2Error close();
     [[nodiscard]] Plaza2Error destroy();
     [[nodiscard]] Plaza2Error state(std::uint32_t& out_state) const;
     [[nodiscard]] bool is_created() const noexcept;
+    [[nodiscard]] bool message_layouts_validated() const noexcept;
     [[nodiscard]] const Plaza2Error& last_callback_error() const noexcept;
 
   private:
@@ -357,6 +370,11 @@ struct Plaza2PublisherMessageResult {
     Plaza2Error free_error;
     std::size_t runtime_payload_size{0};
     bool post_invoked{false};
+    // Optional diagnostic timestamps surround the actual vendor call, excluding
+    // allocation/free. Steady time is used for local latency differences.
+    std::int64_t post_started_steady_ns{}, post_started_utc_ns{}, post_finished_utc_ns{}, post_duration_ns{};
+    // Substage profiling is separate from the command-only boundary timers.
+    std::uint64_t session_admission_ns{}, session_instrument_proof_ns{}, publisher_prepare_ns{};
 };
 
 struct Plaza2PublisherCallCounts {
@@ -377,9 +395,13 @@ class Plaza2Publisher {
 
     [[nodiscard]] Plaza2Error create(Plaza2Connection& connection, std::string_view settings);
     [[nodiscard]] Plaza2Error open(std::string_view settings);
-    [[nodiscard]] Plaza2PublisherMessageResult post_by_message_name(std::string_view message_name,
-                                                                    std::span<const std::byte> payload,
-                                                                    std::uint32_t user_id, bool need_reply);
+    [[nodiscard]] Plaza2Error validate_message_layouts(std::span<const Plaza2MessageLayout> layouts) const;
+    // Allocate/free only: no payload, ID, reply registration or exchange post.
+    [[nodiscard]] Plaza2Error prewarm_by_message_name(std::string_view message_name);
+    [[nodiscard]] Plaza2PublisherMessageResult
+    post_by_message_name(std::string_view message_name, std::span<const std::byte> payload, std::uint32_t user_id,
+                         bool need_reply, bool measure_timing = false, bool measure_stages = false,
+                         std::int64_t until_utc_ms = 0);
     [[nodiscard]] Plaza2PublisherCallCounts call_counts() const noexcept {
         return call_counts_;
     }

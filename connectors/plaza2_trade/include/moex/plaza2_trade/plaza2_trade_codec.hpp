@@ -1,5 +1,6 @@
 #pragma once
 
+#include "moex/plaza2/cgate/plaza2_runtime.hpp"
 #include "moex/plaza2_trade/plaza2_trade_commands.hpp"
 #include "moex/plaza2_trade/plaza2_trade_replies.hpp"
 
@@ -39,7 +40,10 @@ struct Plaza2TradeEncodedCommand {
     std::int32_t msgid{0};
     std::vector<std::byte> payload;
     Plaza2TradeValidationResult validation;
-    bool offline_only{true};
+    std::optional<std::int32_t> isin_id;
+    std::optional<Plaza2TradeOrderType> order_type;
+    // Local send deadline, never encoded in the exchange payload.
+    std::int64_t until_utc_ms{};
 };
 
 class Plaza2TradeCodec {
@@ -50,8 +54,12 @@ class Plaza2TradeCodec {
                                                        Plaza2TradeValidationResult& validation) const;
 };
 
-[[nodiscard]] bool is_sendable(const Plaza2TradeEncodedCommand& command) noexcept;
+[[nodiscard]] std::span<const plaza2::cgate::Plaza2MessageLayout> trade_request_layouts() noexcept;
+[[nodiscard]] std::span<const plaza2::cgate::Plaza2MessageLayout> trade_reply_layouts() noexcept;
+
 [[nodiscard]] std::string bytes_to_hex(std::span<const std::byte> bytes);
+// Format the actual wire values only after publication; encoding does no JSON work.
+[[nodiscard]] std::string command_fields_json(const Plaza2TradeEncodedCommand& command);
 [[nodiscard]] std::vector<std::byte> bytes_from_hex(std::string_view hex);
 
 } // namespace moex::plaza2_trade
