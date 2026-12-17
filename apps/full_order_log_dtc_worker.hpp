@@ -162,7 +162,10 @@ class FullOrderLogDtcWorker {
         std::deque<plaza2::cgate::Plaza2PublicDeal> trades_;
     };
 
-    FolDtcChannel<Market, 129> market_;
+    // 100k rows/s at 32 rows/commit, plus DEALS frames: retain about
+    // 160 ms of scheduling headroom without blocking the CGate owner.
+    // Overflow still publishes a bounded replacement snapshot.
+    FolDtcChannel<Market, 1025> market_;
     std::array<FolDtcChannel<Command, 2>, 2> commands_;
     std::array<FolDtcChannel<std::string, 2>, 2> results_;
     FolDtcMailbox<const Private> private_;

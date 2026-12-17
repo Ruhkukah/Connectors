@@ -96,25 +96,41 @@ Worker::Market market_at(std::uint64_t version) {
 
 void generation_on_overflow() {
     Worker worker;
-    for (std::uint64_t n = 1; n <= 128; ++n)
+    for (std::uint64_t n = 1; n <= 1024; ++n)
         worker.publish(market_at(n));
     require(Access::generation(worker) == 0 && !Access::market_reset(worker), "capacity alone is not an overflow");
-    worker.publish(market_at(129));
-    worker.publish(market_at(130));
+    worker.publish(market_at(1025));
+    worker.publish(market_at(1026));
     const auto reset = Access::market_reset(worker);
     require(reset && reset->generation == 2 && Access::generation(worker) == 2 &&
-                reset->snapshot.source_snapshot_version == 130 && reset->snapshot.levels.front().volume == 130,
+                reset->snapshot.source_snapshot_version == 1026 && reset->snapshot.levels.front().volume == 1026,
             "overflow must keep the newest full snapshot and advance generation");
-    for (std::uint64_t n = 1; n <= 128; ++n) {
+    for (std::uint64_t n = 1; n <= 1024; ++n) {
         const auto row = Access::market(worker);
         require(row && row->generation < reset->generation && row->snapshot.source_snapshot_version == n,
                 "pre-overflow frames must stay identifiable as obsolete");
     }
     require(!Access::market(worker), "old generation fully drained");
-    worker.publish(market_at(131));
+    worker.publish(market_at(1027));
     const auto current = Access::market(worker);
-    require(current && current->generation == reset->generation && current->snapshot.source_snapshot_version == 131,
+    require(current && current->generation == reset->generation && current->snapshot.source_snapshot_version == 1027,
             "next increment must follow the resynchronized generation");
+}
+
+// Reproduce an 80 ms worker scheduling pause at <= 6,250 market frames/s.
+// No sleep/timing assertion: queue exactly the resulting 500 committed frames.
+void scheduling_burst() {
+    Worker worker;
+    for (std::uint64_t n = 1; n <= 500; ++n)
+        worker.publish(market_at(n));
+    require(Access::generation(worker) == 0 && !Access::market_reset(worker),
+            "bounded scheduling burst must not discard committed frames");
+    for (std::uint64_t n = 1; n <= 500; ++n) {
+        const auto row = Access::market(worker);
+        require(row && row->snapshot.source_snapshot_version == n,
+                "scheduling burst must drain every committed frame in order");
+    }
+    require(!Access::market(worker), "scheduling burst fully drained");
 }
 
 void private_concurrency() {
@@ -173,6 +189,7 @@ int main() {
     try {
         ring_capacity();
         ring_concurrency();
+        scheduling_burst();
         generation_on_overflow();
         Access::borrowed_worker_status();
         private_concurrency();
