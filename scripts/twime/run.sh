@@ -5,6 +5,8 @@
 # Logins stay at least SESSION_GAP_S seconds apart (see below).
 # DRY_RUN=1 runs the pre-flight and prints the command line without starting anything.
 set -eu
+umask 077
+set -f
 S=$(cd "$(dirname "$0")" && pwd)
 TWIME_FAIL_PREFIX="RUN REFUSED"
 . "$S/lib.sh"
@@ -20,6 +22,13 @@ NOW=$(date +%s)
 "$S/preflight.sh" "$ENTRY" || exit 1
 load_conf "$S"
 cd "$WORK_DIR"
+if [ "$DRY" != 1 ] && [ -d /proc/self ]; then
+    python3 -IB -c 'import os, signal; os.close(os.pidfd_open(os.getpid())); signal.pidfd_send_signal' ||
+        fail "Linux pidfd watchdog unavailable"
+    exec 9<.
+    flock -n 9 || fail "another session owns this TWIME work directory"
+    ! pgrep -x moex_twime_cert >/dev/null || fail "another TWIME runner is running"
+fi
 set -- $(plan_line "$S" "$ENTRY")
 KIND=$1
 ENV=$3
@@ -31,6 +40,7 @@ endpoint_for "$ENV"
 # one login, so every earlier run counts.
 SESSION_GAP_S=5
 PAUSE=0
+set +f
 LAST_LOG=$(ls -t "$RUNS_DIR"/*/*.cert.log "$RUNS_DIR"/*.stdout.log 2>/dev/null | head -1)
 if [ -n "$LAST_LOG" ]; then
     AGO=$(($(date +%s) - $(file_mtime "$LAST_LOG")))
@@ -66,41 +76,74 @@ esac
 DEADLINE=$((NOW + LIMIT))
 [ "$DEADLINE" -le "$TERM_AT" ] || DEADLINE=$TERM_AT
 
+PUBLIC_ARGS=$(printf '%s\n' "$ARGS" | sed -E 's/(--order-account|--endpoint-host|--credentials-file) [^ ]+/\1 [REDACTED]/g')
 if [ "$DRY" = 1 ]; then
     echo "DRY RUN, nothing started. TERM at $(msk_time "$DEADLINE") MSK. Command line:"
-    echo "$BINARY $ARGS"
+    echo "$BINARY $PUBLIC_ARGS"
     exit 0
 fi
 
-mkdir -p "$R"
+mkdir "$R"
+if [ -f "$S/resume.state" ]; then
+    mkdir "$RUNS_DIR/.resumed-$(sha256_of "$S/resume.state")" || fail "resume already attempted"
+    mkdir "$R/state"
+    cp "$S/resume.state" "$R/state/twime_test_$ENV.state"
+    chmod 600 "$R/state/twime_test_$ENV.state"
+fi
 {
     echo "start $(msk_time) MSK, TERM at $(msk_time "$DEADLINE") MSK (owner TERM_AT $(msk_time "$TERM_AT"))"
     echo "owner_go=\"$GO\""
     echo "seal=$S manifest_sha256=$(sha256_of "$S/MANIFEST")"
     echo "entry=$(plan_line "$S" "$ENTRY")"
     echo "$PAUSE_NOTE"
-    echo "argv=$BINARY $ARGS"
+    echo "argv=$BINARY $PUBLIC_ARGS"
 } > "$R.launch.txt"
 OOM=""
 [ -w /proc/self/oom_score_adj ] && OOM="echo 1000 > /proc/self/oom_score_adj && "
 SETSID=""
 command -v setsid >/dev/null 2>&1 && SETSID=setsid
-$SETSID nohup sh -c "${OOM}exec nice -n 10 $BINARY $ARGS" > "$R.stdout.log" 2>&1 < /dev/null &
+set -f
+$SETSID nohup sh -c "${OOM}exec nice -n 10 \"\$@\"" sh "$BINARY" $ARGS > "$R.stdout.log" 2>&1 < /dev/null &
+set +f
 PID=$!
 echo "pid=$PID" >> "$R.launch.txt"
-$SETSID nohup sh -c "while [ \$(date +%s) -lt $DEADLINE ]; do kill -0 $PID 2>/dev/null || exit 0; sleep 1; done; ps -p $PID -o comm= 2>/dev/null | grep -q moex_twime_cert && kill -TERM $PID && echo TERM sent" > "$R.watchdog.log" 2>&1 < /dev/null &
+if [ -d /proc/self ]; then
+    # A pidfd cannot be redirected to a later process by PID reuse.
+    $SETSID nohup python3 -IB -c '
+import os, select, signal, sys, time
+pid, deadline, exe = sys.argv[1:]
+try:
+    fd = os.pidfd_open(int(pid))
+    while True:
+        remaining = int(deadline) - time.time()
+        if remaining <= 0:
+            if os.path.samefile("/proc/" + pid + "/exe", exe):
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                print("TERM sent")
+            break
+        if select.select([fd], [], [], min(1, remaining))[0]:
+            break
+except (ProcessLookupError, FileNotFoundError):
+    pass
+' "$PID" "$DEADLINE" "$BINARY" > "$R.watchdog.log" 2>&1 < /dev/null &
+else
+    # Hosts without Linux pidfds retain the portable watchdog.
+    nohup sh -c '
+        start=$(ps -p "$1" -o lstart=) || exit 0
+        while [ "$(date +%s)" -lt "$2" ]; do kill -0 "$1" 2>/dev/null || exit 0; sleep 1; done
+        [ "$(ps -p "$1" -o lstart=)" = "$start" ] &&
+            ps -p "$1" -o comm= | grep -q moex_twime_cert && kill -TERM "$1"
+    ' sh "$PID" "$DEADLINE" > "$R.watchdog.log" 2>&1 < /dev/null &
+fi
 set +e
 wait $PID
 CODE=$?
 set -e
 echo "exit=$CODE at $(msk_time) MSK"
-cat "$R.stdout.log"
-cat "$R"/*.summary.json 2>/dev/null || true
-echo
-grep -h "order-script:" "$R"/*.cert.log 2>/dev/null || true
-grep -h -E "^(OUT|IN) " "$R"/*.cert.log 2>/dev/null | grep -v -E "Sequence|Establish" | cut -c1-300 || true
+sed -E 's/([Aa]ccount=)"?[^ "]+"?/\1[REDACTED]/g' "$R.stdout.log"
+echo "private session evidence in $R"
 if [ "$KIND" = order ]; then
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) reserved_up_to=$(mark_value "$MARK_FILE") run=$R" >> "$MARK_FILE.ledger"
 fi
-echo "login occurrences: $(cat "$R"/* "$R.stdout.log" 2>/dev/null | grep -c -F "$(tr -d '\n' < "$LOGIN_FILE")" || true)"
+echo "login occurrences: $(cat "$R"/* "$R.stdout.log" 2>/dev/null | grep -c -F -f "$LOGIN_FILE" || true)"
 exit $CODE

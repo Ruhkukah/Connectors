@@ -36,6 +36,13 @@ int main() {
         require(fx.flow.next_cl_ord_id() == 3, "refused requests must not consume a ClOrdID");
 
         fx.inject(make_message("OrderReplaceResponse", {{"ClOrdID", TwimeFieldValue::unsigned_integer(2)},
+                                                        {"OrderID", TwimeFieldValue::signed_integer(8002)},
+                                                        {"PrevOrderID", TwimeFieldValue::signed_integer(8001)}}));
+        require(fx.flow.find_request(2)->state == TwimeOrderRequestState::PendingAck &&
+                    fx.flow.find_order(9001)->busy_cl_ord_id == 2,
+                "a replacement of a different order must not settle this request");
+
+        fx.inject(make_message("OrderReplaceResponse", {{"ClOrdID", TwimeFieldValue::unsigned_integer(2)},
                                                         {"OrderID", TwimeFieldValue::signed_integer(9002)},
                                                         {"PrevOrderID", TwimeFieldValue::signed_integer(9001)},
                                                         {"Price", TwimeFieldValue::decimal(10'200'000)},
@@ -58,6 +65,12 @@ int main() {
         const auto cancel_wire = fx.last_outbound();
         require(cancel_wire.header.template_id == 6006, "OrderCancelRequest template id mismatch");
         require(find_field(cancel_wire, "OrderID")->value.signed_value == 9002, "cancel OrderID mismatch");
+
+        fx.inject(make_message("OrderCancelResponse", {{"ClOrdID", TwimeFieldValue::unsigned_integer(3)},
+                                                       {"OrderID", TwimeFieldValue::signed_integer(8002)}}));
+        require(fx.flow.find_request(3)->state == TwimeOrderRequestState::PendingAck &&
+                    fx.flow.find_order(9002)->busy_cl_ord_id == 3,
+                "a cancel of another order must not release this target");
 
         fx.inject(make_message("OrderCancelResponse", {{"ClOrdID", TwimeFieldValue::unsigned_integer(3)},
                                                        {"OrderID", TwimeFieldValue::signed_integer(9002)},
@@ -110,7 +123,7 @@ int main() {
                                                        {"OrderQty", TwimeFieldValue::unsigned_integer(5)}}));
         require(fx.flow.find_order(9003)->state == TwimeTrackedOrderState::Cancelled,
                 "per-order cancel response must cancel the order");
-        require(fx.flow.counters().unmatched_responses == 0, "no response in this flow is unmatched");
+        require(fx.flow.counters().unmatched_responses == 2, "only the two mismatched targets are unmatched");
 
         require(fx.flow.submit_mass_cancel({.security_type_mask = 0x08}).status ==
                     TwimeOrderSubmitStatus::InvalidParameters,

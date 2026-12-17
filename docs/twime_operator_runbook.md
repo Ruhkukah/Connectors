@@ -129,8 +129,13 @@ mass-cancel expect=mass-cancelled:2
   an order resting; the run's time limit includes every wait.
 - `disconnect`, last step only, closes the connection with no `Terminate` and
   no clean-up, as a lost link would. Its orders stay as they are; the summary
-  says so. Pass the run folder's `state` to the next run to reconnect with the
-  same numbering.
+  says so. For a one-lot drill with a single accepted order followed by
+  `disconnect`, verify the resting order independently. Seal a new plan with
+  just `cancel-id <OrderID> expect=cancelled` in its only order script.
+  Pass the prior run directory as the fifth argument to `seal.sh` to pin the
+  session snapshot. Use the same login, account, profile and mark. The runner
+  copies that snapshot once. If a cancel is refused or unconfirmed, reconcile
+  before taking further action. A new process cannot infer previous attempts.
 - `mass-cancel` covers only the script's instrument and account;
   `mass-cancel all-futures|all-options|all-multilegs` covers every instrument
   of that kind on the account, and `mass-cancel-by-limit` a whole limit. Leave

@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace moex::twime_trade {
@@ -22,8 +23,8 @@ namespace moex::twime_trade {
 // - One request at a time; the next is sent only once the previous one is settled.
 // - A request whose outcome is unknown is never repeated, and the script stops there.
 // - The script stops at the first result that differs from the expected one.
-// - Whenever it stops, finished or not, it sends one cancel for each of its own orders still resting, then ends
-//   the session with Terminate. A mass cancel is limited to the script's instrument and account.
+// - On cleanup, send a first cancel only for resting orders that no earlier cancel covered.
+//   A refusal or missing answer leaves that order for reconciliation.
 
 enum class TwimeScriptAction {
     New,
@@ -252,6 +253,7 @@ class TwimeLiveOrderScript {
     std::vector<std::int64_t> iceberg_orders_;
     // Every OrderID this script created, in order.
     std::vector<std::int64_t> own_orders_;
+    std::unordered_set<std::int64_t> cancel_targets_;
     // Clean-up: the cancel in flight and the orders still to go.
     std::deque<std::int64_t> cleanup_queue_;
     std::int64_t cleanup_order_id_{0};

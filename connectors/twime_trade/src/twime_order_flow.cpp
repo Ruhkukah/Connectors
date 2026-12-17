@@ -949,6 +949,10 @@ void TwimeOrderFlow::handle_inbound(const DecodedTwimeMessage& message, std::uin
         const auto order_id = signed_or_zero(message, "OrderID");
         auto request_kind = TwimeOrderRequestKind::Cancel;
         if (auto* record = claim_request(cl_ord_id, TwimeOrderRequestKind::Cancel)) {
+            if (order_id != record->target_order_id) {
+                ++counters_.unmatched_responses;
+                return; // Keep the requested order busy until its own reply arrives.
+            }
             record->result_order_id = order_id;
             close_request(*record, TwimeOrderRequestState::Accepted);
             release_busy(*record);
@@ -998,6 +1002,10 @@ void TwimeOrderFlow::handle_inbound(const DecodedTwimeMessage& message, std::uin
         const bool confirmation_seen_before = existing != orders_.end() && existing->second.acceptance_seen;
         bool claimed = false;
         if (auto* record = claim_request(cl_ord_id, TwimeOrderRequestKind::Replace)) {
+            if (prev_order_id != record->target_order_id || order_id <= 0) {
+                ++counters_.unmatched_responses;
+                return;
+            }
             record->result_order_id = order_id;
             close_request(*record, TwimeOrderRequestState::Accepted);
             release_busy(*record);

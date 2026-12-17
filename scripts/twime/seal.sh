@@ -1,14 +1,17 @@
 #!/bin/sh
-# usage: seal.sh <build folder> <seal name> <plan file> <twime_ops.conf>
+# usage: seal.sh <build folder> <seal name> <plan file> <twime_ops.conf> [prior disconnect run]
 # Seals one deployment: copies these scripts, the settings, the plan and the plan's order scripts into
 # <build>/seal-<name>/ and writes MANIFEST with the commit, the runner's sha256 and every copied file's sha256.
 # Runs use only the sealed copies (run.sh in the seal folder), and preflight.sh refuses any difference.
 # A seal is never changed: a new plan or new prices need a new seal name.
 set -eu
+umask 077
+set -f
 SRC=$(cd "$(dirname "$0")" && pwd)
 TWIME_FAIL_PREFIX="SEAL FAIL"
 . "$SRC/lib.sh"
-[ $# -eq 4 ] || fail "usage: seal.sh <build folder> <seal name> <plan file> <twime_ops.conf>"
+[ $# -eq 4 ] || [ $# -eq 5 ] || fail "expected build, seal, plan, settings and optional disconnect run"
+PRIOR=${5:-}
 BUILD=$(cd "$1" && pwd)
 NAME=$2
 PLAN=$3
@@ -69,7 +72,30 @@ for line in $LINES; do
 done
 IFS=$OLDIFS
 
+if [ -n "$PRIOR" ]; then
+    # A resumed run may only cancel the one order deliberately left by the previous session.
+    set -- $LINES
+    [ "$#" = 6 ] && [ "$1" = order ] && [ "$6" = 1 ] || fail "resume needs one one-lot order entry"
+    python3 -IB - "$PRIOR" "$3" "$5" "$SRC/$4" <<'PY' || fail "resume does not match the disconnected order"
+import json, pathlib, sys
+root, venue, security, script = sys.argv[1:]
+summary, = pathlib.Path(root).glob("*.summary.json")
+s = json.loads(summary.read_bytes())
+oid = s["orders_possibly_resting"]
+if not (s["profile_id"] == "twime_test_" + venue and s["security_id"] == security
+        and s["outcome"] == "passed" and s["outcome_unknown"] == "false"
+        and s["session_closed_cleanly"] == "false" and s["bought_qty"] == s["sold_qty"] == "0"
+        and s["step_2"] == "disconnect" and "step_3" not in s
+        and oid.isdecimal() and int(oid) > 0 and oid == s["step_1_order_id"]
+        and pathlib.Path(script).read_text().split() == ["cancel-id", oid, "expect=cancelled"]):
+    sys.exit(1)
+PY
+    SNAPSHOT="$PRIOR/state/twime_test_$3.state"
+    [ -s "$SNAPSHOT" ] && [ ! -L "$SNAPSHOT" ] || fail "missing disconnect state"
+fi
+
 mkdir "$S" "$S/order-scripts"
+if [ -n "$PRIOR" ]; then cp "$SNAPSHOT" "$S/resume.state"; fi
 cp "$SRC/lib.sh" "$SRC/preflight.sh" "$SRC/run.sh" "$S/"
 cp "$CONF" "$S/twime_ops.conf"
 cp "$PLAN" "$S/plan"

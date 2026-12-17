@@ -299,6 +299,65 @@ void surprise_stops_the_script_and_cleans_up() {
     require(result.orders_possibly_resting.empty(), "nothing rests after the clean-up");
 }
 
+void incomplete_ioc_never_sends_offset_or_cancel() {
+    Harness harness;
+    auto config = make_config("new B buy 5100 ioc expect=filled\nnew S sell 5099 ioc expect=filled\n");
+    config.settle_timeout_ms = 250;
+    TwimeLiveOrderScript script(config, *harness.runner, harness.clock);
+    run_case(harness, script, [](moex::test::LocalTcpServer& server) {
+        establish(server);
+        server.send_bytes(accept_new(expect_message(server, "NewOrderSingle"), 9001));
+        answer_terminate(server);
+    });
+    require(!script.result().passed && script.result().outcome_unknown &&
+                script.order_flow()->counters().requests_sent == 1,
+            "an IOC without a terminal report cannot trigger a sell or cleanup cancel");
+}
+
+void missed_ioc_never_sends_offset() {
+    Harness harness;
+    TwimeLiveOrderScript script(make_config("new B buy 5100 ioc expect=filled\n"
+                                            "new S sell 5099 ioc expect=filled\n"),
+                                *harness.runner, harness.clock);
+    run_case(harness, script, [](moex::test::LocalTcpServer& server) {
+        establish(server);
+        const auto buy = expect_message(server, "NewOrderSingle");
+        server.send_bytes(joined(accept_new(buy, 9001), cancelled(cl_ord_id_of(buy), 9001)));
+        answer_terminate(server);
+    });
+    require(!script.result().passed && script.result().net_position == 0 &&
+                script.order_flow()->counters().requests_sent == 1,
+            "a missed opening IOC cannot justify a sell");
+}
+
+void a_cancel_is_never_repeated_in_cleanup() {
+    for (const bool mass : {false, true}) {
+        for (const bool reject : {true, false}) {
+            Harness harness;
+            auto config = make_config(mass ? "new A buy 5200 day expect=accepted\nmass-cancel expect=mass-cancelled:1\n"
+                                           : "new A buy 5200 day expect=accepted\ncancel A expect=cancelled\n");
+            config.response_timeout_ms = 250;
+            TwimeLiveOrderScript script(config, *harness.runner, harness.clock);
+            run_case(harness, script, [=](moex::test::LocalTcpServer& server) {
+                establish(server);
+                server.send_bytes(accept_new(expect_message(server, "NewOrderSingle"), 9001));
+                const auto cancel = expect_message(server, mass ? "OrderMassCancelRequest" : "OrderCancelRequest");
+                if (reject) {
+                    server.send_bytes(encode_bytes(make_message(
+                        "BusinessMessageReject", {{"ClOrdID", TwimeFieldValue::unsigned_integer(cl_ord_id_of(cancel))},
+                                                  {"OrdRejReason", TwimeFieldValue::signed_integer(31)}})));
+                }
+                answer_terminate(server);
+            });
+            const auto& result = script.result();
+            require(!result.passed && result.outcome_unknown == !reject, "retain the failed cancel outcome");
+            require(result.cleanup_cancels_sent == 0 && script.order_flow()->counters().requests_sent == 2,
+                    "a cancel cannot be repeated by cleanup");
+            require(result.orders_possibly_resting.size() == 1, "preserve the unresolved order for reconciliation");
+        }
+    }
+}
+
 void expected_rejection_passes() {
     Harness harness;
     TwimeLiveOrderScript script(make_config("new R buy 5200 day account=ZZ99999 expect=rejected\n"), *harness.runner,
@@ -532,6 +591,9 @@ int main() {
         mass_cancel_covers_both_orders();
         ioc_round_trip_ends_flat();
         surprise_stops_the_script_and_cleans_up();
+        a_cancel_is_never_repeated_in_cleanup();
+        missed_ioc_never_sends_offset();
+        incomplete_ioc_never_sends_offset_or_cancel();
         expected_rejection_passes();
         fok_refusal_4103_counts_as_not_filled();
         boc_and_multileg_mass_cancel_parse();

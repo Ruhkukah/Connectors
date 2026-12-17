@@ -5,6 +5,7 @@ Uses a stand-in runner and DRY_RUN, so nothing is started or sent. usage: twime_
 """
 
 import hashlib
+import json
 import re
 import os
 import shutil
@@ -87,6 +88,14 @@ def main():
                     "hold h t1 60000 1000\n"
                     "order flat t1 order-scripts/flat.txt 4519450 1\n")
         seal = os.path.join(scripts, "seal.sh")
+        marker = os.path.join(top, "evaluated-settings")
+        unsafe = os.path.join(top, "unsafe.conf")
+        write(unsafe, conf_text.replace("TST0001", f"$(touch {marker})"))
+        expect("seal with nonliteral setting", run([seal, build, "unsafe", plan, unsafe]), True, "SEALED")
+        expect("preflight rejects shell syntax", run([os.path.join(build, "seal-unsafe", "preflight.sh")]),
+               False, "invalid setting value")
+        if os.path.exists(marker):
+            failures.append("settings were evaluated as shell commands")
 
         # Sealing.
         repo_seal = os.path.join(SCRIPTS, "seal.sh")
@@ -136,6 +145,23 @@ def main():
         expect("preflight passes for an entry", run([pre, "pc"]), True, "entry=pc")
         expect("preflight refuses an entry outside the plan", run([pre, "nope"]), False, "no entry 'nope'")
 
+        prior = os.path.join(work, "runs", "previous")
+        prior_state = os.path.join(prior, "state", "twime_test_t0.state")
+        write(prior_state, "next_expected_inbound_seq=42\n")
+        write(os.path.join(prior, "drop.summary.json"), json.dumps(dict(
+            profile_id="twime_test_t0", security_id="4519450", outcome="passed", outcome_unknown="false",
+            session_closed_cleanly="false", bought_qty="0", sold_qty="0", orders_possibly_resting="42",
+            step_1_order_id="42", step_2="disconnect")))
+        recovery = os.path.join(top, "resume.plan")
+        write(recovery, "order recover t0 order-scripts/recover.txt 4519450 1\n")
+        cancel = os.path.join(scripts, "order-scripts", "recover.txt")
+        write(cancel, "cancel-id 41 expect=cancelled\n")
+        expect("reject unrelated order", run([seal, build, "resume", recovery, conf, prior]), False, "does not match")
+        write(cancel, "cancel-id 42 expect=cancelled\n")
+        expect("seal a targeted resume", run([seal, build, "resume", recovery, conf, prior]), True, "SEALED")
+        if sha256(prior_state) != sha256(os.path.join(build, "seal-resume", "resume.state")):
+            failures.append("a sealed resume must preserve the previous sequence cursor")
+
         # run.sh: the command line comes only from sealed files.
         term_at = str(int(time.time()) + 600)
         go = {"GO": "owner: yes", "TERM_AT": term_at, "DRY_RUN": "1"}
@@ -143,7 +169,9 @@ def main():
         expect("dry run of an order entry", (code, output), True, "DRY RUN, nothing started")
         if "no earlier session log in runs; pause before login: 0 s" not in output:
             failures.append(f"a first run must report no earlier session and no pause\n{output}")
-        for part in ("--endpoint-host 127.0.0.1 --endpoint-port 9000", "--order-security-id 4519450",
+        if "TST0001" in output or "127.0.0.1" in output or "private/login" in output:
+            failures.append("dry run exposed private settings")
+        for part in ("--endpoint-host [REDACTED] --endpoint-port 9000", "--order-security-id 4519450",
                      "--order-max-quantity 1", "--cl-ord-id-file state.mark",
                      f"--order-script {sealed}/order-scripts/place-cancel-1lot.txt", "--armed-test-order-send"):
             if part not in output:
@@ -182,6 +210,8 @@ def main():
             failures.append(f"expected one launch record, found {launches}")
         else:
             launch = open(os.path.join(work, "runs", launches[0])).read()
+            if "TST0001" in launch or "127.0.0.1" in launch or "private/login" in launch:
+                failures.append("launch metadata exposed private settings")
             for part in ('owner_go="owner: yes"', "manifest_sha256=", "argv=", "--order-security-id 4519450", "pid=",
                          "pause before login: 0 s"):
                 if part not in launch:

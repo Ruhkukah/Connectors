@@ -682,9 +682,17 @@ void TwimeLiveOrderScript::advance() {
     case Phase::Closing:
         if (session_ended(state)) {
             result_.session_closed_cleanly = state == TwimeSessionState::Terminated;
+            if (!result_.session_closed_cleanly && result_.passed) {
+                result_.passed = false;
+                result_.detail = "the session ended without a clean termination";
+            }
             phase_ = Phase::Finished;
             log("session closed: " + std::string(state == TwimeSessionState::Terminated ? "Terminated" : "not clean"));
         } else if (now >= deadline_ms_) {
+            if (result_.passed) {
+                result_.passed = false;
+                result_.detail = "the session did not terminate before its deadline";
+            }
             (void)runner_.request_stop();
             phase_ = Phase::Finished;
             log("no answer to Terminate in time; the connection was closed");
@@ -705,6 +713,16 @@ void TwimeLiveOrderScript::start_step() {
     settle_deadline_ms_ = 0;
 
     TwimeOrderSubmitResult submitted;
+    std::int64_t cancel_target = 0;
+    if (step.action == TwimeScriptAction::CancelId) {
+        cancel_target = step.order_id;
+    } else if (step.action == TwimeScriptAction::Cancel && labels_.contains(step.label)) {
+        cancel_target = labels_.at(step.label);
+    }
+    if (cancel_target != 0 && cancel_targets_.contains(cancel_target)) {
+        finish_step(TwimeScriptStepOutcome::NotSent, "this OrderID is not eligible for another cancel");
+        return;
+    }
     switch (step.action) {
     case TwimeScriptAction::New:
         submitted = flow_->submit_new_order({
@@ -799,6 +817,12 @@ void TwimeLiveOrderScript::start_step() {
                     "the order flow did not send it: " + std::string(twime_order_submit_status_name(submitted.status)));
         return;
     }
+    // Record a posted cancel before inspecting its reply. A local rate hold posts nothing.
+    if (cancel_target != 0) {
+        cancel_targets_.insert(cancel_target);
+    } else if (step.action == TwimeScriptAction::MassCancel || step.action == TwimeScriptAction::MassCancelByLimit) {
+        cancel_targets_.insert(own_orders_.begin(), own_orders_.end());
+    }
     pending_cl_ord_id_ = submitted.cl_ord_id;
     sent_ms_ = clock_.now_ms();
     deadline_ms_ = sent_ms_ + config_.response_timeout_ms;
@@ -875,7 +899,13 @@ void TwimeLiveOrderScript::check_step() {
     switch (step.action) {
     case TwimeScriptAction::New: {
         const auto order_id = request->result_order_id;
-        if (order_id != 0 && labels_.find(step.label) == labels_.end()) {
+        const auto* order = order_of(order_id);
+        if (order_id <= 0 || !order || order->cl_ord_id != pending_cl_ord_id_ ||
+            order->security_id != config_.security_id || order->side != step.side) {
+            finish_step(TwimeScriptStepOutcome::Unknown, "acceptance does not identify the submitted order");
+            return;
+        }
+        if (labels_.find(step.label) == labels_.end()) {
             labels_[step.label] = order_id;
             own_orders_.push_back(order_id);
             if (step.display_qty != 0) {
@@ -883,18 +913,19 @@ void TwimeLiveOrderScript::check_step() {
             }
             step_result.order_id = order_id;
         }
-        const auto* order = order_of(order_id);
-        if (order == nullptr) {
-            return; // acceptance seen through the request, order record follows
-        }
         if (settle_deadline_ms_ == 0) {
             settle_deadline_ms_ = now + (can_rest(step.time_in_force) ? kDaySettleMs : config_.settle_timeout_ms);
         }
         step_result.filled_qty = order->filled_qty;
-        const bool done = order->state == TwimeTrackedOrderState::Filled ||
-                          order->state == TwimeTrackedOrderState::Cancelled ||
-                          (!can_rest(step.time_in_force) && order->leaves_qty == 0);
+        const bool done =
+            order->state == TwimeTrackedOrderState::Filled || order->state == TwimeTrackedOrderState::Cancelled;
         if (!done && now < settle_deadline_ms_) {
+            return;
+        }
+        if (!done && !can_rest(step.time_in_force)) {
+            // Acceptance alone proves neither a fill nor a cancellation. IOC and FOK cannot rest.
+            cancel_targets_.insert(order_id);
+            finish_step(TwimeScriptStepOutcome::Unknown, "missing terminal IOC or FOK report");
             return;
         }
         const std::string observed =
@@ -906,10 +937,12 @@ void TwimeLiveOrderScript::check_step() {
             finish_step(ok_if(order->filled_qty == 0 && resting(*order)), observed);
             return;
         case TwimeScriptExpect::Filled:
-            finish_step(ok_if(order->filled_qty == step.quantity && !resting(*order)), observed);
+            finish_step(ok_if(order->filled_qty == step.quantity && !order->trade_ids.empty() &&
+                              order->state == TwimeTrackedOrderState::Filled && order->leaves_qty == 0),
+                        observed);
             return;
         case TwimeScriptExpect::NotFilled:
-            finish_step(ok_if(order->filled_qty == 0 && !resting(*order)), observed);
+            finish_step(ok_if(order->filled_qty == 0 && order->state == TwimeTrackedOrderState::Cancelled), observed);
             return;
         default:
             finish_step(TwimeScriptStepOutcome::Unexpected, observed);
@@ -928,7 +961,7 @@ void TwimeLiveOrderScript::check_step() {
         const auto* order = order_of(step.order_id);
         step_result.order_id = step.order_id;
         const bool cancelled = order != nullptr && order->state == TwimeTrackedOrderState::Cancelled;
-        finish_step(ok_if(cancelled),
+        finish_step(ok_if(cancelled && step.expect == TwimeScriptExpect::Cancelled),
                     cancelled ? "cancelled, quantity " + std::to_string(order->cancelled_qty) : "cancel answered");
         return;
     }
@@ -1002,7 +1035,7 @@ void TwimeLiveOrderScript::begin_cleanup(std::string reason) {
     cleanup_queue_.clear();
     for (const auto id : own_orders_) {
         const auto* order = order_of(id);
-        if (order != nullptr && resting(*order)) {
+        if (order != nullptr && resting(*order) && cancel_targets_.insert(id).second) {
             cleanup_queue_.push_back(id);
         }
     }
@@ -1092,6 +1125,10 @@ void TwimeLiveOrderScript::close() {
     (void)runner_.request_stop();
     if (!sends_terminate) {
         result_.session_closed_cleanly = state == TwimeSessionState::Terminated;
+        if (!result_.session_closed_cleanly && result_.passed) {
+            result_.passed = false;
+            result_.detail = "no active session to terminate";
+        }
         phase_ = Phase::Finished;
         return;
     }

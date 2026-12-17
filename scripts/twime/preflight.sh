@@ -35,8 +35,8 @@ else
 fi
 for env in $ENVS; do
     endpoint_for "$env"
-    [ "$(resolve_ipv4 "$EP_NAME")" = "$EP_IP" ] || fail "$EP_NAME does not resolve to $EP_IP"
-    echo "ok: $env $EP_NAME is $EP_IP"
+    [ "$(resolve_ipv4 "$EP_NAME")" = "$EP_IP" ] || fail "$env endpoint differs from its address"
+    echo "ok: $env endpoint matches"
 done
 
 # 3. The login file.

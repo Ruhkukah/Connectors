@@ -794,7 +794,8 @@ int run_order_script(const RunnerArgs& args, const moex::twime_trade::transport:
         .cl_ord_id_store = cl_ord_id_store.get(),
     };
     for (const auto& step : config.steps) {
-        if (step.action == twime::TwimeScriptAction::New && step.quantity > config.max_quantity) {
+        if ((step.action == twime::TwimeScriptAction::New && step.quantity > config.max_quantity) ||
+            step.replace_quantity > config.max_quantity) {
             return blocked("quantity above --order-max-quantity " + std::to_string(config.max_quantity) + ": " +
                            step.text);
         }
@@ -1189,6 +1190,15 @@ int run_profile_mode(const RunnerArgs& args) {
         hold_heartbeats_received = runner.health_snapshot().heartbeat_received - received_before;
     }
 
+    if (success && args.hold_ms >= 3ULL * args.keepalive_ms &&
+        (hold_heartbeats_sent < 2 || hold_heartbeats_received == 0)) {
+        success = false;
+        failure_reason = "insufficient two-way heartbeat evidence during the hold";
+    }
+    if (success && args.hold_ms != 0 && sent_gaps.max_ms() >= args.keepalive_ms) {
+        success = false;
+        failure_reason = "observed outbound heartbeat gap reached the keepalive interval";
+    }
     const bool stop_after_active = scenario_id == "twime_live_test_session_establish" ||
                                    scenario_id == "twime_live_test_session_heartbeat" ||
                                    scenario_id == "twime_live_test_session_terminate";
@@ -1208,6 +1218,10 @@ int run_profile_mode(const RunnerArgs& args) {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (success && runner.health_snapshot().state != moex::twime_trade::TwimeSessionState::Terminated) {
+            success = false;
+            failure_reason = "session did not terminate cleanly before the deadline";
         }
     }
 

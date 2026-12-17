@@ -41,12 +41,29 @@ msk_time() {
 # Loads twime_ops.conf from the seal folder and checks every setting is there.
 load_conf() {
     [ -f "$1/twime_ops.conf" ] || fail "no twime_ops.conf in $1"
-    # shellcheck disable=SC1091
-    . "$1/twime_ops.conf"
-    for key in WORK_DIR LOGIN_FILE MARK_FILE ACCOUNT RUNS_DIR T0_NAME T0_IP T0_PORT T1_NAME T1_IP T1_PORT CHECK_NTP \
-        FORBIDDEN_IPS; do
-        eval "value=\${$key:-}"
+    # Treat sealed settings as data. Never source operators' input or inherit missing values.
+    keys="WORK_DIR LOGIN_FILE MARK_FILE ACCOUNT RUNS_DIR T0_NAME T0_IP T0_PORT T1_NAME T1_IP T1_PORT CHECK_NTP FORBIDDEN_IPS"
+    seen=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in '' | '#'* ) continue ;; *=*) ;; *) fail "invalid settings line" ;; esac
+        key=${line%%=*}
+        value=${line#*=}
+        case "$key" in "" | *[!A-Z0-9_]*) fail "invalid setting name" ;; esac
+        case " $keys " in *" $key "*) ;; *) fail "unknown setting" ;; esac
+        case " $seen " in *" $key "*) fail "duplicate setting" ;; esac
+        case "$value" in \"*\") value=${value#\"}; value=${value%\"} ;; \'*\') value=${value#\'}; value=${value%\'} ;; esac
         [ -n "$value" ] || fail "twime_ops.conf has no $key"
+        case "$key" in
+            FORBIDDEN_IPS) case "$value" in *[!0-9.\ ]*) fail "invalid production list" ;; esac ;;
+            *) case "$value" in *[!a-zA-Z0-9_./-]*) fail "invalid setting value" ;; esac ;;
+        esac
+        IFS= read -r "$key" <<EOF
+$value
+EOF
+        seen="$seen $key"
+    done < "$1/twime_ops.conf"
+    for key in $keys; do
+        case " $seen " in *" $key "*) ;; *) fail "twime_ops.conf has no $key" ;; esac
     done
 }
 
@@ -58,7 +75,7 @@ endpoint_for() {
         *) fail "environment must be t0 or t1, not '$1'" ;;
     esac
     for forbidden in $FORBIDDEN_IPS; do
-        [ "$EP_IP" != "$forbidden" ] || fail "$EP_IP is a production address"
+        [ "$EP_IP" != "$forbidden" ] || fail "endpoint is a production address"
     done
 }
 
