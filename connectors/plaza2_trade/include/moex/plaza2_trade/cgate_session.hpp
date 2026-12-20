@@ -53,6 +53,8 @@ struct Plaza2TradeReplayAnchor {
     std::int64_t orders_rev{0};
 };
 
+enum class TestBinding { None, T0, T1 };
+
 enum class CgateSessionMode : std::uint8_t {
     OfflineFake = 0,
     Live = 1,
@@ -95,7 +97,7 @@ struct CgateSessionConfig {
     bool full_order_log_partitioned{false};
     bool validate_order_message_layouts{false};
     bool full_order_log_advisory{false};
-    bool require_t1_binding{};
+    TestBinding required_binding{TestBinding::None};
     // Explicit TEST writer policy for the pinned legacy REFDATA scheme.
     bool full_order_log_legacy_configuration_authority{false};
     std::string full_order_log_login, full_order_log_account;
@@ -249,7 +251,7 @@ class CgateSession final {
     [[nodiscard]] bool full_order_log_definition_layout_known() const noexcept;
     [[nodiscard]] std::uint64_t market_data_metadata_revision() const noexcept;
     [[nodiscard]] std::string full_order_log_auxiliary_status() const;
-    [[nodiscard]] bool t1_binding_ready() const noexcept;
+    [[nodiscard]] bool test_binding_ready() const noexcept;
     [[nodiscard]] std::optional<CgateFullOrderLogBalance> full_order_log_balance() const noexcept;
     // Freshness follows successful FOL stream callbacks (30s), not quiet-ISIN age.
     // Exchange timestamps may lead UTC by at most one second.

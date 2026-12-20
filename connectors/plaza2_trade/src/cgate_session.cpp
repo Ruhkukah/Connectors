@@ -851,9 +851,9 @@ struct CgateSession::Impl {
         auxiliary.clear();
         const auto add = [&](std::string_view name, std::string_view url, bool match, std::vector<Table> tables,
                              std::string account = {}) {
-            // Limit the dedicated T1 run to identity and account proof plus clearing evidence.
-            if (config.require_t1_binding && name != "spectra_environment" && name != "cod" && name != "part_balance" &&
-                !(name == "clearing" && config.allow_orders) &&
+            // Limit the dedicated TEST run to identity and account proof plus clearing evidence.
+            if (config.required_binding != TestBinding::None && name != "spectra_environment" && name != "cod" &&
+                name != "part_balance" && !(name == "clearing" && config.allow_orders) &&
                 !(name == "prohibitions" && config.full_order_log_check_prohibitions))
                 return;
             auxiliary.push_back(std::unique_ptr<Auxiliary>(new Auxiliary{
@@ -1333,11 +1333,12 @@ struct CgateSession::Impl {
                              current.venue_fields_json();
         log("full_order_log_environment_authority", fields + '}');
     }
-    bool t1_binding_ready() const noexcept {
+    bool test_binding_ready() const noexcept {
         // Both views are generation-bound. The USER projector filters the configured
         // login, PART filters the complete broker+client code. Never publish either.
         const auto environment = environment_authority();
-        if (environment.name != "venue_row" || environment.environment_id != 7 ||
+        if (environment.name != "venue_row" ||
+            environment.environment_id != (config.required_binding == TestBinding::T0 ? 2 : 7) ||
             config.runtime.environment != cg::Plaza2Environment::Test || config.full_order_log_account.size() != 7 ||
             cod_state() != "disabled")
             return false;
@@ -1356,8 +1357,8 @@ struct CgateSession::Impl {
     std::string_view account_risk_refusal(std::string_view environment_refusal) const noexcept {
         if (!environment_refusal.empty())
             return environment_refusal;
-        if (config.require_t1_binding && !t1_binding_ready())
-            return "T1 ORDLOG login, client or PART not proven";
+        if (config.required_binding != TestBinding::None && !test_binding_ready())
+            return "TEST ORDLOG login, client or PART not proven";
         if (config.full_order_log_min_free_kopecks) {
             const auto amount = balance();
             if (!amount)
@@ -1385,8 +1386,10 @@ struct CgateSession::Impl {
                           ",\"account_risk_refusal\":" + (risk_refusal.empty() ? "null" : json_quote(risk_refusal)) +
                           ",\"environment_authority\":" + json_quote(environment.name) +
                           environment.venue_fields_json();
-        if (config.require_t1_binding)
-            out += std::string(",\"t1_binding_ready\":") + (t1_binding_ready() ? "true" : "false");
+        if (config.required_binding != TestBinding::None)
+            out += std::string(config.required_binding == TestBinding::T0 ? ",\"t0_binding_ready\":"
+                                                                          : ",\"t1_binding_ready\":") +
+                   (test_binding_ready() ? "true" : "false");
         if (config.full_order_log_partitioned)
             out += std::string(",\"matching_current\":") + (matching_current && refdata_current() ? "true" : "false");
         if (config.full_order_log_advisory && !auxiliary_source("spectra_environment"))
@@ -1414,8 +1417,7 @@ struct CgateSession::Impl {
             if (source->name == "clearing")
                 out += ",\"retained_data_rows\":" + std::to_string(clearing.data_rows) +
                        ",\"retained_system_events\":" + std::to_string(clearing.system_events) +
-                       ",\"retained_ready_events\":" + std::to_string(clearing.ready_events) +
-                       ",\"ready_event_id\":" +
+                       ",\"retained_ready_events\":" + std::to_string(clearing.ready_events) + ",\"ready_event_id\":" +
                        (clearing_marker ? std::string(value(*clearing_marker, "event_id")) : "null");
             out += ",\"rows\":[";
             bool first = true;
@@ -2201,8 +2203,8 @@ std::optional<CgateFullOrderLogBalance> CgateSession::full_order_log_balance() c
 std::uint64_t CgateSession::market_data_metadata_revision() const noexcept {
     return impl_->projection.metadata_revision();
 }
-bool CgateSession::t1_binding_ready() const noexcept {
-    return impl_->t1_binding_ready();
+bool CgateSession::test_binding_ready() const noexcept {
+    return impl_->test_binding_ready();
 }
 bool CgateSession::full_order_log_entry_ready(std::int64_t isin_id) const noexcept {
     if (impl_->config.full_order_log_cancel_only)
